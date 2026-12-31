@@ -146,6 +146,7 @@ final class SynchronizationAndCommandsTest extends TestCase
         $this->assertCommandSucceedsWithOutput('fastsearch:doctor', [], 'Outbox table:       present');
         $this->assertCommandSucceedsWithOutput('fastsearch:reindex', ['model' => Product::class], 'Reindexed 1 record(s)');
         $this->assertCommandSucceedsWithOutput('fastsearch:drop', ['model' => Product::class], 'Dropped index');
+        $this->assertCommandSucceedsWithOutput('fastsearch:benchmark', ['model' => Product::class, '--query' => 'CLI', '--iterations' => 5], 'SQL LIKE:');
         $this->assertSame(0, Artisan::call('fastsearch:stop'));
     }
 

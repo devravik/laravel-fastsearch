@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace DevRavik\FastSearch;
 
 use DevRavik\FastSearch\Connections\SocketConnection;
+use DevRavik\FastSearch\Console\BenchmarkCommand;
 use DevRavik\FastSearch\Console\CompactCommand;
 use DevRavik\FastSearch\Console\DoctorCommand;
 use DevRavik\FastSearch\Console\DropCommand;
@@ -194,6 +195,7 @@ final class FastSearchServiceProvider extends ServiceProvider
                 DropCommand::class,
                 StatusCommand::class,
                 StatsCommand::class,
+                BenchmarkCommand::class,
                 CompactCommand::class,
                 VerifyCommand::class,
                 SyncCommand::class,

@@ -138,6 +138,29 @@ final class FastSearchManager
     }
 
     /**
+     * Apply the scope using an explicit resolution strategy (used for read-only benchmarking).
+     *
+     * @template TModel of Model
+     *
+     * @param  Builder<TModel>  $query
+     * @param  array<int, string>  $columns
+     * @return Builder<TModel>
+     */
+    public function applyScopeWithStrategy(
+        Builder $query,
+        string $term,
+        array $columns,
+        string $mode,
+        string $strategy
+    ): Builder {
+        return $this->searchBuilder->apply($query, $term, $columns, $mode, [
+            'strategy' => $strategy,
+            'ids' => [],
+            'reason' => 'explicit',
+        ]);
+    }
+
+    /**
      * @return array<string, mixed>
      */
     public function getConfig(): array

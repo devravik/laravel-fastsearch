@@ -1,0 +1,42 @@
+namespace fastsearch_engine
+
+/// Returns the FastSearch wire protocol version (matches docs/engine-protocol.md).
+@export("fastsearch_protocol_version")
+pub fn cabi_protocol_version() -> u32 {
+    PROTOCOL_VERSION.to_u32()
+}
+
+/// Returns the FSS1 binary segment format version (matches docs/index-format.md).
+@export("fastsearch_segment_format_version")
+pub fn cabi_segment_format_version() -> u32 {
+    SEGMENT_FORMAT_VERSION.to_u32()
+}
+
+/// Validates an FSS1 segment buffer (header, version, length, and CRC32C).
+/// Returns 1 when valid, or 0 on any validation failure.
+@export("fastsearch_verify_segment")
+pub fn cabi_verify_segment(bytes: [u8]) -> i32 {
+    let ok = try {
+        let _ = verify_segment_bundle(bytes)?
+        true
+    } catch {
+        StorageError.Truncated => false
+        StorageError.BadMagic => false
+        StorageError.UnsupportedVersion => false
+        StorageError.LengthMismatch => false
+        StorageError.ChecksumMismatch => false
+        StorageError.Malformed => false
+        StorageError.LimitExceeded => false
+    }
+    if ok { 1 } else { 0 }
+}
+
+/// Validates an index name against ^[a-z0-9][a-z0-9_-]{0,63}$.
+/// Returns 1 when valid, 0 otherwise.
+@export("fastsearch_validate_index_name")
+pub fn cabi_validate_index_name(bytes: [u8]) -> i32 {
+    let s = std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => { return 0 }
+    }
+    if validate_index_name(s) { 1 } else { 0 }
+}

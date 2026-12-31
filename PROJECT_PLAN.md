@@ -1,6 +1,6 @@
 # Laravel FastSearch - Detailed Project Plan
 
-Package: `devravik/laravel-fastsearch` Repository: [github.com/devravik/laravel-fastsearch](https://github.com/devravik/laravel-fastsearch?utm_source=chatgpt.com) Native engine: Blood PHP integration: Laravel / Eloquent Proposed license: MIT Distribution: Packagist + GitHub Releases
+Package: `devravik/laravel-fastsearch` Repository: [github.com/devravik/laravel-fastsearch](https://github.com/devravik/laravel-fastsearch?utm_source=chatgpt.com) Native engine: Blood PHP integration: Laravel / Eloquent License: Apache-2.0 Distribution: Packagist + GitHub Releases
 
 > High-performance native search acceleration for existing Laravel applications, without requiring an external search service or replacing your database.
 

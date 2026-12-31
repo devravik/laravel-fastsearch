@@ -1,0 +1,502 @@
+namespace fastsearch_engine
+
+priv fn make_doc_fields(name: str, desc: str) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    m.insert("name", name.clone())
+    m.insert("description", desc.clone())
+    m
+}
+
+@tag("native")
+test "streaming FSR1 empty run round-trips and verifies" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/idx/.tmp/t.build-1")?
+        let path = "/idx/.tmp/t.build-1/run-1.fsr"
+        let buf = RunBuffer.new(["name", "description"], 8192)
+        let bytes = flush_run_buffer(path, mut buf, 1)?
+        assert bytes == RUN_HEADER_BYTES + 35 + RUN_TRAILER_BYTES
+
+        let hdr = verify_run_file(path)?
+        assert hdr.run_seq == 1
+        assert hdr.doc_count == 0
+        assert hdr.term_count == 0
+        assert hdr.trigram_count == 0
+
+        let rr = RunReader.open(path)?
+        let ok = try {
+            rr.begin_docs()?
+            assert rr.cur_doc.is_none()
+            rr.begin_terms()?
+            assert rr.cur_term.is_none()
+            rr.begin_trigrams()?
+            assert rr.cur_tri.is_none()
+            true
+        } catch {
+            StreamError.Truncated => false
+            StreamError.BadMagic => false
+            StreamError.UnsupportedVersion => false
+            StreamError.LengthMismatch => false
+            StreamError.ChecksumMismatch => false
+            StreamError.Malformed => false
+            StreamError.LimitExceeded => false
+            StreamError.TempLimitExceeded => false
+            StreamError.InsufficientDisk => false
+            StreamError.Io => false
+        }
+        rr.close()
+        assert ok
+    }
+}
+
+@tag("native")
+test "streaming FSR1 single record and unicode round-trip" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/idx/.tmp/t.build-2")?
+        let path = "/idx/.tmp/t.build-2/run-1.fsr"
+        let buf = RunBuffer.new(["name", "description"], 8192)
+        buf.upsert("doc-1", make_doc_fields("Café 日本語", "Über fast search 🚀"))?
+        let _ = flush_run_buffer(path, mut buf, 7)?
+        assert buf.is_empty()
+
+        let rr = RunReader.open(path)?
+        assert rr.header.run_seq == 7
+        assert rr.header.doc_count == 1
+        assert rr.header.term_count > 0
+        assert rr.header.trigram_count > 0
+        let ok = try {
+            rr.begin_docs()?
+            if rr.cur_doc is .Some(d) {
+                assert d.external_id == "doc-1"
+                assert d.internal_id == 1
+                assert d.run_seq == 7
+                assert d.local_order == 1
+                assert !d.deleted
+                assert (d.fields.lookup("name") ?? "").contains("café")
+                assert (d.fields.lookup("name") ?? "").contains("日本語")
+                assert (d.fields.lookup("description") ?? "").contains("Über")
+            } else {
+                fail StreamError.Malformed
+            }
+            rr.advance_doc()?
+            assert rr.cur_doc.is_none()
+            true
+        } catch {
+            StreamError.Truncated => false
+            StreamError.BadMagic => false
+            StreamError.UnsupportedVersion => false
+            StreamError.LengthMismatch => false
+            StreamError.ChecksumMismatch => false
+            StreamError.Malformed => false
+            StreamError.LimitExceeded => false
+            StreamError.TempLimitExceeded => false
+            StreamError.InsufficientDisk => false
+            StreamError.Io => false
+        }
+        rr.close()
+        assert ok
+    }
+}
+
+@tag("native")
+test "streaming RunBuffer deduplicates updates and deletes in place" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/idx/.tmp/t.build-3")?
+        let path = "/idx/.tmp/t.build-3/run-1.fsr"
+        let buf = RunBuffer.new(["name", "description"], 8192)
+        buf.upsert("b", make_doc_fields("Old B", "first"))?
+        buf.upsert("a", make_doc_fields("Doc A", "alpha"))?
+        buf.upsert("b", make_doc_fields("New B", "second"))?
+        buf.delete("c")?
+        buf.upsert("d", make_doc_fields("Doc D", "delta"))?
+        buf.delete("d")?
+        let _ = flush_run_buffer(path, mut buf, 2)?
+
+        let rr = RunReader.open(path)?
+        assert rr.header.doc_count == 4
+        let seen: Vec<str> = []
+        let ok = try {
+            rr.begin_docs()?
+            loop {
+                match rr.cur_doc {
+                    .None => { break }
+                    .Some(d) => {
+                        seen.push(d.external_id.clone())
+                        if d.external_id == "a" {
+                            assert !d.deleted && d.internal_id == 1
+                        } else if d.external_id == "b" {
+                            assert !d.deleted && d.internal_id == 2
+                            assert (d.fields.lookup("name") ?? "") == "new b"
+                        } else if d.external_id == "c" {
+                            assert d.deleted && d.internal_id == 0
+                        } else if d.external_id == "d" {
+                            assert d.deleted && d.internal_id == 0
+                        } else {
+                            fail StreamError.Malformed
+                        }
+                        rr.advance_doc()?
+                    }
+                }
+            }
+            true
+        } catch {
+            StreamError.Truncated => false
+            StreamError.BadMagic => false
+            StreamError.UnsupportedVersion => false
+            StreamError.LengthMismatch => false
+            StreamError.ChecksumMismatch => false
+            StreamError.Malformed => false
+            StreamError.LimitExceeded => false
+            StreamError.TempLimitExceeded => false
+            StreamError.InsufficientDisk => false
+            StreamError.Io => false
+        }
+        rr.close()
+        assert ok
+        assert seen.len() == 4
+        assert seen[0] == "a"
+        assert seen[1] == "b"
+        assert seen[2] == "c"
+        assert seen[3] == "d"
+    }
+}
+
+@tag("native")
+test "streaming RunBuffer triggers flush at memory budget boundary" {
+    provide { std.sys.MemFs } {
+        let buf = RunBuffer.new(["name", "description"], MIN_MEMORY_BUDGET_BYTES)
+        assert !buf.should_flush()
+        let i: u64 = 0
+        let triggered = false
+        while i < 200 {
+            buf.upsert("id-${i}", make_doc_fields("Product ${i}", "Alpha beta gamma delta epsilon"))?
+            if buf.should_flush() {
+                triggered = true
+                break
+            }
+            i += 1
+        }
+        assert triggered
+        buf.clear()
+        assert !buf.should_flush()
+        assert buf.estimated_bytes == 0
+    }
+}
+
+priv fn stream_err_code(err: StreamError) -> u8 {
+    match err {
+        StreamError.Truncated => 1,
+        StreamError.BadMagic => 2,
+        StreamError.UnsupportedVersion => 3,
+        StreamError.LengthMismatch => 4,
+        StreamError.ChecksumMismatch => 5,
+        StreamError.Malformed => 6,
+        StreamError.LimitExceeded => 7,
+        StreamError.TempLimitExceeded => 8,
+        StreamError.InsufficientDisk => 9,
+        StreamError.Io => 10,
+    }
+}
+
+priv fn verify_err_code(path: str) -> u8 needs { std.sys.Fs } {
+    try {
+        let _ = verify_run_file(path)?
+        0
+    } catch {
+        StreamError.Truncated => 1
+        StreamError.BadMagic => 2
+        StreamError.UnsupportedVersion => 3
+        StreamError.LengthMismatch => 4
+        StreamError.ChecksumMismatch => 5
+        StreamError.Malformed => 6
+        StreamError.LimitExceeded => 7
+        StreamError.TempLimitExceeded => 8
+        StreamError.InsufficientDisk => 9
+        StreamError.Io => 10
+    }
+}
+
+priv fn open_err_code(path: str) -> u8 needs { std.sys.Fs } {
+    try {
+        let rr = RunReader.open(path)?
+        rr.close()
+        0
+    } catch {
+        StreamError.Truncated => 1
+        StreamError.BadMagic => 2
+        StreamError.UnsupportedVersion => 3
+        StreamError.LengthMismatch => 4
+        StreamError.ChecksumMismatch => 5
+        StreamError.Malformed => 6
+        StreamError.LimitExceeded => 7
+        StreamError.TempLimitExceeded => 8
+        StreamError.InsufficientDisk => 9
+        StreamError.Io => 10
+    }
+}
+
+@tag("native")
+test "streaming FSR1 rejects corrupted CRC, bad magic, version, truncation, and length mismatch" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/idx/.tmp/t.build-4")?
+        let path = "/idx/.tmp/t.build-4/run-1.fsr"
+        let buf = RunBuffer.new(["name", "description"], 8192)
+        buf.upsert("1", make_doc_fields("iPhone 16", "Apple phone"))?
+        let _ = flush_run_buffer(path, mut buf, 1)?
+        let valid = std.sys.Fs.read(path)?
+
+        // 1. CRC corruption (flip last payload byte)
+        let bad_crc = valid.clone()
+        let flip_at = bad_crc.len() - 6
+        bad_crc[flip_at] = bad_crc[flip_at] ^ 0xFF
+        let p_crc = "/idx/.tmp/t.build-4/bad_crc.fsr"
+        std.sys.Fs.write(p_crc, bad_crc)?
+        assert verify_err_code(p_crc) == stream_err_code(StreamError.ChecksumMismatch)
+
+        // 2. Bad magic
+        let bad_magic = valid.clone()
+        bad_magic[0] = 'X'
+        let p_magic = "/idx/.tmp/t.build-4/bad_magic.fsr"
+        std.sys.Fs.write(p_magic, bad_magic)?
+        assert verify_err_code(p_magic) == stream_err_code(StreamError.BadMagic)
+
+        // 3. Unsupported version
+        let bad_ver = valid.clone()
+        bad_ver[4] = 9
+        let p_ver = "/idx/.tmp/t.build-4/bad_ver.fsr"
+        std.sys.Fs.write(p_ver, bad_ver)?
+        assert verify_err_code(p_ver) == stream_err_code(StreamError.UnsupportedVersion)
+
+        // 4. Truncated file
+        let trunc = valid.slice(0, 20)
+        let p_trunc = "/idx/.tmp/t.build-4/trunc.fsr"
+        std.sys.Fs.write(p_trunc, trunc)?
+        assert verify_err_code(p_trunc) == stream_err_code(StreamError.Truncated)
+
+        // 5. Length mismatch (append trailing garbage byte)
+        let trailing = valid.clone()
+        trailing.push(0x42)
+        let p_trail = "/idx/.tmp/t.build-4/trail.fsr"
+        std.sys.Fs.write(p_trail, trailing)?
+        assert verify_err_code(p_trail) == stream_err_code(StreamError.LengthMismatch)
+
+        // 6. Invalid doc/term offsets inside CRC-valid envelope
+        let bad_payload = std.bytes.Bytes.new()
+        bad_payload.push_u32_le(1)
+        bad_payload.push_u16_le(4)
+        bad_payload.push_str("name")
+        bad_payload.push_u32_le(1)
+        // Corrupt internal_id=0 for active doc (deleted=0)
+        bad_payload.push_u64_le(0)
+        bad_payload.push_u64_le(1)
+        bad_payload.push_u64_le(1)
+        bad_payload.push_u16_le(1)
+        bad_payload.push_str("x")
+        bad_payload.push_byte(0)
+        bad_payload.push_u16_le(0)
+        bad_payload.push_u32_le(0)
+        bad_payload.push_u32_le(0)
+        let bad_hdr = encode_run_header(RunHeader {
+            run_seq: 1,
+            doc_count: 1,
+            term_count: 0,
+            trigram_count: 0,
+            payload_len: bad_payload.len(),
+        })
+        let frame = std.bytes.Bytes.new()
+        frame.push_bytes(bad_hdr)
+        frame.push_bytes(bad_payload.view_of())
+        let crc = std.hash.crc32c(frame.view_of())
+        frame.push_u32_le(crc)
+        let p_bad_off = "/idx/.tmp/t.build-4/bad_off.fsr"
+        std.sys.Fs.write(p_bad_off, std.bytes.Bytes.into_vec(move frame))?
+        assert open_err_code(p_bad_off) == stream_err_code(StreamError.Malformed)
+    }
+}
+
+@tag("native")
+test "streaming cleanup_stale_tmp_dirs removes only build directories" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/idx/.tmp/products.build-1")?
+        std.sys.Fs.make_dir_all("/idx/.tmp/products.build-2")?
+        std.sys.Fs.make_dir_all("/idx/.tmp/keep-me")?
+        std.sys.Fs.write("/idx/.tmp/products.build-1/run-1.fsr", b"abc")?
+        std.sys.Fs.write("/idx/keep.manifest.json", b"{}")?
+
+        cleanup_stale_tmp_dirs("/idx")
+
+        assert !(std.sys.Fs.exists("/idx/.tmp/products.build-1")?)
+        assert !(std.sys.Fs.exists("/idx/.tmp/products.build-2")?)
+        assert std.sys.Fs.exists("/idx/.tmp/keep-me")?
+        assert std.sys.Fs.exists("/idx/keep.manifest.json")?
+    }
+}
+
+priv fn assert_index_parity(ref_idx: SearchIndex, streamed_idx: SearchIndex, queries: [str]) {
+    let ref_st = ref_idx.stats()
+    let got_st = streamed_idx.stats()
+    assert got_st.active_docs == ref_st.active_docs
+    assert got_st.tombstones == 0
+
+    let qi: u64 = 0
+    while qi < queries.len() {
+        let q = queries[qi]
+        let modes = [SearchMode.Exact, SearchMode.Prefix, SearchMode.Contains, SearchMode.Tokens]
+        let mi: u64 = 0
+        while mi < modes.len() {
+            let r1 = ref_idx.search(SearchRequest { query: q.clone(), mode: modes[mi], fields: [], limit: 1000 })
+            let r2 = streamed_idx.search(SearchRequest { query: q.clone(), mode: modes[mi], fields: [], limit: 1000 })
+            assert r1.total_candidates == r2.total_candidates
+            let ids1 = r1.ids.clone()
+            let ids2 = r2.ids.clone()
+            ids1.sort_by { a, b => std.text.cmp(a, b) }
+            ids2.sort_by { a, b => std.text.cmp(a, b) }
+            assert ids1.len() == ids2.len()
+            let k: u64 = 0
+            while k < ids1.len() {
+                assert ids1[k] == ids2[k]
+                k += 1
+            }
+            mi += 1
+        }
+        qi += 1
+    }
+}
+
+@tag("native")
+test "streaming builder empty finalize produces valid FSS1 segment" {
+    provide { std.sys.MemFs } {
+        let cfg = StreamingConfig {
+            memory_budget_bytes: MIN_MEMORY_BUDGET_BYTES,
+            merge_fan_in: 4,
+            max_temp_bytes: 0,
+        }
+        let sb = StreamingBuilder.new("empty", "/idx", "b0", ["name", "description"], cfg)?
+        let out_path = "/idx/empty.gen-1.fss"
+        let st = sb.finalize(out_path)?
+        assert st.runs_flushed == 0
+        assert st.final_active_docs == 0
+        assert st.merge_passes == 1
+        assert !(std.sys.Fs.exists("/idx/.tmp/empty.build-b0")?)
+
+        let loaded = load_segment_fs("empty", out_path)?
+        let ist = loaded.stats()
+        assert ist.active_docs == 0
+        assert ist.total_docs == 0
+        assert ist.tombstones == 0
+    }
+}
+
+@tag("native")
+test "streaming builder multi-pass merge matches SearchIndex across updates, deletes, and unicode" {
+    provide { std.sys.MemFs } {
+        let cfg = StreamingConfig {
+            memory_budget_bytes: MIN_MEMORY_BUDGET_BYTES,
+            merge_fan_in: 2,
+            max_temp_bytes: 0,
+        }
+        let sb = StreamingBuilder.new("products", "/idx", "b1", ["name", "description"], cfg)?
+        let ref_idx = SearchIndex.new("products", ["name", "description"])
+
+        // Insert 120 docs (forcing many runs with 4 KiB budget & fan-in 2 -> multi-pass merge).
+        let i: u64 = 0
+        while i < 120 {
+            let id = "p-${i}"
+            let name = if i % 5 == 0 {
+                "iPhone Café ${i}"
+            } else if i % 3 == 0 {
+                "MacBook 日本語 ${i}"
+            } else {
+                "Pixel Ultra ${i}"
+            }
+            let desc = if i % 2 == 0 {
+                "Fast native search engine alpha"
+            } else {
+                "Compact storage benchmark beta"
+            }
+            sb.upsert(id, make_doc_fields(name, desc))?
+            let _ = ref_idx.upsert(id, make_doc_fields(name, desc))
+            i += 1
+        }
+
+        // Cross-run updates, deletions, and re-insertion of a deleted ID.
+        let j: u64 = 0
+        while j < 40 {
+            let id = "p-${j}"
+            if j % 3 == 0 {
+                sb.delete(id)?
+                let _ = ref_idx.delete(id)
+            } else if j % 2 == 0 {
+                let name = "Updated Galaxy ${j}"
+                let desc = "Supersedes earlier run omega"
+                sb.upsert(id, make_doc_fields(name, desc))?
+                let _ = ref_idx.upsert(id, make_doc_fields(name, desc))
+            }
+            j += 1
+        }
+        // Re-insert previously deleted p-0.
+        sb.upsert("p-0", make_doc_fields("Restored iPhone", "Reinserted after delete"))?
+        let _ = ref_idx.upsert("p-0", make_doc_fields("Restored iPhone", "Reinserted after delete"))
+        // Delete non-existent ID (must be harmless no-op).
+        sb.delete("does-not-exist")?
+        let _ = ref_idx.delete("does-not-exist")
+
+        let out_path = "/idx/products.gen-1.fss"
+        let st = sb.finalize(out_path)?
+        assert st.runs_flushed >= 4
+        assert st.merge_passes >= 2
+        assert st.temp_bytes_written > 0
+        assert st.peak_temp_bytes > 0
+        assert !(std.sys.Fs.exists("/idx/.tmp/products.build-b1")?)
+
+        let raw_seg = std.sys.Fs.read(out_path)?
+        let (hdr_docs, _plen) = verify_segment_bundle(raw_seg)?
+        assert hdr_docs == st.final_active_docs
+
+        let loaded = load_segment_fs("products", out_path)?
+        assert_index_parity(
+            ref_idx,
+            loaded,
+            ["iphone", "café", "日本語", "pixel", "updated", "galaxy", "omega", "restored", "reinserted", "alpha", "beta", "fast"],
+        )
+    }
+}
+
+@tag("native")
+test "streaming builder enforces max_temp_bytes and preserves existing segment on failure" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/idx")?
+        let existing_path = "/idx/products.gen-1.fss"
+        std.sys.Fs.write(existing_path, b"PREVIOUS_VALID_SEGMENT")?
+
+        let cfg = StreamingConfig {
+            memory_budget_bytes: MIN_MEMORY_BUDGET_BYTES,
+            merge_fan_in: 4,
+            max_temp_bytes: 128,
+        }
+        let sb = StreamingBuilder.new("products", "/idx", "b2", ["name", "description"], cfg)?
+        let got_limit = try {
+            let i: u64 = 0
+            while i < 80 {
+                sb.upsert("k-${i}", make_doc_fields("Temp limit test ${i}", "Alpha beta gamma delta"))?
+                i += 1
+            }
+            let _ = sb.finalize(existing_path)?
+            false
+        } catch {
+            StreamError.TempLimitExceeded => true
+            StreamError.Truncated => false
+            StreamError.BadMagic => false
+            StreamError.UnsupportedVersion => false
+            StreamError.LengthMismatch => false
+            StreamError.ChecksumMismatch => false
+            StreamError.Malformed => false
+            StreamError.LimitExceeded => false
+            StreamError.InsufficientDisk => false
+            StreamError.Io => false
+        }
+        assert got_limit
+        assert !(std.sys.Fs.exists("/idx/.tmp/products.build-b2")?)
+        let preserved = std.sys.Fs.read(existing_path)?
+        assert preserved == b"PREVIOUS_VALID_SEGMENT".to_vec()
+    }
+}

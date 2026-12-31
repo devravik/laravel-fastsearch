@@ -67,8 +67,11 @@ final class FastSearchServiceProvider extends ServiceProvider
             $socket = is_string($config['socket'] ?? null) ? $config['socket'] : '';
             $indexPath = is_string($config['index_path'] ?? null) ? $config['index_path'] : '';
             $timeoutMs = is_int($config['query_timeout_ms'] ?? null) ? $config['query_timeout_ms'] : 100;
+            $memoryBudgetMb = is_int($config['memory_budget_mb'] ?? null) ? $config['memory_budget_mb'] : 128;
+            $mergeFanIn = is_int($config['merge_fan_in'] ?? null) ? $config['merge_fan_in'] : 16;
+            $maxTempMb = is_int($config['max_temp_mb'] ?? null) ? $config['max_temp_mb'] : 0;
 
-            return new EngineLifecycle($binary, $socket, $indexPath, null, null, $timeoutMs);
+            return new EngineLifecycle($binary, $socket, $indexPath, null, null, $timeoutMs, $memoryBudgetMb, $mergeFanIn, $maxTempMb);
         });
 
         $this->app->singleton(ModelRegistry::class, function (Application $app): ModelRegistry {

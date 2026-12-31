@@ -6,7 +6,7 @@
 - Repository: https://github.com/devravik/laravel-fastsearch
 - PHP namespace: `DevRavik\FastSearch`
 - Native engine language: Blood (pinned toolchain: `0.0.28`)
-- License: MIT
+- License: Apache-2.0
 - Primary integration: Laravel Eloquent (targeting PHP 8.2+ and Laravel 11.x, 12.x, and 13.x)
 - Primary database: MySQL 8.0 and 8.4
 

@@ -8,7 +8,7 @@
   <img src="https://img.shields.io/badge/PHP-8.2%2B-777BB4?logo=php&logoColor=white" alt="PHP 8.2+">
   <img src="https://img.shields.io/badge/Laravel-11.x--13.x-FF2D20?logo=laravel&logoColor=white" alt="Laravel 11.x-13.x">
   <img src="https://img.shields.io/badge/Blood-0.0.28-8B0000" alt="Blood 0.0.28">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-see%20LICENSE-blue" alt="License"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue" alt="License: Apache-2.0"></a>
 </p>
 
 ---
@@ -24,7 +24,7 @@ Product::fastSearch('iphone')
 ```
 
 > [!NOTE]
-> **Active Alpha Development (`M00`–`M08` core complete)**: `G00`–`G04` gates have passed natively (`blood 0.0.28`, `fastsearchd`, `mmap_ro`, atomic `manifest.json`, `0600` peer-UID Unix socket daemon), and the Laravel package (`FastSearchable`, `QueryPlanner`, `SearchBuilder`, outbox sync, 12 Artisan commands) is tested on `PHP 8.5.4`, `Laravel 13.50`, SQLite `:memory:`, and `11.8.6-MariaDB`. See [`docs/development/PROGRESS.md`](docs/development/PROGRESS.md) for verified status and remaining work (including Oracle MySQL `8.0`/`8.4` CI runs and `LICENSE` alignment).
+> **Active Alpha Development (`M00`–`M08` core complete)**: `G00`–`G04` gates have passed natively (`blood 0.0.28`, `fastsearchd`, `mmap_ro`, atomic `manifest.json`, `0600` peer-UID Unix socket daemon), and the Laravel package (`FastSearchable`, `QueryPlanner`, `SearchBuilder`, outbox sync, 13 Artisan commands) is tested on `PHP 8.5.4`, `Laravel 13.50`, SQLite `:memory:`, and `11.8.6-MariaDB`. See [`docs/development/PROGRESS.md`](docs/development/PROGRESS.md) for verified status and remaining work (including Oracle MySQL `8.0`/`8.4` CI runs and `M12` streaming indexing).
 
 ---
 
@@ -242,4 +242,4 @@ If you discover a security vulnerability, please avoid opening a public issue wi
 
 ## License
 
-Please refer to the [`LICENSE`](LICENSE) file in this repository for full license terms.
+Licensed under the [Apache License 2.0](LICENSE).

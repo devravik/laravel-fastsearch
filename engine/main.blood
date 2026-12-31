@@ -24,6 +24,9 @@ pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } fail
     let args = std.os.args()
     let socket_path = ""
     let index_path = ""
+    let budget_bytes: u64 = DEFAULT_MEMORY_BUDGET_BYTES
+    let fan_in: u64 = DEFAULT_MERGE_FAN_IN
+    let max_temp_bytes: u64 = 0
     let i: u64 = 0
     while i + 1 < args.len() {
         if args[i] == "--socket" {
@@ -32,12 +35,42 @@ pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } fail
         } else if args[i] == "--index-path" {
             index_path = args[i + 1].clone()
             i += 2
+        } else if args[i] == "--memory-budget-mb" {
+            let mb = std.num.parse_u64(args[i + 1]) catch {
+                std.Malformed { .. } => 128
+                std.Overflow { .. } => 128
+            }
+            if mb > 0 && mb <= 65536 {
+                budget_bytes = mb * 1024 * 1024
+            }
+            i += 2
+        } else if args[i] == "--merge-fan-in" {
+            let fi = std.num.parse_u64(args[i + 1]) catch {
+                std.Malformed { .. } => DEFAULT_MERGE_FAN_IN
+                std.Overflow { .. } => DEFAULT_MERGE_FAN_IN
+            }
+            fan_in = fi
+            i += 2
+        } else if args[i] == "--max-temp-mb" {
+            let tm = std.num.parse_u64(args[i + 1]) catch {
+                std.Malformed { .. } => 0
+                std.Overflow { .. } => 0
+            }
+            if tm <= 1048576 {
+                max_temp_bytes = tm * 1024 * 1024
+            }
+            i += 2
         } else {
             i += 1
         }
     }
     if !socket_path.is_empty() && !index_path.is_empty() {
-        run_daemon(socket_path, index_path)?
+        let cfg = StreamingConfig {
+            memory_budget_bytes: budget_bytes,
+            merge_fan_in: fan_in,
+            max_temp_bytes: max_temp_bytes,
+        }
+        run_daemon_with_config(socket_path, index_path, cfg)?
         return
     }
     std.sys.Stdio.write_out(greet())?

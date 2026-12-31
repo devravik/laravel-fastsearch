@@ -385,7 +385,7 @@ pub fn verify_segment_mmap(path: str) -> (u64, u64) needs { std.os.Libc } fails 
     res
 }
 
-priv fn push_str_u16(mut out: std.bytes.Bytes, s: str) fails { std.Malformed } {
+pub fn push_str_u16(mut out: std.bytes.Bytes, s: str) fails { std.Malformed } {
     if s.len() > 65535 {
         fail std.Malformed { at: s.len() }
     }
@@ -393,7 +393,7 @@ priv fn push_str_u16(mut out: std.bytes.Bytes, s: str) fails { std.Malformed } {
     out.push_str(s)
 }
 
-priv fn push_str_u32(mut out: std.bytes.Bytes, s: str) fails { std.Malformed } {
+pub fn push_str_u32(mut out: std.bytes.Bytes, s: str) fails { std.Malformed } {
     if s.len() > 4294967295 {
         fail std.Malformed { at: s.len() }
     }
@@ -401,7 +401,7 @@ priv fn push_str_u32(mut out: std.bytes.Bytes, s: str) fails { std.Malformed } {
     out.push_str(s)
 }
 
-priv fn read_str_u16(mut r: std.bytes.Reader) -> str fails { StorageError } {
+pub fn read_str_u16(mut r: std.bytes.Reader) -> str fails { StorageError } {
     let len = (r.u16_le() ?? fail StorageError.Malformed).to_u64()
     let raw = r.take(len) ?? fail StorageError.Malformed
     std.text.from_utf8_slice(raw) catch {
@@ -409,7 +409,7 @@ priv fn read_str_u16(mut r: std.bytes.Reader) -> str fails { StorageError } {
     }
 }
 
-priv fn read_str_u32(mut r: std.bytes.Reader) -> str fails { StorageError } {
+pub fn read_str_u32(mut r: std.bytes.Reader) -> str fails { StorageError } {
     let len = (r.u32_le() ?? fail StorageError.Malformed).to_u64()
     let raw = r.take(len) ?? fail StorageError.Malformed
     std.text.from_utf8_slice(raw) catch {
@@ -417,7 +417,7 @@ priv fn read_str_u32(mut r: std.bytes.Reader) -> str fails { StorageError } {
     }
 }
 
-priv fn find_field_index(schema: [str], field: str) -> u64 fails { std.Malformed } {
+pub fn find_field_index(schema: [str], field: str) -> u64 fails { std.Malformed } {
     let i: u64 = 0
     while i < schema.len() {
         if schema[i] == field {
@@ -428,7 +428,7 @@ priv fn find_field_index(schema: [str], field: str) -> u64 fails { std.Malformed
     fail std.Malformed { at: 0 }
 }
 
-priv fn sorted_keys(keys: [str]) -> Vec<str> {
+pub fn sorted_keys(keys: [str]) -> Vec<str> {
     let out: Vec<str> = []
     let i: u64 = 0
     while i < keys.len() {

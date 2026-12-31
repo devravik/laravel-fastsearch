@@ -1,0 +1,2030 @@
+namespace fastsearch_engine
+
+pub const RUN_FORMAT_VERSION: u16 = 1
+pub const RUN_HEADER_BYTES: u64 = 48
+pub const RUN_TRAILER_BYTES: u64 = 4
+pub const DEFAULT_MEMORY_BUDGET_BYTES: u64 = 134217728
+pub const MIN_MEMORY_BUDGET_BYTES: u64 = 4096
+pub const DEFAULT_MERGE_FAN_IN: u64 = 16
+pub const MAX_MERGE_FAN_IN: u64 = 64
+pub const STREAM_WRITE_CHUNK_BYTES: u64 = 65536
+pub const STREAM_READ_CHUNK_BYTES: u64 = 32768
+pub const MAX_RUN_KEY_BYTES: u64 = 65535
+pub const MAX_RUN_FIELD_BYTES: u64 = 65536
+
+@derive(Copy, Eq, Show)
+pub enum StreamError {
+    Truncated,
+    BadMagic,
+    UnsupportedVersion,
+    LengthMismatch,
+    ChecksumMismatch,
+    Malformed,
+    LimitExceeded,
+    TempLimitExceeded,
+    InsufficientDisk,
+    Io,
+}
+
+@derive(Copy)
+pub struct StreamingConfig {
+    pub memory_budget_bytes: u64,
+    pub merge_fan_in: u64,
+    pub max_temp_bytes: u64,
+}
+
+pub fn StreamingConfig.default() -> StreamingConfig {
+    StreamingConfig {
+        memory_budget_bytes: DEFAULT_MEMORY_BUDGET_BYTES,
+        merge_fan_in: DEFAULT_MERGE_FAN_IN,
+        max_temp_bytes: 0,
+    }
+}
+
+pub fn StreamingConfig.normalized(cfg: StreamingConfig) -> StreamingConfig {
+    let budget = if cfg.memory_budget_bytes < MIN_MEMORY_BUDGET_BYTES {
+        MIN_MEMORY_BUDGET_BYTES
+    } else {
+        cfg.memory_budget_bytes
+    }
+    let fan_in = if cfg.merge_fan_in < 2 {
+        2
+    } else if cfg.merge_fan_in > MAX_MERGE_FAN_IN {
+        MAX_MERGE_FAN_IN
+    } else {
+        cfg.merge_fan_in
+    }
+    StreamingConfig {
+        memory_budget_bytes: budget,
+        merge_fan_in: fan_in,
+        max_temp_bytes: cfg.max_temp_bytes,
+    }
+}
+
+pub struct StreamingStats {
+    pub docs_ingested: u64,
+    pub deletes_ingested: u64,
+    pub runs_flushed: u64,
+    pub merge_passes: u64,
+    pub temp_bytes_written: u64,
+    pub peak_temp_bytes: u64,
+    pub estimated_heap_bytes: u64,
+    pub peak_estimated_heap_bytes: u64,
+    pub final_active_docs: u64,
+    pub final_segment_bytes: u64,
+}
+
+pub fn StreamingStats.zero() -> StreamingStats {
+    StreamingStats {
+        docs_ingested: 0,
+        deletes_ingested: 0,
+        runs_flushed: 0,
+        merge_passes: 0,
+        temp_bytes_written: 0,
+        peak_temp_bytes: 0,
+        estimated_heap_bytes: 0,
+        peak_estimated_heap_bytes: 0,
+        final_active_docs: 0,
+        final_segment_bytes: 0,
+    }
+}
+
+@derive(Copy)
+pub struct RunHeader {
+    pub run_seq: u64,
+    pub doc_count: u64,
+    pub term_count: u64,
+    pub trigram_count: u64,
+    pub payload_len: u64,
+}
+
+pub struct RunDocRecord {
+    pub internal_id: u64,
+    pub run_seq: u64,
+    pub local_order: u64,
+    pub external_id: str,
+    pub deleted: bool,
+    pub fields: Map<str, str>,
+}
+
+pub struct RunPostingEntry {
+    pub key: str,
+    pub ids: Vec<u64>,
+}
+
+pub struct RunBuffer {
+    pub schema_fields: Vec<str>,
+    pub entries: Vec<RunDocRecord>,
+    pub ext_to_pos: Map<str, u64>,
+    pub next_local_order: u64,
+    pub estimated_bytes: u64,
+    pub flush_threshold_bytes: u64,
+}
+
+pub fn RunBuffer.new(schema_fields: Vec<str>, memory_budget_bytes: u64) -> RunBuffer {
+    let budget = if memory_budget_bytes < MIN_MEMORY_BUDGET_BYTES {
+        MIN_MEMORY_BUDGET_BYTES
+    } else {
+        memory_budget_bytes
+    }
+    // Account for write/read I/O buffers and transient flush-time inverted index.
+    let io_reserve = if budget > STREAM_WRITE_CHUNK_BYTES * 2 {
+        STREAM_WRITE_CHUNK_BYTES
+    } else {
+        0
+    }
+    let usable = budget - io_reserve
+    let threshold = if usable / 2 < 512 { 512 } else { usable / 2 }
+    RunBuffer {
+        schema_fields: schema_fields.clone(),
+        entries: [],
+        ext_to_pos: Map.new(),
+        next_local_order: 1,
+        estimated_bytes: 0,
+        flush_threshold_bytes: threshold,
+    }
+}
+
+pub fn RunBuffer.is_empty(buf: RunBuffer) -> bool {
+    buf.entries.is_empty()
+}
+
+pub fn RunBuffer.should_flush(buf: RunBuffer) -> bool {
+    buf.estimated_bytes >= buf.flush_threshold_bytes && !buf.entries.is_empty()
+}
+
+pub fn RunBuffer.clear(mut buf: RunBuffer) {
+    buf.entries.clear()
+    buf.ext_to_pos = Map.new()
+    buf.next_local_order = 1
+    buf.estimated_bytes = 0
+}
+
+priv fn ensure_run_schema_field(mut buf: RunBuffer, field: str) fails { StreamError } {
+    let i: u64 = 0
+    while i < buf.schema_fields.len() {
+        if buf.schema_fields[i] == field {
+            return
+        }
+        i += 1
+    }
+    if buf.schema_fields.len() >= MAX_SEGMENT_FIELDS {
+        fail StreamError.LimitExceeded
+    }
+    buf.schema_fields.push(field.clone())
+}
+
+priv fn estimate_doc_bytes(external_id: str, fields: Map<str, str>) -> u64 {
+    // Accounts for Blood Map/Vec/Set heap structures, allocator overhead, and
+    // transient flush-time inverted index so configured budget tracks VmRSS closely.
+    let total: u64 = 384 + external_id.len()
+    let keys = fields.keys_view()
+    let i: u64 = 0
+    while i < keys.len() {
+        let k = keys[i]
+        let vlen = match fields.get_view_str(k) {
+            .Some(v) => v.len(),
+            .None => 0,
+        }
+        total += 160 + k.len() + vlen * 8
+        i += 1
+    }
+    total
+}
+
+priv fn estimate_existing_entry_bytes(entry: view RunDocRecord) -> u64 {
+    let total: u64 = 384 + entry.external_id.len()
+    let keys = entry.fields.keys_view()
+    let i: u64 = 0
+    while i < keys.len() {
+        let k = keys[i]
+        let vlen = match entry.fields.get_view_str(k) {
+            .Some(v) => v.len(),
+            .None => 0,
+        }
+        total += 160 + k.len() + vlen * 8
+        i += 1
+    }
+    total
+}
+
+pub fn RunBuffer.upsert(mut buf: RunBuffer, external_id: str, fields: Map<str, str>) fails { StreamError } {
+    if external_id.is_empty() || external_id.len() > MAX_RUN_KEY_BYTES {
+        fail StreamError.Malformed
+    }
+    let normalized: Map<str, str> = Map.new()
+    let keys = fields.keys_view()
+    let ki: u64 = 0
+    while ki < keys.len() {
+        let k = keys[ki]
+        if k.len() > MAX_RUN_KEY_BYTES {
+            fail StreamError.LimitExceeded
+        }
+        ensure_run_schema_field(mut buf, k)?
+        let raw = fields.lookup(k) ?? ""
+        if raw.len() > MAX_RUN_FIELD_BYTES {
+            fail StreamError.LimitExceeded
+        }
+        let norm = normalize_text(raw)
+        normalized.insert(k.clone(), move norm)
+        ki += 1
+    }
+    let order = buf.next_local_order
+    buf.next_local_order += 1
+    let new_cost = estimate_doc_bytes(external_id, normalized)
+
+    match buf.ext_to_pos.lookup(external_id) {
+        .Some(pos) => {
+            let old_cost: u64 = if buf.entries.get_view(pos) is .Some(ev) {
+                estimate_existing_entry_bytes(ev)
+            } else {
+                0
+            }
+            if buf.estimated_bytes >= old_cost {
+                buf.estimated_bytes -= old_cost
+            } else {
+                buf.estimated_bytes = 0
+            }
+            buf.entries[pos] = RunDocRecord {
+                internal_id: 0,
+                run_seq: 0,
+                local_order: order,
+                external_id: external_id.clone(),
+                deleted: false,
+                fields: normalized,
+            }
+            buf.estimated_bytes += new_cost
+        }
+        .None => {
+            let pos = buf.entries.len()
+            buf.ext_to_pos.insert(external_id.clone(), pos)
+            buf.entries.push(RunDocRecord {
+                internal_id: 0,
+                run_seq: 0,
+                local_order: order,
+                external_id: external_id.clone(),
+                deleted: false,
+                fields: normalized,
+            })
+            buf.estimated_bytes += new_cost
+        }
+    }
+}
+
+pub fn RunBuffer.delete(mut buf: RunBuffer, external_id: str) fails { StreamError } {
+    if external_id.is_empty() || external_id.len() > MAX_RUN_KEY_BYTES {
+        fail StreamError.Malformed
+    }
+    let order = buf.next_local_order
+    buf.next_local_order += 1
+    let new_cost: u64 = 128 + external_id.len()
+
+    match buf.ext_to_pos.lookup(external_id) {
+        .Some(pos) => {
+            let old_cost: u64 = if buf.entries.get_view(pos) is .Some(ev) {
+                estimate_existing_entry_bytes(ev)
+            } else {
+                0
+            }
+            if buf.estimated_bytes >= old_cost {
+                buf.estimated_bytes -= old_cost
+            } else {
+                buf.estimated_bytes = 0
+            }
+            buf.entries[pos] = RunDocRecord {
+                internal_id: 0,
+                run_seq: 0,
+                local_order: order,
+                external_id: external_id.clone(),
+                deleted: true,
+                fields: Map.new(),
+            }
+            buf.estimated_bytes += new_cost
+        }
+        .None => {
+            let pos = buf.entries.len()
+            buf.ext_to_pos.insert(external_id.clone(), pos)
+            buf.entries.push(RunDocRecord {
+                internal_id: 0,
+                run_seq: 0,
+                local_order: order,
+                external_id: external_id.clone(),
+                deleted: true,
+                fields: Map.new(),
+            })
+            buf.estimated_bytes += new_cost
+        }
+    }
+}
+
+// ── Bounded Streaming File Writer / Reader ────────────────────────────
+
+priv fn map_io_kind(kind: std.sys.IoKind) -> StreamError {
+    match kind {
+        .Other { code } => {
+            if code == std.os.ENOSPC {
+                StreamError.InsufficientDisk
+            } else {
+                StreamError.Io
+            }
+        }
+        _ => StreamError.Io,
+    }
+}
+
+priv fn close_fd_quiet(move fd: std.os.Fd) needs { std.sys.Fs } {
+    std.sys.Fs.close_quiet(move fd)
+}
+
+pub linear struct StreamWriter {
+    pub fd: std.os.Fd,
+    pub buf: std.bytes.Bytes,
+    pub written: u64,
+    pub chunk_cap: u64,
+}
+
+pub fn StreamWriter.create(path: str) -> StreamWriter needs { std.sys.Fs } fails { StreamError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateTrunc) catch {
+        std.sys.IoError { kind, .. } => {
+            fail map_io_kind(kind)
+        }
+    }
+    StreamWriter {
+        fd: fd,
+        buf: std.bytes.Bytes.with_capacity(STREAM_WRITE_CHUNK_BYTES),
+        written: 0,
+        chunk_cap: STREAM_WRITE_CHUNK_BYTES,
+    }
+}
+
+pub fn StreamWriter.flush(mut w: StreamWriter) needs { std.sys.Fs } fails { StreamError } {
+    if w.buf.is_empty() {
+        return
+    }
+    std.sys.Fs.write_all(w.fd, w.buf.view_of()) catch {
+        std.sys.IoError { kind, .. } => {
+            fail map_io_kind(kind)
+        }
+    }
+    w.buf.clear()
+}
+
+pub fn StreamWriter.write_bytes(mut w: StreamWriter, data: [u8]) needs { std.sys.Fs } fails { StreamError } {
+    let len = data.len()
+    if len == 0 {
+        return
+    }
+    if w.buf.len() + len > w.chunk_cap {
+        w.flush()?
+    }
+    if len >= w.chunk_cap {
+        std.sys.Fs.write_all(w.fd, data) catch {
+            std.sys.IoError { kind, .. } => {
+                fail map_io_kind(kind)
+            }
+        }
+    } else {
+        w.buf.push_bytes(data)
+    }
+    w.written += len
+}
+
+pub fn StreamWriter.write_u8(mut w: StreamWriter, v: u8) needs { std.sys.Fs } fails { StreamError } {
+    if w.buf.len() + 1 > w.chunk_cap {
+        w.flush()?
+    }
+    w.buf.push_byte(v)
+    w.written += 1
+}
+
+pub fn StreamWriter.write_u16_le(mut w: StreamWriter, v: u16) needs { std.sys.Fs } fails { StreamError } {
+    if w.buf.len() + 2 > w.chunk_cap {
+        w.flush()?
+    }
+    w.buf.push_u16_le(v)
+    w.written += 2
+}
+
+pub fn StreamWriter.write_u32_le(mut w: StreamWriter, v: u32) needs { std.sys.Fs } fails { StreamError } {
+    if w.buf.len() + 4 > w.chunk_cap {
+        w.flush()?
+    }
+    w.buf.push_u32_le(v)
+    w.written += 4
+}
+
+pub fn StreamWriter.write_u64_le(mut w: StreamWriter, v: u64) needs { std.sys.Fs } fails { StreamError } {
+    if w.buf.len() + 8 > w.chunk_cap {
+        w.flush()?
+    }
+    w.buf.push_u64_le(v)
+    w.written += 8
+}
+
+pub fn StreamWriter.write_str_u16(mut w: StreamWriter, s: str) needs { std.sys.Fs } fails { StreamError } {
+    if s.len() > MAX_RUN_KEY_BYTES {
+        fail StreamError.LimitExceeded
+    }
+    w.write_u16_le(s.len().to_u16())?
+    w.write_bytes(std.bytes.of_str(s))?
+}
+
+pub fn StreamWriter.write_str_u32(mut w: StreamWriter, s: str) needs { std.sys.Fs } fails { StreamError } {
+    if s.len() > 4294967295 {
+        fail StreamError.LimitExceeded
+    }
+    w.write_u32_le(s.len().to_u32())?
+    w.write_bytes(std.bytes.of_str(s))?
+}
+
+pub fn StreamWriter.write_header_at_zero(mut w: StreamWriter, header: [u8]) needs { std.sys.Fs } fails { StreamError } {
+    w.flush()?
+    let _ = std.sys.Fs.write_at(w.fd, 0, header) catch {
+        std.sys.IoError { kind, .. } => {
+            fail map_io_kind(kind)
+        }
+    }
+}
+
+pub fn StreamWriter.finalize_crc32c(mut w: StreamWriter) -> u64 needs { std.sys.Fs } fails { StreamError } {
+    w.flush()?
+    let total_body = w.written
+    let crc = compute_crc32c_fd(w.fd, 0, total_body)?
+    let trailer = std.bytes.Bytes.with_capacity(4)
+    trailer.push_u32_le(crc)
+    std.sys.Fs.write_all(w.fd, trailer.view_of()) catch {
+        std.sys.IoError { kind, .. } => {
+            fail map_io_kind(kind)
+        }
+    }
+    w.written += 4
+    w.written
+}
+
+pub fn StreamWriter.close(move w: StreamWriter) needs { std.sys.Fs } {
+    let StreamWriter { fd, .. } = w
+    close_fd_quiet(move fd)
+}
+
+pub fn StreamWriter.sync_and_close(move w: StreamWriter) needs { std.sys.Fs } fails { StreamError } {
+    let StreamWriter { fd, .. } = w
+    let sync_res = try {
+        std.sys.Fs.sync(fd, .Ordered)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            close_fd_quiet(move fd)
+            fail map_io_kind(kind)
+        }
+    }
+    let _ = sync_res
+    close_fd_quiet(move fd)
+}
+
+priv fn compute_crc32c_fd(fd: std.os.Fd, start: u64, len: u64) -> u32 needs { std.sys.Fs } fails { StreamError } {
+    let chunk = std.bytes.Bytes.with_capacity(STREAM_WRITE_CHUNK_BYTES)
+    let pos = start
+    let remaining = len
+    let crc: u32 = 0
+    while remaining > 0 {
+        let want = if remaining < STREAM_WRITE_CHUNK_BYTES { remaining } else { STREAM_WRITE_CHUNK_BYTES }
+        chunk.clear()
+        let got = std.sys.Fs.read_at(fd, pos, want, mut chunk) catch {
+            std.sys.IoError { kind, .. } => {
+                fail map_io_kind(kind)
+            }
+        }
+        if got == 0 {
+            fail StreamError.Truncated
+        }
+        crc = if pos == start {
+            std.hash.crc32c(chunk.view_of())
+        } else {
+            std.hash.crc32c_from(crc, chunk.view_of())
+        }
+        pos += got
+        remaining -= got
+    }
+    crc
+}
+
+pub linear struct StreamReader {
+    pub fd: std.os.Fd,
+    pub file_pos: u64,
+    pub limit: u64,
+    pub buf: std.bytes.Bytes,
+    pub buf_pos: u64,
+}
+
+pub fn StreamReader.from_fd(move fd: std.os.Fd, start: u64, limit: u64) -> StreamReader {
+    StreamReader {
+        fd: fd,
+        file_pos: start,
+        limit: limit,
+        buf: std.bytes.Bytes.with_capacity(STREAM_READ_CHUNK_BYTES),
+        buf_pos: 0,
+    }
+}
+
+pub fn StreamReader.close(move r: StreamReader) needs { std.sys.Fs } {
+    let StreamReader { fd, .. } = r
+    close_fd_quiet(move fd)
+}
+
+pub fn StreamReader.position(r: StreamReader) -> u64 {
+    let unread = if r.buf.len() >= r.buf_pos { r.buf.len() - r.buf_pos } else { 0 }
+    if r.file_pos >= unread { r.file_pos - unread } else { 0 }
+}
+
+pub fn StreamReader.remaining(r: StreamReader) -> u64 {
+    let cur = r.position()
+    if r.limit >= cur { r.limit - cur } else { 0 }
+}
+
+pub fn StreamReader.seek(mut r: StreamReader, offset: u64) fails { StreamError } {
+    if offset > r.limit {
+        fail StreamError.LengthMismatch
+    }
+    r.file_pos = offset
+    r.buf.clear()
+    r.buf_pos = 0
+}
+
+priv fn refill_reader(mut r: StreamReader) -> bool needs { std.sys.Fs } fails { StreamError } {
+    if r.file_pos >= r.limit {
+        return false
+    }
+    let avail = r.limit - r.file_pos
+    let want = if avail < STREAM_READ_CHUNK_BYTES { avail } else { STREAM_READ_CHUNK_BYTES }
+    r.buf.clear()
+    r.buf_pos = 0
+    let got = std.sys.Fs.read_at(r.fd, r.file_pos, want, mut r.buf) catch {
+        std.sys.IoError { kind, .. } => {
+            fail map_io_kind(kind)
+        }
+    }
+    if got == 0 {
+        return false
+    }
+    r.file_pos += got
+    true
+}
+
+pub fn StreamReader.read_exact_into(mut r: StreamReader, count: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { StreamError } {
+    if count > r.remaining() {
+        fail StreamError.Truncated
+    }
+    let need = count
+    while need > 0 {
+        let avail = if r.buf.len() >= r.buf_pos { r.buf.len() - r.buf_pos } else { 0 }
+        if avail == 0 {
+            if !refill_reader(mut r)? {
+                fail StreamError.Truncated
+            }
+        }
+        let avail2 = r.buf.len() - r.buf_pos
+        let take = if need < avail2 { need } else { avail2 }
+        let view = r.buf.view_of()
+        out.push_bytes(view[r.buf_pos..r.buf_pos + take])
+        r.buf_pos += take
+        need -= take
+    }
+}
+
+pub fn StreamReader.read_exact(mut r: StreamReader, count: u64) -> Vec<u8> needs { std.sys.Fs } fails { StreamError } {
+    let out = std.bytes.Bytes.with_capacity(count)
+    r.read_exact_into(count, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn StreamReader.read_u8(mut r: StreamReader) -> u8 needs { std.sys.Fs } fails { StreamError } {
+    if r.buf_pos < r.buf.len() {
+        let b = r.buf.view_of()[r.buf_pos]
+        r.buf_pos += 1
+        return b
+    }
+    let tmp = r.read_exact(1)?
+    tmp[0]
+}
+
+pub fn StreamReader.read_u16_le(mut r: StreamReader) -> u16 needs { std.sys.Fs } fails { StreamError } {
+    let tmp = std.bytes.Bytes.with_capacity(2)
+    r.read_exact_into(2, mut tmp)?
+    let rd = std.bytes.Reader.new(tmp.view_of())
+    rd.u16_le() ?? fail StreamError.Truncated
+}
+
+pub fn StreamReader.read_u32_le(mut r: StreamReader) -> u32 needs { std.sys.Fs } fails { StreamError } {
+    let tmp = std.bytes.Bytes.with_capacity(4)
+    r.read_exact_into(4, mut tmp)?
+    let rd = std.bytes.Reader.new(tmp.view_of())
+    rd.u32_le() ?? fail StreamError.Truncated
+}
+
+pub fn StreamReader.read_u64_le(mut r: StreamReader) -> u64 needs { std.sys.Fs } fails { StreamError } {
+    let tmp = std.bytes.Bytes.with_capacity(8)
+    r.read_exact_into(8, mut tmp)?
+    let rd = std.bytes.Reader.new(tmp.view_of())
+    rd.u64_le() ?? fail StreamError.Truncated
+}
+
+pub fn StreamReader.read_str_u16(mut r: StreamReader) -> str needs { std.sys.Fs } fails { StreamError } {
+    let len = r.read_u16_le()?.to_u64()
+    if len > r.remaining() {
+        fail StreamError.Malformed
+    }
+    let raw = r.read_exact(len)?
+    std.text.from_utf8(raw) catch {
+        std.Malformed { .. } => { fail StreamError.Malformed }
+    }
+}
+
+pub fn StreamReader.read_str_u32(mut r: StreamReader) -> str needs { std.sys.Fs } fails { StreamError } {
+    let len = r.read_u32_le()?.to_u64()
+    if len > r.remaining() {
+        fail StreamError.Malformed
+    }
+    let raw = r.read_exact(len)?
+    std.text.from_utf8(raw) catch {
+        std.Malformed { .. } => { fail StreamError.Malformed }
+    }
+}
+
+pub fn StreamReader.skip(mut r: StreamReader, count: u64) fails { StreamError } {
+    let cur = r.position()
+    if count > r.limit - cur {
+        fail StreamError.Truncated
+    }
+    r.seek(cur + count)?
+}
+
+// ── FSR1 Header Encoding / Verification ──────────────────────────────
+
+pub fn encode_run_header(h: RunHeader) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(RUN_HEADER_BYTES)
+    out.push_bytes(b"FSR1")
+    out.push_u16_le(RUN_FORMAT_VERSION)
+    out.push_u16_le(0)
+    out.push_u64_le(h.run_seq)
+    out.push_u64_le(h.doc_count)
+    out.push_u64_le(h.term_count)
+    out.push_u64_le(h.trigram_count)
+    out.push_u64_le(h.payload_len)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_run_header(data: [u8], file_size: u64) -> RunHeader fails { StreamError } {
+    if data.len() < RUN_HEADER_BYTES || file_size < RUN_HEADER_BYTES + RUN_TRAILER_BYTES {
+        fail StreamError.Truncated
+    }
+    if data[0] != 'F' || data[1] != 'S' || data[2] != 'R' || data[3] != '1' {
+        fail StreamError.BadMagic
+    }
+    let r = std.bytes.Reader.new(data)
+    let _ = r.skip(4) ?? fail StreamError.Truncated
+    let version = r.u16_le() ?? fail StreamError.Truncated
+    if version != RUN_FORMAT_VERSION {
+        fail StreamError.UnsupportedVersion
+    }
+    let flags = r.u16_le() ?? fail StreamError.Truncated
+    if flags != 0 {
+        fail StreamError.Malformed
+    }
+    let run_seq = r.u64_le() ?? fail StreamError.Truncated
+    let doc_count = r.u64_le() ?? fail StreamError.Truncated
+    let term_count = r.u64_le() ?? fail StreamError.Truncated
+    let trigram_count = r.u64_le() ?? fail StreamError.Truncated
+    let payload_len = r.u64_le() ?? fail StreamError.Truncated
+    if doc_count > MAX_SEGMENT_DOCS || term_count > MAX_SEGMENT_TERMS || trigram_count > MAX_SEGMENT_TERMS {
+        fail StreamError.LimitExceeded
+    }
+    let expected_payload = file_size - RUN_HEADER_BYTES - RUN_TRAILER_BYTES
+    if payload_len != expected_payload {
+        fail StreamError.LengthMismatch
+    }
+    RunHeader {
+        run_seq: run_seq,
+        doc_count: doc_count,
+        term_count: term_count,
+        trigram_count: trigram_count,
+        payload_len: payload_len,
+    }
+}
+
+pub fn verify_run_file(path: str) -> RunHeader needs { std.sys.Fs } fails { StreamError } {
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        std.sys.IoError { kind, .. } => {
+            fail map_io_kind(kind)
+        }
+    }
+    let res = try {
+        verify_run_fd(fd)?
+    } catch {
+        StreamError.Truncated => { close_fd_quiet(move fd); fail StreamError.Truncated }
+        StreamError.BadMagic => { close_fd_quiet(move fd); fail StreamError.BadMagic }
+        StreamError.UnsupportedVersion => { close_fd_quiet(move fd); fail StreamError.UnsupportedVersion }
+        StreamError.LengthMismatch => { close_fd_quiet(move fd); fail StreamError.LengthMismatch }
+        StreamError.ChecksumMismatch => { close_fd_quiet(move fd); fail StreamError.ChecksumMismatch }
+        StreamError.Malformed => { close_fd_quiet(move fd); fail StreamError.Malformed }
+        StreamError.LimitExceeded => { close_fd_quiet(move fd); fail StreamError.LimitExceeded }
+        StreamError.TempLimitExceeded => { close_fd_quiet(move fd); fail StreamError.TempLimitExceeded }
+        StreamError.InsufficientDisk => { close_fd_quiet(move fd); fail StreamError.InsufficientDisk }
+        StreamError.Io => { close_fd_quiet(move fd); fail StreamError.Io }
+    }
+    close_fd_quiet(move fd)
+    res
+}
+
+priv fn verify_run_fd(fd: std.os.Fd) -> RunHeader needs { std.sys.Fs } fails { StreamError } {
+    let fsize = std.sys.Fs.size(fd) catch {
+        std.sys.IoError { kind, .. } => {
+            fail map_io_kind(kind)
+        }
+    }
+    if fsize < RUN_HEADER_BYTES + RUN_TRAILER_BYTES {
+        fail StreamError.Truncated
+    }
+    let hdr_bytes = std.bytes.Bytes.with_capacity(RUN_HEADER_BYTES)
+    let got_hdr = std.sys.Fs.read_at(fd, 0, RUN_HEADER_BYTES, mut hdr_bytes) catch {
+        std.sys.IoError { kind, .. } => {
+            fail map_io_kind(kind)
+        }
+    }
+    if got_hdr != RUN_HEADER_BYTES {
+        fail StreamError.Truncated
+    }
+    let header = decode_run_header(hdr_bytes.view_of(), fsize)?
+    let body_end = RUN_HEADER_BYTES + header.payload_len
+    let expected_crc = compute_crc32c_fd(fd, 0, body_end)?
+    let tr_bytes = std.bytes.Bytes.with_capacity(RUN_TRAILER_BYTES)
+    let got_tr = std.sys.Fs.read_at(fd, body_end, RUN_TRAILER_BYTES, mut tr_bytes) catch {
+        std.sys.IoError { kind, .. } => {
+            fail map_io_kind(kind)
+        }
+    }
+    if got_tr != RUN_TRAILER_BYTES {
+        fail StreamError.Truncated
+    }
+    let tr = std.bytes.Reader.new(tr_bytes.view_of())
+    let actual_crc = tr.u32_le() ?? fail StreamError.Truncated
+    if actual_crc != expected_crc {
+        fail StreamError.ChecksumMismatch
+    }
+    header
+}
+
+// ── RunBuffer Flush -> FSR1 File ─────────────────────────────────────
+
+pub fn flush_run_buffer(path: str, mut buf: RunBuffer, run_seq: u64) -> u64 needs { std.sys.Fs } fails { StreamError } {
+    let n = buf.entries.len()
+    let order_idx: Vec<u64> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        order_idx.push(i)
+        i += 1
+    }
+    order_idx.sort_by { a, b =>
+        std.text.cmp(buf.entries[a].external_id, buf.entries[b].external_id)
+    }
+
+    let w = StreamWriter.create(path)?
+    let wrote_bytes = try {
+        // Reserve 48-byte header at offset 0.
+        let zero_hdr = Vec.filled<u8>(RUN_HEADER_BYTES, 0)
+        w.write_bytes(zero_hdr)?
+
+        // Section 1: Schema fields.
+        w.write_u32_le(buf.schema_fields.len().to_u32())?
+        let si: u64 = 0
+        while si < buf.schema_fields.len() {
+            w.write_str_u16(buf.schema_fields[si])?
+            si += 1
+        }
+
+        // Section 2: Docs sorted by external_id; build transient terms/trigrams while clearing fields.
+        w.write_u32_le(n.to_u32())?
+        let terms: Map<str, Vec<u64>> = Map.new()
+        let trigrams: Map<str, Vec<u64>> = Map.new()
+        let next_active_id: u64 = 1
+        let oi: u64 = 0
+        while oi < n {
+            let pos = order_idx[oi]
+            let rec = buf.entries[pos]
+            let doc_id: u64 = if rec.deleted {
+                0
+            } else {
+                let assigned = next_active_id
+                next_active_id += 1
+                assigned
+            }
+            w.write_u64_le(doc_id)?
+            w.write_u64_le(run_seq)?
+            w.write_u64_le(rec.local_order)?
+            w.write_str_u16(rec.external_id)?
+            w.write_u8(if rec.deleted { 1 } else { 0 })?
+            if rec.deleted {
+                w.write_u16_le(0)?
+            } else {
+                let term_set: Set<str> = Set.new()
+                let tri_set: Set<str> = Set.new()
+                let fkeys = rec.fields.keys_view()
+                w.write_u16_le(fkeys.len().to_u16())?
+                let fi: u64 = 0
+                while fi < fkeys.len() {
+                    let fk = fkeys[fi]
+                    let fidx = find_field_index(buf.schema_fields, fk) catch {
+                        std.Malformed { .. } => { fail StreamError.Malformed }
+                    }
+                    w.write_u16_le(fidx.to_u16())?
+                    let fv = rec.fields.lookup(fk) ?? ""
+                    w.write_str_u32(fv)?
+                    let toks = tokenize_words(fv)
+                    let ti: u64 = 0
+                    while ti < toks.len() {
+                        let _ = term_set.insert(toks[ti].clone())
+                        ti += 1
+                    }
+                    let tris = extract_trigrams(fv)
+                    let gi: u64 = 0
+                    while gi < tris.len() {
+                        let _ = tri_set.insert(tris[gi].clone())
+                        gi += 1
+                    }
+                    fi += 1
+                }
+                let t_items = term_set.items_view()
+                let ti: u64 = 0
+                while ti < t_items.len() {
+                    add_run_posting(mut terms, t_items[ti].clone(), doc_id)
+                    ti += 1
+                }
+                let g_items = tri_set.items_view()
+                let gi: u64 = 0
+                while gi < g_items.len() {
+                    add_run_posting(mut trigrams, g_items[gi].clone(), doc_id)
+                    gi += 1
+                }
+            }
+            // Drop field contents eagerly so docs and postings do not linger together.
+            buf.entries[pos].fields = Map.new()
+            oi += 1
+        }
+        buf.clear()
+
+        // Section 3: Sorted terms + delta-varint postings (removing entries as emitted).
+        let term_keys = sorted_keys(terms.keys_view())
+        let term_count = term_keys.len()
+        w.write_u32_le(term_count.to_u32())?
+        let tki: u64 = 0
+        while tki < term_count {
+            let tk = term_keys[tki]
+            w.write_str_u16(tk)?
+            let plist = terms.remove(tk) ?? []
+            let enc = std.bytes.Bytes.new()
+            encode_postings(plist, mut enc) catch {
+                std.Malformed { .. } => { fail StreamError.Malformed }
+            }
+            w.write_u32_le(enc.len().to_u32())?
+            w.write_bytes(enc.view_of())?
+            tki += 1
+        }
+
+        // Section 4: Sorted trigrams + delta-varint postings.
+        let tri_keys = sorted_keys(trigrams.keys_view())
+        let tri_count = tri_keys.len()
+        w.write_u32_le(tri_count.to_u32())?
+        let gki: u64 = 0
+        while gki < tri_count {
+            let gk = tri_keys[gki]
+            w.write_str_u16(gk)?
+            let plist = trigrams.remove(gk) ?? []
+            let enc = std.bytes.Bytes.new()
+            encode_postings(plist, mut enc) catch {
+                std.Malformed { .. } => { fail StreamError.Malformed }
+            }
+            w.write_u32_le(enc.len().to_u32())?
+            w.write_bytes(enc.view_of())?
+            gki += 1
+        }
+
+        let payload_len = w.written - RUN_HEADER_BYTES
+        let hdr = encode_run_header(RunHeader {
+            run_seq: run_seq,
+            doc_count: n,
+            term_count: term_count,
+            trigram_count: tri_count,
+            payload_len: payload_len,
+        })
+        w.write_header_at_zero(hdr)?
+        w.finalize_crc32c()?
+    } catch {
+        StreamError.Truncated => { w.close(); remove_file_quiet(path); fail StreamError.Truncated }
+        StreamError.BadMagic => { w.close(); remove_file_quiet(path); fail StreamError.BadMagic }
+        StreamError.UnsupportedVersion => { w.close(); remove_file_quiet(path); fail StreamError.UnsupportedVersion }
+        StreamError.LengthMismatch => { w.close(); remove_file_quiet(path); fail StreamError.LengthMismatch }
+        StreamError.ChecksumMismatch => { w.close(); remove_file_quiet(path); fail StreamError.ChecksumMismatch }
+        StreamError.Malformed => { w.close(); remove_file_quiet(path); fail StreamError.Malformed }
+        StreamError.LimitExceeded => { w.close(); remove_file_quiet(path); fail StreamError.LimitExceeded }
+        StreamError.TempLimitExceeded => { w.close(); remove_file_quiet(path); fail StreamError.TempLimitExceeded }
+        StreamError.InsufficientDisk => { w.close(); remove_file_quiet(path); fail StreamError.InsufficientDisk }
+        StreamError.Io => { w.close(); remove_file_quiet(path); fail StreamError.Io }
+    }
+    w.close()
+    wrote_bytes
+}
+
+priv fn add_run_posting(mut map: Map<str, Vec<u64>>, key: str, doc_id: u64) {
+    match map.remove(key) {
+        .Some(list) => {
+            posting_insert(mut list, doc_id)
+            map.insert(key.clone(), move list)
+        }
+        .None => {
+            let created: Vec<u64> = [doc_id]
+            map.insert(key.clone(), move created)
+        }
+    }
+}
+
+// ── Streaming FSR1 Reader (Bounded Buffer, Multi-Section Cursor) ──────
+
+pub linear struct RunReader {
+    pub r: StreamReader,
+    pub header: RunHeader,
+    pub schema_fields: Vec<str>,
+    pub docs_offset: u64,
+    pub docs_remaining: u64,
+    pub terms_offset: u64,
+    pub terms_remaining: u64,
+    pub trigrams_offset: u64,
+    pub trigrams_remaining: u64,
+    pub prev_ext_id: str,
+    pub has_prev_doc: bool,
+    pub prev_term: str,
+    pub has_prev_term: bool,
+    pub prev_tri: str,
+    pub has_prev_tri: bool,
+    pub cur_doc: Option<RunDocRecord>,
+    pub cur_term: Option<RunPostingEntry>,
+    pub cur_tri: Option<RunPostingEntry>,
+    pub scratch: std.bytes.Bytes,
+    pub max_active_id: u64,
+}
+
+pub fn RunReader.open(path: str) -> RunReader needs { std.sys.Fs } fails { StreamError } {
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        std.sys.IoError { kind, .. } => {
+            fail map_io_kind(kind)
+        }
+    }
+    let header_res: Option<RunHeader> = try {
+        Option.Some(verify_run_fd(fd)?)
+    } catch {
+        StreamError.Truncated => { close_fd_quiet(move fd); fail StreamError.Truncated }
+        StreamError.BadMagic => { close_fd_quiet(move fd); fail StreamError.BadMagic }
+        StreamError.UnsupportedVersion => { close_fd_quiet(move fd); fail StreamError.UnsupportedVersion }
+        StreamError.LengthMismatch => { close_fd_quiet(move fd); fail StreamError.LengthMismatch }
+        StreamError.ChecksumMismatch => { close_fd_quiet(move fd); fail StreamError.ChecksumMismatch }
+        StreamError.Malformed => { close_fd_quiet(move fd); fail StreamError.Malformed }
+        StreamError.LimitExceeded => { close_fd_quiet(move fd); fail StreamError.LimitExceeded }
+        StreamError.TempLimitExceeded => { close_fd_quiet(move fd); fail StreamError.TempLimitExceeded }
+        StreamError.InsufficientDisk => { close_fd_quiet(move fd); fail StreamError.InsufficientDisk }
+        StreamError.Io => { close_fd_quiet(move fd); fail StreamError.Io }
+    }
+    let header = match header_res {
+        .Some(h) => h,
+        .None => { close_fd_quiet(move fd); fail StreamError.Malformed }
+    }
+    let payload_end = RUN_HEADER_BYTES + header.payload_len
+    let sr = StreamReader.from_fd(move fd, RUN_HEADER_BYTES, payload_end)
+
+    let indexed = try {
+        scan_run_sections(mut sr, header)?
+    } catch {
+        StreamError.Truncated => { sr.close(); fail StreamError.Truncated }
+        StreamError.BadMagic => { sr.close(); fail StreamError.BadMagic }
+        StreamError.UnsupportedVersion => { sr.close(); fail StreamError.UnsupportedVersion }
+        StreamError.LengthMismatch => { sr.close(); fail StreamError.LengthMismatch }
+        StreamError.ChecksumMismatch => { sr.close(); fail StreamError.ChecksumMismatch }
+        StreamError.Malformed => { sr.close(); fail StreamError.Malformed }
+        StreamError.LimitExceeded => { sr.close(); fail StreamError.LimitExceeded }
+        StreamError.TempLimitExceeded => { sr.close(); fail StreamError.TempLimitExceeded }
+        StreamError.InsufficientDisk => { sr.close(); fail StreamError.InsufficientDisk }
+        StreamError.Io => { sr.close(); fail StreamError.Io }
+    }
+
+    RunReader {
+        r: sr,
+        header: header,
+        schema_fields: indexed.0,
+        docs_offset: indexed.1,
+        docs_remaining: header.doc_count,
+        terms_offset: indexed.2,
+        terms_remaining: header.term_count,
+        trigrams_offset: indexed.3,
+        trigrams_remaining: header.trigram_count,
+        prev_ext_id: "",
+        has_prev_doc: false,
+        prev_term: "",
+        has_prev_term: false,
+        prev_tri: "",
+        has_prev_tri: false,
+        cur_doc: .None,
+        cur_term: .None,
+        cur_tri: .None,
+        scratch: std.bytes.Bytes.with_capacity(1024),
+        max_active_id: indexed.4,
+    }
+}
+
+priv fn scan_run_sections(mut r: StreamReader, h: RunHeader) -> (Vec<str>, u64, u64, u64, u64) needs { std.sys.Fs } fails { StreamError } {
+    // 1. Schema
+    let schema_count = r.read_u32_le()?.to_u64()
+    if schema_count > MAX_SEGMENT_FIELDS {
+        fail StreamError.LimitExceeded
+    }
+    let schema: Vec<str> = Vec.with_capacity(schema_count)
+    let si: u64 = 0
+    while si < schema_count {
+        let fname = r.read_str_u16()?
+        schema.push(move fname)
+        si += 1
+    }
+
+    // 2. Docs section metadata + skip scan (validating counts, offsets, order, UTF-8 bounds)
+    let doc_count = r.read_u32_le()?.to_u64()
+    if doc_count != h.doc_count {
+        fail StreamError.Malformed
+    }
+    let docs_offset = r.position()
+    let prev_ext = ""
+    let has_prev = false
+    let max_active: u64 = 0
+    let di: u64 = 0
+    while di < doc_count {
+        let internal_id = r.read_u64_le()?
+        let _rseq = r.read_u64_le()?
+        let _lord = r.read_u64_le()?
+        let ext_id = r.read_str_u16()?
+        if ext_id.is_empty() {
+            fail StreamError.Malformed
+        }
+        if has_prev && std.text.cmp(ext_id, prev_ext) != Ordering.Greater {
+            fail StreamError.Malformed
+        }
+        prev_ext = ext_id
+        has_prev = true
+        let del = r.read_u8()?
+        if del > 1 {
+            fail StreamError.Malformed
+        }
+        if del == 0 {
+            if internal_id == 0 || internal_id > MAX_SEGMENT_DOCS {
+                fail StreamError.Malformed
+            }
+            if internal_id > max_active {
+                max_active = internal_id
+            }
+        } else if internal_id != 0 {
+            fail StreamError.Malformed
+        }
+        let fcount = r.read_u16_le()?.to_u64()
+        if fcount > MAX_SEGMENT_FIELDS {
+            fail StreamError.LimitExceeded
+        }
+        let fi: u64 = 0
+        while fi < fcount {
+            let fidx = r.read_u16_le()?.to_u64()
+            if fidx >= schema.len() {
+                fail StreamError.Malformed
+            }
+            let vlen = r.read_u32_le()?.to_u64()
+            r.skip(vlen)?
+            fi += 1
+        }
+        di += 1
+    }
+
+    // 3. Terms section metadata + skip scan
+    let term_count = r.read_u32_le()?.to_u64()
+    if term_count != h.term_count {
+        fail StreamError.Malformed
+    }
+    let terms_offset = r.position()
+    let ti: u64 = 0
+    while ti < term_count {
+        let klen = r.read_u16_le()?.to_u64()
+        r.skip(klen)?
+        let plen = r.read_u32_le()?.to_u64()
+        r.skip(plen)?
+        ti += 1
+    }
+
+    // 4. Trigrams section metadata + skip scan
+    let tri_count = r.read_u32_le()?.to_u64()
+    if tri_count != h.trigram_count {
+        fail StreamError.Malformed
+    }
+    let trigrams_offset = r.position()
+    let gi: u64 = 0
+    while gi < tri_count {
+        let klen = r.read_u16_le()?.to_u64()
+        r.skip(klen)?
+        let plen = r.read_u32_le()?.to_u64()
+        r.skip(plen)?
+        gi += 1
+    }
+
+    if r.remaining() != 0 {
+        fail StreamError.Malformed
+    }
+    (schema, docs_offset, terms_offset, trigrams_offset, max_active)
+}
+
+pub fn RunReader.begin_docs(mut rr: RunReader) needs { std.sys.Fs } fails { StreamError } {
+    rr.r.seek(rr.docs_offset)?
+    rr.docs_remaining = rr.header.doc_count
+    rr.prev_ext_id = ""
+    rr.has_prev_doc = false
+    rr.advance_doc()?
+}
+
+pub fn RunReader.advance_doc(mut rr: RunReader) needs { std.sys.Fs } fails { StreamError } {
+    if rr.docs_remaining == 0 {
+        rr.cur_doc = .None
+        return
+    }
+    let internal_id = rr.r.read_u64_le()?
+    let run_seq = rr.r.read_u64_le()?
+    let local_order = rr.r.read_u64_le()?
+    let ext_id = rr.r.read_str_u16()?
+    if rr.has_prev_doc && std.text.cmp(ext_id, rr.prev_ext_id) != Ordering.Greater {
+        fail StreamError.Malformed
+    }
+    rr.prev_ext_id = ext_id.clone()
+    rr.has_prev_doc = true
+    let del = rr.r.read_u8()?
+    if del > 1 {
+        fail StreamError.Malformed
+    }
+    let deleted = del == 1
+    let fcount = rr.r.read_u16_le()?.to_u64()
+    if fcount > MAX_SEGMENT_FIELDS {
+        fail StreamError.LimitExceeded
+    }
+    let fields: Map<str, str> = Map.new()
+    let fi: u64 = 0
+    while fi < fcount {
+        let fidx = rr.r.read_u16_le()?.to_u64()
+        if fidx >= rr.schema_fields.len() {
+            fail StreamError.Malformed
+        }
+        let val = rr.r.read_str_u32()?
+        fields.insert(rr.schema_fields[fidx].clone(), move val)
+        fi += 1
+    }
+    rr.docs_remaining -= 1
+    rr.cur_doc = .Some(RunDocRecord {
+        internal_id: internal_id,
+        run_seq: run_seq,
+        local_order: local_order,
+        external_id: ext_id,
+        deleted: deleted,
+        fields: fields,
+    })
+}
+
+pub fn RunReader.begin_terms(mut rr: RunReader) needs { std.sys.Fs } fails { StreamError } {
+    rr.cur_doc = .None
+    rr.r.seek(rr.terms_offset)?
+    rr.terms_remaining = rr.header.term_count
+    rr.prev_term = ""
+    rr.has_prev_term = false
+    rr.advance_term()?
+}
+
+pub fn RunReader.advance_term(mut rr: RunReader) needs { std.sys.Fs } fails { StreamError } {
+    if rr.terms_remaining == 0 {
+        rr.cur_term = .None
+        return
+    }
+    let term = rr.r.read_str_u16()?
+    if rr.has_prev_term && std.text.cmp(term, rr.prev_term) != Ordering.Greater {
+        fail StreamError.Malformed
+    }
+    rr.prev_term = term.clone()
+    rr.has_prev_term = true
+    let plen = rr.r.read_u32_le()?.to_u64()
+    rr.scratch.clear()
+    rr.r.read_exact_into(plen, mut rr.scratch)?
+    let ids = decode_postings(rr.scratch.view_of(), MAX_SEGMENT_POSTINGS) catch {
+        std.Malformed { .. } => { fail StreamError.Malformed }
+    }
+    rr.terms_remaining -= 1
+    rr.cur_term = .Some(RunPostingEntry { key: term, ids: ids })
+}
+
+pub fn RunReader.begin_trigrams(mut rr: RunReader) needs { std.sys.Fs } fails { StreamError } {
+    rr.cur_term = .None
+    rr.r.seek(rr.trigrams_offset)?
+    rr.trigrams_remaining = rr.header.trigram_count
+    rr.prev_tri = ""
+    rr.has_prev_tri = false
+    rr.advance_trigram()?
+}
+
+pub fn RunReader.advance_trigram(mut rr: RunReader) needs { std.sys.Fs } fails { StreamError } {
+    if rr.trigrams_remaining == 0 {
+        rr.cur_tri = .None
+        return
+    }
+    let tri = rr.r.read_str_u16()?
+    if rr.has_prev_tri && std.text.cmp(tri, rr.prev_tri) != Ordering.Greater {
+        fail StreamError.Malformed
+    }
+    rr.prev_tri = tri.clone()
+    rr.has_prev_tri = true
+    let plen = rr.r.read_u32_le()?.to_u64()
+    rr.scratch.clear()
+    rr.r.read_exact_into(plen, mut rr.scratch)?
+    let ids = decode_postings(rr.scratch.view_of(), MAX_SEGMENT_POSTINGS) catch {
+        std.Malformed { .. } => { fail StreamError.Malformed }
+    }
+    rr.trigrams_remaining -= 1
+    rr.cur_tri = .Some(RunPostingEntry { key: tri, ids: ids })
+}
+
+pub fn RunReader.close(move rr: RunReader) needs { std.sys.Fs } {
+    let RunReader { r, .. } = rr
+    r.close()
+}
+
+// ── Temporary File Lifecycle & Crash Recovery ─────────────────────────
+
+pub fn remove_file_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn cleanup_build_dir(build_dir: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove_tree(build_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn cleanup_stale_tmp_dirs(index_path: str) needs { std.sys.Fs } {
+    let tmp_root = std.path.join(index_path, ".tmp")
+    let exists = std.sys.Fs.exists(tmp_root) catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        return
+    }
+    let entries = std.sys.Fs.list(tmp_root) catch {
+        std.sys.IoError { .. } => []
+    }
+    let i: u64 = 0
+    while i < entries.len() {
+        let e = entries[i]
+        if e.name.contains(".build-") {
+            cleanup_build_dir(std.path.join(tmp_root, e.name))
+        }
+        i += 1
+    }
+}
+
+// ── Bounded k-Way External Merge (FS-095) ─────────────────────────────
+
+priv fn close_readers(move readers: Vec<RunReader>) needs { std.sys.Fs } {
+    let _ = readers.drain_with { move rr => rr.close() }
+}
+
+priv fn write_u32_at(mut w: StreamWriter, offset: u64, val: u32) needs { std.sys.Fs } fails { StreamError } {
+    w.flush()?
+    let b = std.bytes.Bytes.with_capacity(4)
+    b.push_u32_le(val)
+    let _ = std.sys.Fs.write_at(w.fd, offset, b.view_of()) catch {
+        std.sys.IoError { kind, .. } => {
+            fail map_io_kind(kind)
+        }
+    }
+}
+
+priv fn encode_fss_header(doc_count: u64, payload_len: u64) -> Vec<u8> {
+    let h = std.bytes.Bytes.with_capacity(SEGMENT_HEADER_BYTES)
+    h.push_bytes(b"FSS1")
+    h.push_u16_le(SEGMENT_FORMAT_VERSION)
+    h.push_u16_le(0)
+    h.push_u64_le(doc_count)
+    h.push_u64_le(payload_len)
+    std.bytes.Bytes.into_vec(move h)
+}
+
+priv fn sort_and_dedup_u64(mut ids: Vec<u64>) {
+    if ids.len() <= 1 {
+        return
+    }
+    ids.sort()
+    let write_idx: u64 = 1
+    let read_idx: u64 = 1
+    while read_idx < ids.len() {
+        if ids[read_idx] != ids[write_idx - 1] {
+            ids[write_idx] = ids[read_idx]
+            write_idx += 1
+        }
+        read_idx += 1
+    }
+    while ids.len() > write_idx {
+        let _ = ids.pop() catch { NotFound => 0 }
+    }
+}
+
+priv fn find_schema_pos(schema: [str], field: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < schema.len() {
+        if schema[i] == field {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_newer_version(cand_seq: u64, cand_order: u64, best_seq: u64, best_order: u64) -> bool {
+    if cand_seq > best_seq {
+        return true
+    }
+    cand_seq == best_seq && cand_order > best_order
+}
+
+/// Merges `run_paths` (1..=merge_fan_in verified FSR1 runs) into either:
+/// - an intermediate FSR1 run (`as_final_fss = false`), retaining tombstones and (run_seq, local_order)
+/// - a final immutable FSS1 segment (`as_final_fss = true`), dropping tombstones and emitting compact IDs 1..=active
+///
+/// Returns `(bytes_written, active_doc_count)`.
+pub fn merge_run_group(
+    run_paths: [str],
+    out_path: str,
+    as_final_fss: bool,
+    fallback_schema: [str],
+) -> (u64, u64) needs { std.sys.Fs } fails { StreamError } {
+    let readers = Vec.new_linear<RunReader>()
+    let unified_schema: Vec<str> = []
+    let max_run_seq: u64 = 0
+
+    let si: u64 = 0
+    while si < fallback_schema.len() {
+        if find_schema_pos(unified_schema.view_of(), fallback_schema[si]).is_none() {
+            if unified_schema.len() >= MAX_SEGMENT_FIELDS {
+                close_readers(move readers)
+                fail StreamError.LimitExceeded
+            }
+            unified_schema.push(fallback_schema[si].clone())
+        }
+        si += 1
+    }
+
+    let ri: u64 = 0
+    while ri < run_paths.len() {
+        let rr_res: Option<RunReader> = try {
+            Option.Some(RunReader.open(run_paths[ri])?)
+        } catch {
+            StreamError.Truncated => { close_readers(move readers); fail StreamError.Truncated }
+            StreamError.BadMagic => { close_readers(move readers); fail StreamError.BadMagic }
+            StreamError.UnsupportedVersion => { close_readers(move readers); fail StreamError.UnsupportedVersion }
+            StreamError.LengthMismatch => { close_readers(move readers); fail StreamError.LengthMismatch }
+            StreamError.ChecksumMismatch => { close_readers(move readers); fail StreamError.ChecksumMismatch }
+            StreamError.Malformed => { close_readers(move readers); fail StreamError.Malformed }
+            StreamError.LimitExceeded => { close_readers(move readers); fail StreamError.LimitExceeded }
+            StreamError.TempLimitExceeded => { close_readers(move readers); fail StreamError.TempLimitExceeded }
+            StreamError.InsufficientDisk => { close_readers(move readers); fail StreamError.InsufficientDisk }
+            StreamError.Io => { close_readers(move readers); fail StreamError.Io }
+        }
+        match rr_res {
+            .Some(rr) => {
+                if rr.header.run_seq > max_run_seq {
+                    max_run_seq = rr.header.run_seq
+                }
+                let fi: u64 = 0
+                while fi < rr.schema_fields.len() {
+                    let fname = rr.schema_fields[fi]
+                    if find_schema_pos(unified_schema.view_of(), fname).is_none() {
+                        if unified_schema.len() >= MAX_SEGMENT_FIELDS {
+                            rr.close()
+                            close_readers(move readers)
+                            fail StreamError.LimitExceeded
+                        }
+                        unified_schema.push(fname.clone())
+                    }
+                    fi += 1
+                }
+                readers.push_linear(move rr)
+            }
+            .None => {}
+        }
+        ri += 1
+    }
+
+    let k = readers.len()
+    let id_maps: Vec<Vec<u32>> = Vec.with_capacity(k)
+    let init_i: u64 = 0
+    while init_i < k {
+        let cap = readers[init_i].max_active_id
+        id_maps.push(Vec.filled<u32>(cap, 0))
+        init_i += 1
+    }
+
+    let w_res: Option<StreamWriter> = try {
+        Option.Some(StreamWriter.create(out_path)?)
+    } catch {
+        StreamError.Truncated => { close_readers(move readers); fail StreamError.Truncated }
+        StreamError.BadMagic => { close_readers(move readers); fail StreamError.BadMagic }
+        StreamError.UnsupportedVersion => { close_readers(move readers); fail StreamError.UnsupportedVersion }
+        StreamError.LengthMismatch => { close_readers(move readers); fail StreamError.LengthMismatch }
+        StreamError.ChecksumMismatch => { close_readers(move readers); fail StreamError.ChecksumMismatch }
+        StreamError.Malformed => { close_readers(move readers); fail StreamError.Malformed }
+        StreamError.LimitExceeded => { close_readers(move readers); fail StreamError.LimitExceeded }
+        StreamError.TempLimitExceeded => { close_readers(move readers); fail StreamError.TempLimitExceeded }
+        StreamError.InsufficientDisk => { close_readers(move readers); fail StreamError.InsufficientDisk }
+        StreamError.Io => { close_readers(move readers); fail StreamError.Io }
+    }
+    let w = match w_res {
+        .Some(wr) => wr,
+        .None => { close_readers(move readers); fail StreamError.Io }
+    }
+
+    let out_stats: (u64, u64) = try {
+        let header_bytes = if as_final_fss { SEGMENT_HEADER_BYTES } else { RUN_HEADER_BYTES }
+        let zero_hdr = Vec.filled<u8>(header_bytes, 0)
+        w.write_bytes(zero_hdr)?
+
+        // Section 1: Unified schema fields.
+        w.write_u32_le(unified_schema.len().to_u32())?
+        let sci: u64 = 0
+        while sci < unified_schema.len() {
+            w.write_str_u16(unified_schema[sci])?
+            sci += 1
+        }
+
+        // Section 2: k-way merge docs sorted by external_id, superseding by (run_seq, local_order).
+        let doc_count_offset = w.written
+        w.write_u32_le(0)?
+        let bi: u64 = 0
+        while bi < k {
+            readers[bi].begin_docs()?
+            bi += 1
+        }
+
+        let emitted_docs: u64 = 0
+        let next_active_id: u64 = 1
+        loop {
+            let min_ext = ""
+            let has_min = false
+            let mi: u64 = 0
+            while mi < k {
+                if readers[mi].cur_doc is .Some(d) {
+                    if !has_min || std.text.cmp(d.external_id, min_ext) == Ordering.Less {
+                        min_ext = d.external_id.clone()
+                        has_min = true
+                    }
+                }
+                mi += 1
+            }
+            if !has_min {
+                break
+            }
+
+            let win_reader: u64 = 0
+            let win_internal_id: u64 = 0
+            let win_seq: u64 = 0
+            let win_order: u64 = 0
+            let win_deleted = false
+            let win_fields: Map<str, str> = Map.new()
+            let has_win = false
+
+            let ci: u64 = 0
+            while ci < k {
+                let matches_ext = if readers[ci].cur_doc is .Some(d) {
+                    d.external_id == min_ext
+                } else {
+                    false
+                }
+                if matches_ext {
+                    if readers[ci].cur_doc is .Some(d) {
+                        if !has_win || is_newer_version(d.run_seq, d.local_order, win_seq, win_order) {
+                            win_reader = ci
+                            win_internal_id = d.internal_id
+                            win_seq = d.run_seq
+                            win_order = d.local_order
+                            win_deleted = d.deleted
+                            win_fields = d.fields.clone()
+                            has_win = true
+                        }
+                    }
+                    readers[ci].advance_doc()?
+                }
+                ci += 1
+            }
+
+            if has_win {
+                if as_final_fss {
+                    if !win_deleted {
+                        let out_id = next_active_id
+                        next_active_id += 1
+                        if out_id > MAX_SEGMENT_DOCS {
+                            fail StreamError.LimitExceeded
+                        }
+                        if win_internal_id >= 1 && win_internal_id <= id_maps[win_reader].len() {
+                            id_maps[win_reader][win_internal_id - 1] = out_id.to_u32()
+                        }
+                        w.write_u64_le(out_id)?
+                        w.write_str_u16(min_ext)?
+                        w.write_u8(0)?
+                        let fkeys = win_fields.keys_view()
+                        w.write_u16_le(fkeys.len().to_u16())?
+                        let fi: u64 = 0
+                        while fi < fkeys.len() {
+                            let fk = fkeys[fi]
+                            let fidx = find_field_index(unified_schema.view_of(), fk) catch {
+                                std.Malformed { .. } => { fail StreamError.Malformed }
+                            }
+                            w.write_u16_le(fidx.to_u16())?
+                            let fv = win_fields.lookup(fk) ?? ""
+                            w.write_str_u32(fv)?
+                            fi += 1
+                        }
+                        emitted_docs += 1
+                    }
+                } else {
+                    let out_id: u64 = if win_deleted {
+                        0
+                    } else {
+                        let assigned = next_active_id
+                        next_active_id += 1
+                        if assigned > MAX_SEGMENT_DOCS {
+                            fail StreamError.LimitExceeded
+                        }
+                        if win_internal_id >= 1 && win_internal_id <= id_maps[win_reader].len() {
+                            id_maps[win_reader][win_internal_id - 1] = assigned.to_u32()
+                        }
+                        assigned
+                    }
+                    w.write_u64_le(out_id)?
+                    w.write_u64_le(win_seq)?
+                    w.write_u64_le(win_order)?
+                    w.write_str_u16(min_ext)?
+                    w.write_u8(if win_deleted { 1 } else { 0 })?
+                    if win_deleted {
+                        w.write_u16_le(0)?
+                    } else {
+                        let fkeys = win_fields.keys_view()
+                        w.write_u16_le(fkeys.len().to_u16())?
+                        let fi: u64 = 0
+                        while fi < fkeys.len() {
+                            let fk = fkeys[fi]
+                            let fidx = find_field_index(unified_schema.view_of(), fk) catch {
+                                std.Malformed { .. } => { fail StreamError.Malformed }
+                            }
+                            w.write_u16_le(fidx.to_u16())?
+                            let fv = win_fields.lookup(fk) ?? ""
+                            w.write_str_u32(fv)?
+                            fi += 1
+                        }
+                    }
+                    emitted_docs += 1
+                }
+            }
+        }
+        write_u32_at(mut w, doc_count_offset, emitted_docs.to_u32())?
+
+        // Section 3: k-way merge sorted terms with reusable posting encode buffer.
+        let term_count_offset = w.written
+        w.write_u32_le(0)?
+        let tb: u64 = 0
+        while tb < k {
+            readers[tb].begin_terms()?
+            tb += 1
+        }
+        let enc_buf = std.bytes.Bytes.new()
+        let merged_ids: Vec<u64> = []
+        let emitted_terms: u64 = 0
+        loop {
+            let min_key = ""
+            let has_key = false
+            let mi: u64 = 0
+            while mi < k {
+                if readers[mi].cur_term is .Some(entry) {
+                    if !has_key || std.text.cmp(entry.key, min_key) == Ordering.Less {
+                        min_key = entry.key.clone()
+                        has_key = true
+                    }
+                }
+                mi += 1
+            }
+            if !has_key {
+                break
+            }
+            merged_ids.clear()
+            let needs_sort = false
+            let prev_mapped: u64 = 0
+            let ci: u64 = 0
+            while ci < k {
+                let matches_key = if readers[ci].cur_term is .Some(entry) {
+                    entry.key == min_key
+                } else {
+                    false
+                }
+                if matches_key {
+                    if readers[ci].cur_term is .Some(entry) {
+                        let pi: u64 = 0
+                        while pi < entry.ids.len() {
+                            let old_id = entry.ids[pi]
+                            if old_id >= 1 && old_id <= id_maps[ci].len() {
+                                let mapped = id_maps[ci][old_id - 1].to_u64()
+                                if mapped != 0 {
+                                    if !merged_ids.is_empty() && mapped <= prev_mapped {
+                                        needs_sort = true
+                                    }
+                                    prev_mapped = mapped
+                                    merged_ids.push(mapped)
+                                }
+                            }
+                            pi += 1
+                        }
+                    }
+                    readers[ci].advance_term()?
+                }
+                ci += 1
+            }
+            if !merged_ids.is_empty() {
+                if needs_sort {
+                    sort_and_dedup_u64(mut merged_ids)
+                }
+                enc_buf.clear()
+                encode_postings(merged_ids, mut enc_buf) catch {
+                    std.Malformed { .. } => { fail StreamError.Malformed }
+                }
+                w.write_str_u16(min_key)?
+                w.write_u32_le(enc_buf.len().to_u32())?
+                w.write_bytes(enc_buf.view_of())?
+                emitted_terms += 1
+            }
+        }
+        write_u32_at(mut w, term_count_offset, emitted_terms.to_u32())?
+
+        // Section 4: k-way merge sorted trigrams.
+        let tri_count_offset = w.written
+        w.write_u32_le(0)?
+        let gb: u64 = 0
+        while gb < k {
+            readers[gb].begin_trigrams()?
+            gb += 1
+        }
+        let emitted_tris: u64 = 0
+        loop {
+            let min_key = ""
+            let has_key = false
+            let mi: u64 = 0
+            while mi < k {
+                if readers[mi].cur_tri is .Some(entry) {
+                    if !has_key || std.text.cmp(entry.key, min_key) == Ordering.Less {
+                        min_key = entry.key.clone()
+                        has_key = true
+                    }
+                }
+                mi += 1
+            }
+            if !has_key {
+                break
+            }
+            merged_ids.clear()
+            let needs_sort = false
+            let prev_mapped: u64 = 0
+            let ci: u64 = 0
+            while ci < k {
+                let matches_key = if readers[ci].cur_tri is .Some(entry) {
+                    entry.key == min_key
+                } else {
+                    false
+                }
+                if matches_key {
+                    if readers[ci].cur_tri is .Some(entry) {
+                        let pi: u64 = 0
+                        while pi < entry.ids.len() {
+                            let old_id = entry.ids[pi]
+                            if old_id >= 1 && old_id <= id_maps[ci].len() {
+                                let mapped = id_maps[ci][old_id - 1].to_u64()
+                                if mapped != 0 {
+                                    if !merged_ids.is_empty() && mapped <= prev_mapped {
+                                        needs_sort = true
+                                    }
+                                    prev_mapped = mapped
+                                    merged_ids.push(mapped)
+                                }
+                            }
+                            pi += 1
+                        }
+                    }
+                    readers[ci].advance_trigram()?
+                }
+                ci += 1
+            }
+            if !merged_ids.is_empty() {
+                if needs_sort {
+                    sort_and_dedup_u64(mut merged_ids)
+                }
+                enc_buf.clear()
+                encode_postings(merged_ids, mut enc_buf) catch {
+                    std.Malformed { .. } => { fail StreamError.Malformed }
+                }
+                w.write_str_u16(min_key)?
+                w.write_u32_le(enc_buf.len().to_u32())?
+                w.write_bytes(enc_buf.view_of())?
+                emitted_tris += 1
+            }
+        }
+        write_u32_at(mut w, tri_count_offset, emitted_tris.to_u32())?
+
+        // Section 5 (FSS1 only): zero tombstones.
+        if as_final_fss {
+            w.write_u32_le(0)?
+        }
+
+        let payload_len = w.written - header_bytes
+        let final_hdr = if as_final_fss {
+            encode_fss_header(emitted_docs, payload_len)
+        } else {
+            encode_run_header(RunHeader {
+                run_seq: max_run_seq,
+                doc_count: emitted_docs,
+                term_count: emitted_terms,
+                trigram_count: emitted_tris,
+                payload_len: payload_len,
+            })
+        }
+        w.write_header_at_zero(final_hdr)?
+        let total_bytes = w.finalize_crc32c()?
+        let active_docs = if next_active_id > 0 { next_active_id - 1 } else { 0 }
+        (total_bytes, active_docs)
+    } catch {
+        StreamError.Truncated => { w.close(); close_readers(move readers); remove_file_quiet(out_path); fail StreamError.Truncated }
+        StreamError.BadMagic => { w.close(); close_readers(move readers); remove_file_quiet(out_path); fail StreamError.BadMagic }
+        StreamError.UnsupportedVersion => { w.close(); close_readers(move readers); remove_file_quiet(out_path); fail StreamError.UnsupportedVersion }
+        StreamError.LengthMismatch => { w.close(); close_readers(move readers); remove_file_quiet(out_path); fail StreamError.LengthMismatch }
+        StreamError.ChecksumMismatch => { w.close(); close_readers(move readers); remove_file_quiet(out_path); fail StreamError.ChecksumMismatch }
+        StreamError.Malformed => { w.close(); close_readers(move readers); remove_file_quiet(out_path); fail StreamError.Malformed }
+        StreamError.LimitExceeded => { w.close(); close_readers(move readers); remove_file_quiet(out_path); fail StreamError.LimitExceeded }
+        StreamError.TempLimitExceeded => { w.close(); close_readers(move readers); remove_file_quiet(out_path); fail StreamError.TempLimitExceeded }
+        StreamError.InsufficientDisk => { w.close(); close_readers(move readers); remove_file_quiet(out_path); fail StreamError.InsufficientDisk }
+        StreamError.Io => { w.close(); close_readers(move readers); remove_file_quiet(out_path); fail StreamError.Io }
+    }
+
+    close_readers(move readers)
+    if as_final_fss {
+        let sync_res = try {
+            w.sync_and_close()?
+            true
+        } catch {
+            StreamError.Truncated => { remove_file_quiet(out_path); fail StreamError.Truncated }
+            StreamError.BadMagic => { remove_file_quiet(out_path); fail StreamError.BadMagic }
+            StreamError.UnsupportedVersion => { remove_file_quiet(out_path); fail StreamError.UnsupportedVersion }
+            StreamError.LengthMismatch => { remove_file_quiet(out_path); fail StreamError.LengthMismatch }
+            StreamError.ChecksumMismatch => { remove_file_quiet(out_path); fail StreamError.ChecksumMismatch }
+            StreamError.Malformed => { remove_file_quiet(out_path); fail StreamError.Malformed }
+            StreamError.LimitExceeded => { remove_file_quiet(out_path); fail StreamError.LimitExceeded }
+            StreamError.TempLimitExceeded => { remove_file_quiet(out_path); fail StreamError.TempLimitExceeded }
+            StreamError.InsufficientDisk => { remove_file_quiet(out_path); fail StreamError.InsufficientDisk }
+            StreamError.Io => { remove_file_quiet(out_path); fail StreamError.Io }
+        }
+        let _ = sync_res
+    } else {
+        w.close()
+    }
+    out_stats
+}
+
+// ── StreamingIndexBuilder (End-to-End Bounded Build -> FSS1) ──────────
+
+pub struct StreamingBuilder {
+    pub index_name: str,
+    pub index_path: str,
+    pub build_dir: str,
+    pub config: StreamingConfig,
+    pub buf: RunBuffer,
+    pub run_paths: Vec<str>,
+    pub run_sizes: Vec<u64>,
+    pub next_run_seq: u64,
+    pub current_temp_bytes: u64,
+    pub stats: StreamingStats,
+}
+
+pub fn StreamingBuilder.new(
+    index_name: str,
+    index_path: str,
+    build_id: str,
+    schema_fields: Vec<str>,
+    config: StreamingConfig,
+) -> StreamingBuilder needs { std.sys.Fs } fails { StreamError } {
+    let norm_cfg = config.normalized()
+    let tmp_root = std.path.join(index_path, ".tmp")
+    let build_dir = std.path.join(tmp_root, "${index_name}.build-${build_id}")
+    std.sys.Fs.make_dir_all(build_dir) catch {
+        std.sys.IoError { kind, .. } => {
+            fail map_io_kind(kind)
+        }
+    }
+    StreamingBuilder {
+        index_name: index_name.clone(),
+        index_path: index_path.clone(),
+        build_dir: build_dir,
+        config: norm_cfg,
+        buf: RunBuffer.new(schema_fields, norm_cfg.memory_budget_bytes),
+        run_paths: [],
+        run_sizes: [],
+        next_run_seq: 1,
+        current_temp_bytes: 0,
+        stats: StreamingStats.zero(),
+    }
+}
+
+priv fn record_heap_watermark(mut sb: StreamingBuilder) {
+    let cur = sb.buf.estimated_bytes
+    sb.stats.estimated_heap_bytes = cur
+    if cur > sb.stats.peak_estimated_heap_bytes {
+        sb.stats.peak_estimated_heap_bytes = cur
+    }
+}
+
+priv fn record_temp_added(mut sb: StreamingBuilder, bytes: u64) fails { StreamError } {
+    sb.stats.temp_bytes_written += bytes
+    sb.current_temp_bytes += bytes
+    if sb.current_temp_bytes > sb.stats.peak_temp_bytes {
+        sb.stats.peak_temp_bytes = sb.current_temp_bytes
+    }
+    if sb.config.max_temp_bytes > 0 && sb.current_temp_bytes > sb.config.max_temp_bytes {
+        fail StreamError.TempLimitExceeded
+    }
+}
+
+priv fn record_temp_removed(mut sb: StreamingBuilder, bytes: u64) {
+    if sb.current_temp_bytes >= bytes {
+        sb.current_temp_bytes -= bytes
+    } else {
+        sb.current_temp_bytes = 0
+    }
+}
+
+pub fn StreamingBuilder.flush_pending(mut sb: StreamingBuilder) needs { std.sys.Fs } fails { StreamError } {
+    if sb.buf.is_empty() {
+        return
+    }
+    let seq = sb.next_run_seq
+    sb.next_run_seq += 1
+    let run_path = std.path.join(sb.build_dir, "run-${seq}.fsr")
+    let wrote = flush_run_buffer(run_path, mut sb.buf, seq) catch {
+        StreamError.Truncated => { cleanup_build_dir(sb.build_dir); fail StreamError.Truncated }
+        StreamError.BadMagic => { cleanup_build_dir(sb.build_dir); fail StreamError.BadMagic }
+        StreamError.UnsupportedVersion => { cleanup_build_dir(sb.build_dir); fail StreamError.UnsupportedVersion }
+        StreamError.LengthMismatch => { cleanup_build_dir(sb.build_dir); fail StreamError.LengthMismatch }
+        StreamError.ChecksumMismatch => { cleanup_build_dir(sb.build_dir); fail StreamError.ChecksumMismatch }
+        StreamError.Malformed => { cleanup_build_dir(sb.build_dir); fail StreamError.Malformed }
+        StreamError.LimitExceeded => { cleanup_build_dir(sb.build_dir); fail StreamError.LimitExceeded }
+        StreamError.TempLimitExceeded => { cleanup_build_dir(sb.build_dir); fail StreamError.TempLimitExceeded }
+        StreamError.InsufficientDisk => { cleanup_build_dir(sb.build_dir); fail StreamError.InsufficientDisk }
+        StreamError.Io => { cleanup_build_dir(sb.build_dir); fail StreamError.Io }
+    }
+    sb.run_paths.push(move run_path)
+    sb.run_sizes.push(wrote)
+    sb.stats.runs_flushed += 1
+    sb.stats.estimated_heap_bytes = 0
+    record_temp_added(mut sb, wrote) catch {
+        StreamError.Truncated => { cleanup_build_dir(sb.build_dir); fail StreamError.Truncated }
+        StreamError.BadMagic => { cleanup_build_dir(sb.build_dir); fail StreamError.BadMagic }
+        StreamError.UnsupportedVersion => { cleanup_build_dir(sb.build_dir); fail StreamError.UnsupportedVersion }
+        StreamError.LengthMismatch => { cleanup_build_dir(sb.build_dir); fail StreamError.LengthMismatch }
+        StreamError.ChecksumMismatch => { cleanup_build_dir(sb.build_dir); fail StreamError.ChecksumMismatch }
+        StreamError.Malformed => { cleanup_build_dir(sb.build_dir); fail StreamError.Malformed }
+        StreamError.LimitExceeded => { cleanup_build_dir(sb.build_dir); fail StreamError.LimitExceeded }
+        StreamError.TempLimitExceeded => { cleanup_build_dir(sb.build_dir); fail StreamError.TempLimitExceeded }
+        StreamError.InsufficientDisk => { cleanup_build_dir(sb.build_dir); fail StreamError.InsufficientDisk }
+        StreamError.Io => { cleanup_build_dir(sb.build_dir); fail StreamError.Io }
+    }
+}
+
+pub fn StreamingBuilder.upsert(mut sb: StreamingBuilder, external_id: str, fields: Map<str, str>) needs { std.sys.Fs } fails { StreamError } {
+    sb.buf.upsert(external_id, fields)?
+    sb.stats.docs_ingested += 1
+    record_heap_watermark(mut sb)
+    if sb.buf.should_flush() {
+        sb.flush_pending()?
+    }
+}
+
+pub fn StreamingBuilder.delete(mut sb: StreamingBuilder, external_id: str) needs { std.sys.Fs } fails { StreamError } {
+    sb.buf.delete(external_id)?
+    sb.stats.deletes_ingested += 1
+    record_heap_watermark(mut sb)
+    if sb.buf.should_flush() {
+        sb.flush_pending()?
+    }
+}
+
+pub fn StreamingBuilder.abort(mut sb: StreamingBuilder) needs { std.sys.Fs } {
+    sb.buf.clear()
+    sb.run_paths.clear()
+    sb.run_sizes.clear()
+    sb.current_temp_bytes = 0
+    cleanup_build_dir(sb.build_dir)
+}
+
+pub fn StreamingBuilder.finalize(mut sb: StreamingBuilder, output_segment_path: str) -> StreamingStats needs { std.sys.Fs } fails { StreamError } {
+    let tmp_out = "${output_segment_path}.tmp"
+    let finalized = try {
+        sb.flush_pending()?
+
+        // Multi-pass bounded k-way merge until run count <= merge_fan_in.
+        let pass: u64 = 0
+        while sb.run_paths.len() > sb.config.merge_fan_in {
+            pass += 1
+            let next_paths: Vec<str> = []
+            let next_sizes: Vec<u64> = []
+            let group_idx: u64 = 0
+            let pos: u64 = 0
+            while pos < sb.run_paths.len() {
+                let remaining = sb.run_paths.len() - pos
+                let take = if remaining < sb.config.merge_fan_in { remaining } else { sb.config.merge_fan_in }
+                if take == 1 {
+                    next_paths.push(sb.run_paths[pos].clone())
+                    next_sizes.push(sb.run_sizes[pos])
+                    pos += 1
+                } else {
+                    group_idx += 1
+                    let group_paths: Vec<str> = []
+                    let group_bytes: u64 = 0
+                    let gi: u64 = 0
+                    while gi < take {
+                        group_paths.push(sb.run_paths[pos + gi].clone())
+                        group_bytes += sb.run_sizes[pos + gi]
+                        gi += 1
+                    }
+                    let merged_path = std.path.join(sb.build_dir, "merge-p${pass}-${group_idx}.fsr")
+                    let (wrote, _active) = merge_run_group(group_paths.view_of(), merged_path, false, sb.buf.schema_fields.view_of())?
+                    record_temp_added(mut sb, wrote)?
+                    // Delete consumed input runs immediately to reclaim disk space.
+                    let di: u64 = 0
+                    while di < group_paths.len() {
+                        remove_file_quiet(group_paths[di])
+                        di += 1
+                    }
+                    record_temp_removed(mut sb, group_bytes)
+                    next_paths.push(move merged_path)
+                    next_sizes.push(wrote)
+                    pos += take
+                }
+            }
+            sb.run_paths = next_paths
+            sb.run_sizes = next_sizes
+            sb.stats.merge_passes += 1
+        }
+
+        // Final merge directly into temp sibling FSS1 segment.
+        let (final_bytes, active_docs) = merge_run_group(
+            sb.run_paths.view_of(),
+            tmp_out,
+            true,
+            sb.buf.schema_fields.view_of(),
+        )?
+        sb.stats.merge_passes += 1
+        sb.stats.final_active_docs = active_docs
+        sb.stats.final_segment_bytes = final_bytes
+
+        std.sys.Fs.rename(tmp_out, output_segment_path) catch {
+            std.sys.IoError { kind, .. } => {
+                fail map_io_kind(kind)
+            }
+        }
+        true
+    } catch {
+        StreamError.Truncated => { remove_file_quiet(tmp_out); sb.abort(); fail StreamError.Truncated }
+        StreamError.BadMagic => { remove_file_quiet(tmp_out); sb.abort(); fail StreamError.BadMagic }
+        StreamError.UnsupportedVersion => { remove_file_quiet(tmp_out); sb.abort(); fail StreamError.UnsupportedVersion }
+        StreamError.LengthMismatch => { remove_file_quiet(tmp_out); sb.abort(); fail StreamError.LengthMismatch }
+        StreamError.ChecksumMismatch => { remove_file_quiet(tmp_out); sb.abort(); fail StreamError.ChecksumMismatch }
+        StreamError.Malformed => { remove_file_quiet(tmp_out); sb.abort(); fail StreamError.Malformed }
+        StreamError.LimitExceeded => { remove_file_quiet(tmp_out); sb.abort(); fail StreamError.LimitExceeded }
+        StreamError.TempLimitExceeded => { remove_file_quiet(tmp_out); sb.abort(); fail StreamError.TempLimitExceeded }
+        StreamError.InsufficientDisk => { remove_file_quiet(tmp_out); sb.abort(); fail StreamError.InsufficientDisk }
+        StreamError.Io => { remove_file_quiet(tmp_out); sb.abort(); fail StreamError.Io }
+    }
+    let _ = finalized
+    let out = sb.stats
+    sb.abort()
+    out
+}

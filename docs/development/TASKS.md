@@ -1,6 +1,6 @@
 # Task Index
 
-> Authoritative individual task state should live in GitHub Issues (`.github/ISSUE_TEMPLATE/development-task.md`). This file provides the master task breakdown (`FS-001`–`FS-090`).
+> Authoritative individual task state should live in GitHub Issues (`.github/ISSUE_TEMPLATE/development-task.md`). This file provides the master task breakdown (`FS-001`–`FS-115`).
 
 ## M00 - Project Foundation (`P0`)
 
@@ -124,3 +124,50 @@
 - `FS-088` - Technical documentation
 - `FS-089` - Beta testing
 - `FS-090` - Stable release
+
+## M11 - Close Alpha Release Blockers (`P0`)
+
+- `FS-091` - License consistency (DONE: retained `Apache-2.0`; aligned `composer.json`, `AGENTS.md`, `PROJECT_PLAN.md`, `README.md`; `LICENSE` unchanged)
+- `FS-092` - Remote CI verification (10-combo PHP/Laravel matrix, Oracle MySQL `8.0` & `8.4`, Blood CI build, no unexpected skips)
+- `FS-093` - Release documentation audit (reconcile statuses, `G02` 18-test evidence, PHP-exposed vs Blood-only `M07` APIs, benchmark limitations)
+
+## M12 - Memory-Bounded Indexing (`P0`)
+
+- `FS-094` - Streaming index builder (DONE: `FS-094.1` baseline, `FS-094.2` configurable budget, `FS-094.3` `FSR1` spec, `FS-094.4`–`FS-094.7` bounded `RunBuffer`, `FSR1` writer/reader, CRC32C & duplicate/update/delete superseding in `engine/streaming.blood`)
+- `FS-095` - External merge algorithm (DONE: `FS-095.1`–`FS-095.6` sorted runs, bounded k-way merge `MERGE_FAN_IN = 16`, multi-pass merge, delta-varint posting streaming, final immutable `FSS1`, cleanup on failure; verified `27/27` native tests)
+- `FS-096` - Indexing memory controls (DONE & verified at `100k`: `--memory-budget-mb` / `--merge-fan-in` / `--max-temp-mb`, `config/fastsearch.php`, `EngineLifecycle`, startup `.tmp/` cleanup, crash recovery preserving prior generation; `1M`–`10M` scale tests tracked in `M13`)
+
+## M13 - Million-Record Scalability (`P0`)
+
+- `FS-097` - Large benchmark datasets (100K, 1M, 5M, 10M realistic names, emails, SKUs, descriptions)
+- `FS-098` - Index scalability measurements (size, build time, peak memory, cold/warm latency, CPU, update/compaction overhead)
+- `FS-099` - Constrained server validation (512 MB/1 vCPU, 1 GB/1 vCPU, 2 GB/2 vCPU, 4 GB/4 vCPU with MySQL + PHP-FPM + FastSearch)
+
+## M14 - Non-Blocking Search and Indexing (`P0`)
+
+- `FS-100` - Separate execution paths (reads vs writes, bounded indexing queue, immutable reader snapshots, prioritization)
+- `FS-101` - Concurrent reader handling (Blood concurrency primitives, bounded simultaneous requests, snapshot lifetime, graceful shutdown)
+- `FS-102` - Online maintenance benchmarks (search during indexing, compaction, rebuilding, sync; p95/p99 tail latency)
+
+## M15 - Complete Native Filter Integration (`P1`)
+
+- Finishes `M07` tasks: `FS-054` (persist bitmap filters), `FS-055` (persist numeric filters), `FS-056` (hybrid query planner pushdown), `FS-057` (verify public ranked-search API), `FS-058` (expand fuzzy integration tests), `FS-060` (Laravel Scout adapter)
+
+## M16 - Competitive Application Benchmarks (`P1`)
+
+- `FS-103` - Real end-to-end Eloquent benchmark (Eloquent LIKE, MySQL FULLTEXT, Scout DB, SQLite FTS5, Meilisearch, Typesense, FastSearch socket & embedded)
+- `FS-104` - Search workload matrix (exact, substring, prefix, multi-column, typo, filters, sorting, pagination/counts, concurrency, search during indexing)
+- `FS-105` - Public benchmark reporting (generator, commands, hardware/compiler versions, p50/p95/p99, memory, sizes, honest trade-offs)
+
+## M17 - Production Deployment and Beta (`P1`)
+
+- `FS-106` - Remote verified binary installer
+- `FS-107` - Release artifact authenticity and compatibility checks
+- `FS-108` - Linux ARM64 release builds
+- `FS-109` - Fresh Laravel 11, 12, and 13 installation tests
+- `FS-110` - Package upgrade and rollback tests
+- `FS-111` - Synchronization stress tests
+- `FS-112` - Online rebuilding and recovery verification
+- `FS-113` - Extended reliability testing
+- `FS-114` - Real-world Laravel project validation
+- `FS-115` - Public beta release

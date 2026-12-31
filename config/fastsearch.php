@@ -13,7 +13,11 @@ return [
 
     'index_path' => env('FASTSEARCH_INDEX_PATH', storage_path('fastsearch/indexes')),
 
-    'memory_budget_mb' => (int) env('FASTSEARCH_MEMORY_BUDGET_MB', 64),
+    'memory_budget_mb' => (int) env('FASTSEARCH_MEMORY_BUDGET_MB', 128),
+
+    'merge_fan_in' => (int) env('FASTSEARCH_MERGE_FAN_IN', 16),
+
+    'max_temp_mb' => (int) env('FASTSEARCH_MAX_TEMP_MB', 0),
 
     'max_query_length' => (int) env('FASTSEARCH_MAX_QUERY_LENGTH', 256),
 

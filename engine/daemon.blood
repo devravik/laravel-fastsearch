@@ -11,16 +11,43 @@ pub const MAX_CANDIDATE_LIMIT: u64 = 50000
 pub linear struct DaemonState {
     pub index_path: str,
     pub indexes: Map<str, SearchIndex>,
+    pub builders: Map<str, StreamingBuilder>,
     pub mapped: Vec<MappedSegment>,
+    pub streaming_config: StreamingConfig,
+    pub next_build_id: u64,
     pub should_stop: bool,
 }
 
 pub fn DaemonState.new(index_path: str) -> DaemonState {
+    DaemonState.with_config(index_path, StreamingConfig.default())
+}
+
+pub fn DaemonState.with_config(index_path: str, cfg: StreamingConfig) -> DaemonState {
     DaemonState {
         index_path: index_path.clone(),
         indexes: Map.new(),
+        builders: Map.new(),
         mapped: Vec.new_linear<MappedSegment>(),
+        streaming_config: cfg.normalized(),
+        next_build_id: 1,
         should_stop: false,
+    }
+}
+
+priv fn abort_all_builders(mut state: DaemonState) needs { std.sys.Fs } {
+    let keys = state.builders.keys_view()
+    let owned_keys: Vec<str> = []
+    let i: u64 = 0
+    while i < keys.len() {
+        owned_keys.push(keys[i].clone())
+        i += 1
+    }
+    let j: u64 = 0
+    while j < owned_keys.len() {
+        if state.builders.remove(owned_keys[j]) is .Some(sb) {
+            sb.abort()
+        }
+        j += 1
     }
 }
 
@@ -65,13 +92,22 @@ priv fn install_mapped(mut state: DaemonState, move seg: MappedSegment) {
 }
 
 priv fn total_loaded_indexes(state: DaemonState) -> u64 {
-    state.indexes.len() + state.mapped.len()
+    state.indexes.len() + state.builders.len() + state.mapped.len()
 }
 
 pub fn run_daemon(socket_path: str, index_path: str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    run_daemon_with_config(socket_path, index_path, StreamingConfig.default())?
+}
+
+pub fn run_daemon_with_config(
+    socket_path: str,
+    index_path: str,
+    cfg: StreamingConfig,
+) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
     std.sys.Fs.make_dir_all(index_path)?
+    cleanup_stale_tmp_dirs(index_path)
     let listener = std.os.unix_listen_with_mode(socket_path, 64, 0o600)?
-    let state = DaemonState.new(index_path)
+    let state = DaemonState.with_config(index_path, cfg)
 
     while !state.should_stop {
         let client = std.os.unix_accept(listener) catch {
@@ -84,6 +120,7 @@ pub fn run_daemon(socket_path: str, index_path: str) needs { std.sys.Fs, std.os.
         handle_client(mut state, client)
     }
 
+    abort_all_builders(mut state)
     close_all_mapped(mut state)
     let DaemonState { mapped, .. } = state
     let _ = mapped.drain_with { move seg =>
@@ -403,6 +440,29 @@ priv fn dispatch_request(mut state: DaemonState, body: [u8]) -> std.bytes.Bytes 
                 if !validate_index_name(name) {
                     return json_error("BAD_REQUEST", "Invalid index name.")
                 }
+                if state.builders.get_view(name) is .Some(sb) {
+                    let d = std.bytes.Bytes.new()
+                    d.push_str("{\"index\":")
+                    std.json.push_str(mut d, name)
+                    d.push_str(",\"total_docs\":")
+                    d.push_u64(sb.stats.docs_ingested)
+                    d.push_str(",\"active_docs\":")
+                    d.push_u64(sb.stats.docs_ingested)
+                    d.push_str(",\"tombstones\":")
+                    d.push_u64(sb.stats.deletes_ingested)
+                    d.push_str(",\"term_count\":0,\"trigram_count\":0,\"generation\":0,\"runs_flushed\":")
+                    d.push_u64(sb.stats.runs_flushed)
+                    d.push_str(",\"estimated_heap_bytes\":")
+                    d.push_u64(sb.stats.estimated_heap_bytes)
+                    d.push_str(",\"peak_estimated_heap_bytes\":")
+                    d.push_u64(sb.stats.peak_estimated_heap_bytes)
+                    d.push_str(",\"temp_bytes_written\":")
+                    d.push_u64(sb.stats.temp_bytes_written)
+                    d.push_str(",\"peak_temp_bytes\":")
+                    d.push_u64(sb.stats.peak_temp_bytes)
+                    d.push_byte('}')
+                    return json_ok_raw(d.view_of())
+                }
                 if !ensure_readable(mut state, name) {
                     return json_error("INDEX_NOT_FOUND", "Index not found.")
                 }
@@ -446,6 +506,9 @@ priv fn dispatch_request(mut state: DaemonState, body: [u8]) -> std.bytes.Bytes 
     }
 
     if op == "drop_index" {
+        if state.builders.remove(name) is .Some(sb) {
+            sb.abort()
+        }
         let seg_opt = active_segment_path(state.index_path, name)
         let _ = state.indexes.remove(name)
         remove_mapped(mut state, name)
@@ -499,6 +562,109 @@ priv fn dispatch_request(mut state: DaemonState, body: [u8]) -> std.bytes.Bytes 
     }
 
     if op == "commit" {
+        if state.builders.remove(name) is .Some(sb) {
+            let old_seg_opt = active_segment_path(state.index_path, name)
+            let gen: u64 = if old_seg_opt.is_some() {
+                read_manifest_generation(state.index_path, name) + 1
+            } else {
+                1
+            }
+            let seg_name = generation_segment_filename(name, gen)
+            let seg_path = std.path.join(state.index_path, seg_name)
+            let schema_copy = sb.buf.schema_fields.clone()
+            let st = sb.finalize(seg_path) catch {
+                StreamError.TempLimitExceeded => {
+                    return json_error("TEMP_LIMIT_EXCEEDED", "Streaming build exceeded temporary disk limit.")
+                }
+                StreamError.InsufficientDisk => {
+                    return json_error("INSUFFICIENT_DISK", "Insufficient disk space during index build.")
+                }
+                StreamError.LimitExceeded => {
+                    return json_error("PAYLOAD_TOO_LARGE", "Index exceeded format limits during streaming build.")
+                }
+                StreamError.Truncated => {
+                    return json_error("INTERNAL_ERROR", "Streaming build encountered truncated run data.")
+                }
+                StreamError.BadMagic => {
+                    return json_error("INTERNAL_ERROR", "Streaming build encountered invalid run header.")
+                }
+                StreamError.UnsupportedVersion => {
+                    return json_error("INTERNAL_ERROR", "Streaming build encountered unsupported run version.")
+                }
+                StreamError.LengthMismatch => {
+                    return json_error("INTERNAL_ERROR", "Streaming build encountered run length mismatch.")
+                }
+                StreamError.ChecksumMismatch => {
+                    return json_error("INTERNAL_ERROR", "Streaming build detected run checksum mismatch.")
+                }
+                StreamError.Malformed => {
+                    return json_error("INTERNAL_ERROR", "Streaming build encountered malformed run data.")
+                }
+                StreamError.Io => {
+                    return json_error("INTERNAL_ERROR", "Streaming build encountered I/O error.")
+                }
+            }
+            let manifest = Manifest {
+                format_version: MANIFEST_FORMAT_VERSION,
+                index_name: name.clone(),
+                generation: gen,
+                searchable_fields: schema_copy,
+                document_count: st.final_active_docs,
+                active_document_count: st.final_active_docs,
+                tombstone_count: 0,
+                segment_file: seg_name.clone(),
+                segment_bytes: st.final_segment_bytes,
+            }
+            let mpath = manifest_file_path(state.index_path, name)
+            let wrote_manifest = try {
+                save_manifest_atomic_fs(mpath, manifest)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !wrote_manifest {
+                remove_file_quiet(seg_path)
+                return json_error("INTERNAL_ERROR", "Failed to publish index manifest.")
+            }
+            if old_seg_opt is .Some(old_path) {
+                if old_path != seg_path {
+                    remove_file_quiet(old_path)
+                }
+            }
+            let seg_opt: Option<MappedSegment> = try {
+                Option.Some(MappedSegment.open_path(name, seg_path, gen)?)
+            } catch {
+                StorageError.Truncated => Option.None
+                StorageError.BadMagic => Option.None
+                StorageError.UnsupportedVersion => Option.None
+                StorageError.LengthMismatch => Option.None
+                StorageError.ChecksumMismatch => Option.None
+                StorageError.Malformed => Option.None
+                StorageError.LimitExceeded => Option.None
+                std.os.Errno { .. } => Option.None
+            }
+            match seg_opt {
+                .Some(seg) => {
+                    install_mapped(mut state, move seg)
+                }
+                .None => {}
+            }
+            let d = std.bytes.Bytes.new()
+            d.push_str("{\"generation\":")
+            d.push_u64(gen)
+            d.push_str(",\"runs_flushed\":")
+            d.push_u64(st.runs_flushed)
+            d.push_str(",\"merge_passes\":")
+            d.push_u64(st.merge_passes)
+            d.push_str(",\"peak_temp_bytes\":")
+            d.push_u64(st.peak_temp_bytes)
+            d.push_str(",\"peak_estimated_heap_bytes\":")
+            d.push_u64(st.peak_estimated_heap_bytes)
+            d.push_str(",\"segment_bytes\":")
+            d.push_u64(st.final_segment_bytes)
+            d.push_byte('}')
+            return json_ok_raw(d.view_of())
+        }
         if !state.indexes.contains(name) {
             if ensure_readable(mut state, name) {
                 let st_gen = read_manifest_generation(state.index_path, name)
@@ -626,13 +792,160 @@ priv fn dispatch_request(mut state: DaemonState, body: [u8]) -> std.bytes.Bytes 
 }
 
 priv fn handle_index_batch(mut state: DaemonState, name: str, payload: std.json.Cursor) -> std.bytes.Bytes needs { std.sys.Fs, std.os.Libc } {
-    let exists = state.indexes.contains(name) || find_mapped_pos(state.mapped.view_of(), name) is .Some(_)
+    let exists = state.indexes.contains(name)
+        || state.builders.contains(name)
+        || find_mapped_pos(state.mapped.view_of(), name) is .Some(_)
     if !exists && total_loaded_indexes(state) >= MAX_INDEXES {
         return json_error("PAYLOAD_TOO_LARGE", "Maximum number of indexes reached.")
     }
     let docs_cur = payload.field("documents") catch {
         std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Missing documents array.") }
     }
+
+    // Use memory-bounded StreamingBuilder for new/uncommitted index builds (M12).
+    let use_streaming = state.builders.contains(name)
+        || (!state.indexes.contains(name)
+            && find_mapped_pos(state.mapped.view_of(), name).is_none()
+            && active_segment_path(state.index_path, name).is_none())
+
+    if use_streaming {
+        let sb = match state.builders.remove(name) {
+            .Some(existing_sb) => existing_sb,
+            .None => {
+                let bid = "${state.next_build_id}"
+                state.next_build_id += 1
+                StreamingBuilder.new(name, state.index_path, bid, [], state.streaming_config) catch {
+                    StreamError.TempLimitExceeded => { return json_error("TEMP_LIMIT_EXCEEDED", "Temporary disk limit exceeded.") }
+                    StreamError.InsufficientDisk => { return json_error("INSUFFICIENT_DISK", "Insufficient disk space.") }
+                    StreamError.LimitExceeded => { return json_error("PAYLOAD_TOO_LARGE", "Index limit exceeded.") }
+                    StreamError.Truncated => { return json_error("INTERNAL_ERROR", "Failed to initialize streaming builder.") }
+                    StreamError.BadMagic => { return json_error("INTERNAL_ERROR", "Failed to initialize streaming builder.") }
+                    StreamError.UnsupportedVersion => { return json_error("INTERNAL_ERROR", "Failed to initialize streaming builder.") }
+                    StreamError.LengthMismatch => { return json_error("INTERNAL_ERROR", "Failed to initialize streaming builder.") }
+                    StreamError.ChecksumMismatch => { return json_error("INTERNAL_ERROR", "Failed to initialize streaming builder.") }
+                    StreamError.Malformed => { return json_error("INTERNAL_ERROR", "Failed to initialize streaming builder.") }
+                    StreamError.Io => { return json_error("INTERNAL_ERROR", "Failed to initialize streaming builder.") }
+                }
+            }
+        }
+        let count: u64 = 0
+        loop {
+            if count >= MAX_BATCH_DOCS {
+                state.builders.insert(name.clone(), move sb)
+                return json_error("PAYLOAD_TOO_LARGE", "Batch exceeded maximum document count.")
+            }
+            let elem_opt = docs_cur.next_elem() catch {
+                std.json.Bad { .. } => {
+                    state.builders.insert(name.clone(), move sb)
+                    return json_error("BAD_REQUEST", "Invalid document element.")
+                }
+            }
+            let elem = match elem_opt {
+                .Some(e) => e,
+                .None => { break }
+            }
+            let ext_id = elem.str_or("id", "") catch {
+                std.json.Bad { .. } => {
+                    state.builders.insert(name.clone(), move sb)
+                    return json_error("BAD_REQUEST", "Invalid document id.")
+                }
+            }
+            if ext_id.is_empty() {
+                continue
+            }
+            let fields_opt = elem.opt_field("fields") catch {
+                std.json.Bad { .. } => {
+                    state.builders.insert(name.clone(), move sb)
+                    return json_error("BAD_REQUEST", "Invalid document fields.")
+                }
+            }
+            let fields_map: Map<str, str> = Map.new()
+            let field_count: u64 = 0
+            if fields_opt is .Some(fc) {
+                let cur = fc
+                loop {
+                    let member_opt = cur.next_field() catch {
+                        std.json.Bad { .. } => {
+                            state.builders.insert(name.clone(), move sb)
+                            return json_error("BAD_REQUEST", "Malformed field entry.")
+                        }
+                    }
+                    let member = match member_opt {
+                        .Some(m) => m,
+                        .None => { break }
+                    }
+                    if field_count >= MAX_FIELDS_PER_DOC {
+                        state.builders.insert(name.clone(), move sb)
+                        return json_error("PAYLOAD_TOO_LARGE", "Document exceeded maximum field count.")
+                    }
+                    let k = std.text.from_utf8_slice(member.key_raw) catch {
+                        std.Malformed { .. } => { continue }
+                    }
+                    let v = member.value.as_str() catch {
+                        std.json.Bad { .. } => { continue }
+                    }
+                    if v.len() > MAX_FIELD_VALUE_BYTES {
+                        state.builders.insert(name.clone(), move sb)
+                        return json_error("PAYLOAD_TOO_LARGE", "Field value exceeded maximum byte length.")
+                    }
+                    fields_map.insert(move k, move v)
+                    field_count += 1
+                }
+            }
+            let ok = try {
+                sb.upsert(ext_id, fields_map)?
+                true
+            } catch {
+                StreamError.TempLimitExceeded => {
+                    return json_error("TEMP_LIMIT_EXCEEDED", "Streaming build exceeded temporary disk limit.")
+                }
+                StreamError.InsufficientDisk => {
+                    return json_error("INSUFFICIENT_DISK", "Insufficient disk space during streaming build.")
+                }
+                StreamError.LimitExceeded => {
+                    sb.abort()
+                    return json_error("PAYLOAD_TOO_LARGE", "Document exceeded streaming index limits.")
+                }
+                StreamError.Malformed => {
+                    sb.abort()
+                    return json_error("BAD_REQUEST", "Invalid document for streaming index.")
+                }
+                StreamError.Truncated => {
+                    sb.abort()
+                    return json_error("INTERNAL_ERROR", "Streaming build error.")
+                }
+                StreamError.BadMagic => {
+                    sb.abort()
+                    return json_error("INTERNAL_ERROR", "Streaming build error.")
+                }
+                StreamError.UnsupportedVersion => {
+                    sb.abort()
+                    return json_error("INTERNAL_ERROR", "Streaming build error.")
+                }
+                StreamError.LengthMismatch => {
+                    sb.abort()
+                    return json_error("INTERNAL_ERROR", "Streaming build error.")
+                }
+                StreamError.ChecksumMismatch => {
+                    sb.abort()
+                    return json_error("INTERNAL_ERROR", "Streaming build error.")
+                }
+                StreamError.Io => {
+                    sb.abort()
+                    return json_error("INTERNAL_ERROR", "Streaming build I/O error.")
+                }
+            }
+            let _ = ok
+            count += 1
+        }
+        state.builders.insert(name.clone(), move sb)
+        let d = std.bytes.Bytes.new()
+        d.push_str("{\"indexed\":")
+        d.push_u64(count)
+        d.push_byte('}')
+        return json_ok_raw(d.view_of())
+    }
+
     let _ = promote_to_writable(mut state, name)
     let idx = match state.indexes.remove(name) {
         .Some(i) => i,
@@ -719,6 +1032,82 @@ priv fn handle_index_batch(mut state: DaemonState, name: str, payload: std.json.
 priv fn handle_delete_batch(mut state: DaemonState, name: str, payload: std.json.Cursor) -> std.bytes.Bytes needs { std.sys.Fs, std.os.Libc } {
     let ids_cur = payload.field("ids") catch {
         std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Missing ids array.") }
+    }
+    if state.builders.remove(name) is .Some(sb) {
+        let deleted: u64 = 0
+        let seen: u64 = 0
+        loop {
+            if seen >= MAX_BATCH_DELETE_IDS {
+                state.builders.insert(name.clone(), move sb)
+                return json_error("PAYLOAD_TOO_LARGE", "Delete batch exceeded maximum ID count.")
+            }
+            let elem_opt = ids_cur.next_elem() catch {
+                std.json.Bad { .. } => {
+                    state.builders.insert(name.clone(), move sb)
+                    return json_error("BAD_REQUEST", "Invalid id element.")
+                }
+            }
+            let elem = match elem_opt {
+                .Some(e) => e,
+                .None => { break }
+            }
+            let ext_id = elem.as_str() catch {
+                std.json.Bad { .. } => { continue }
+            }
+            let ok = try {
+                sb.delete(ext_id)?
+                true
+            } catch {
+                StreamError.TempLimitExceeded => {
+                    return json_error("TEMP_LIMIT_EXCEEDED", "Streaming build exceeded temporary disk limit.")
+                }
+                StreamError.InsufficientDisk => {
+                    return json_error("INSUFFICIENT_DISK", "Insufficient disk space.")
+                }
+                StreamError.LimitExceeded => {
+                    sb.abort()
+                    return json_error("PAYLOAD_TOO_LARGE", "Delete exceeded streaming limits.")
+                }
+                StreamError.Malformed => {
+                    sb.abort()
+                    return json_error("BAD_REQUEST", "Invalid document id.")
+                }
+                StreamError.Truncated => {
+                    sb.abort()
+                    return json_error("INTERNAL_ERROR", "Streaming build error.")
+                }
+                StreamError.BadMagic => {
+                    sb.abort()
+                    return json_error("INTERNAL_ERROR", "Streaming build error.")
+                }
+                StreamError.UnsupportedVersion => {
+                    sb.abort()
+                    return json_error("INTERNAL_ERROR", "Streaming build error.")
+                }
+                StreamError.LengthMismatch => {
+                    sb.abort()
+                    return json_error("INTERNAL_ERROR", "Streaming build error.")
+                }
+                StreamError.ChecksumMismatch => {
+                    sb.abort()
+                    return json_error("INTERNAL_ERROR", "Streaming build error.")
+                }
+                StreamError.Io => {
+                    sb.abort()
+                    return json_error("INTERNAL_ERROR", "Streaming build I/O error.")
+                }
+            }
+            if ok {
+                deleted += 1
+            }
+            seen += 1
+        }
+        state.builders.insert(name.clone(), move sb)
+        let d = std.bytes.Bytes.new()
+        d.push_str("{\"deleted\":")
+        d.push_u64(deleted)
+        d.push_byte('}')
+        return json_ok_raw(d.view_of())
     }
     if !promote_to_writable(mut state, name) {
         return json_ok_raw(b"{\"deleted\":0}")

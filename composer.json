@@ -2,7 +2,7 @@
     "name": "devravik/laravel-fastsearch",
     "description": "Native search acceleration package for Laravel Eloquent powered by Blood.",
     "type": "library",
-    "license": "MIT",
+    "license": "Apache-2.0",
     "keywords": [
         "laravel",
         "eloquent",

@@ -25,13 +25,22 @@ final class EngineLifecycle
 
     private int $timeoutMs;
 
+    private int $memoryBudgetMb;
+
+    private int $mergeFanIn;
+
+    private int $maxTempMb;
+
     public function __construct(
         string $binaryPath,
         string $socketPath,
         string $indexPath,
         ?string $pidFile = null,
         ?string $logFile = null,
-        int $timeoutMs = 100
+        int $timeoutMs = 100,
+        int $memoryBudgetMb = 128,
+        int $mergeFanIn = 16,
+        int $maxTempMb = 0
     ) {
         $this->binaryPath = $binaryPath;
         $this->socketPath = $socketPath;
@@ -40,6 +49,9 @@ final class EngineLifecycle
         $this->pidFile = $pidFile ?? $baseDir.'/fastsearchd.pid';
         $this->logFile = $logFile ?? dirname($baseDir).'/logs/engine.log';
         $this->timeoutMs = max(1, $timeoutMs);
+        $this->memoryBudgetMb = max(1, $memoryBudgetMb);
+        $this->mergeFanIn = max(2, min(64, $mergeFanIn));
+        $this->maxTempMb = max(0, $maxTempMb);
     }
 
     public function getBinaryPath(): string
@@ -141,10 +153,13 @@ final class EngineLifecycle
         $this->removeStaleSocket();
 
         $command = sprintf(
-            'nohup %s --socket %s --index-path %s >> %s 2>&1 & echo $!',
+            'nohup %s --socket %s --index-path %s --memory-budget-mb %d --merge-fan-in %d --max-temp-mb %d >> %s 2>&1 & echo $!',
             escapeshellarg($this->binaryPath),
             escapeshellarg($this->socketPath),
             escapeshellarg($this->indexPath),
+            $this->memoryBudgetMb,
+            $this->mergeFanIn,
+            $this->maxTempMb,
             escapeshellarg($this->logFile)
         );
 

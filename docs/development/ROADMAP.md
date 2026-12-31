@@ -18,8 +18,21 @@
 | `M09` | Performance optimization | 5% | `G09` | - |
 | `M10` | Distribution and release | 5% | `G10` | `v1.0.0` |
 
+### Production Readiness & Scalability Backlog (`M11`–`M17`)
+
+| ID | Milestone | Priority | Gate | Focus |
+| --- | --- | --- | --- | --- |
+| `M11` | Close alpha release blockers | `P0` | `G11` | License decision, remote CI matrix + Oracle MySQL `8.0`/`8.4`, docs audit |
+| `M12` | Memory-bounded indexing | `P0` | `G12` | Streaming runs (`FSR1`), external k-way merge, `128 MiB` configurable budget |
+| `M13` | Million-record scalability | `P0` | `G13` | 100K/1M/5M/10M datasets and constrained VPS validation |
+| `M14` | Non-blocking search and indexing | `P0` | `G14` | Separated read/write paths, concurrent readers, online maintenance tail latency |
+| `M15` | Native filter integration | `P1` | `G15` | Complete `M07` (`FS-054`–`FS-058`, `FS-060`) |
+| `M16` | Competitive application benchmarks | `P1` | `G16` | End-to-end Eloquent vs FULLTEXT/Scout/FTS5/Meilisearch/Typesense |
+| `M17` | Production deployment and beta | `P1` | `G17` | Remote verified installer, ARM64, L11–13 fresh installs, sync stress, beta |
+
 ## Dependency Flow
 
-1. `M00` (Foundation) → `M01` (Feasibility Gate `G01`). Do not begin production index architecture before `G01` passes.
-2. After `G01`, `M02` (Core Search Engine), `M03` (Persistent Storage), `M04` (Native Service & Protocol), and `M05` (Laravel Integration) proceed along parallelizable streams toward `v0.1.0-alpha` (`G05`).
-3. `M06` (Synchronization), `M07` (Advanced Search), `M08` (Hardening), `M09` (Optimization & Embedded Mode), and `M10` (Distribution & Stable Release `v1.0.0`).
+1. `M00` (Foundation) → `M01` (Feasibility Gate `G01`).
+2. `M02` (Core Search), `M03` (Persistent Storage), `M04` (Daemon & Protocol), `M05` (Laravel Integration).
+3. `M06`–`M10` initial implementation complete at functional alpha level.
+4. Production path: `M11` (Alpha Blockers) → `M12` (Memory-Bounded Indexing) → `M13` (1M–10M Scalability) → `M14` (Non-Blocking Concurrency) → `M15` (Native Filters) → `M16` (End-to-End Competitive Benchmarks) → `M17` (Production Beta).

@@ -20,23 +20,14 @@ jobs:
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             cat <<'JSON' > matrix.json
           [
-            {"php":"8.0","laravel":"8.*","testbench":"6.*","quality":false},
-            {"php":"8.1","laravel":"10.*","testbench":"8.*","quality":false},
             {"php":"8.2","laravel":"11.*","testbench":"9.*","quality":false},
+            {"php":"8.3","laravel":"12.*","testbench":"10.*","quality":false},
             {"php":"8.5","laravel":"13.*","testbench":"11.*","quality":true}
           ]
           JSON
           else
             cat <<'JSON' > matrix.json
           [
-            {"php":"8.0","laravel":"8.*","testbench":"6.*","quality":false},
-            {"php":"8.1","laravel":"8.*","testbench":"6.*","quality":false},
-            {"php":"8.0","laravel":"9.*","testbench":"7.*","quality":false},
-            {"php":"8.1","laravel":"9.*","testbench":"7.*","quality":false},
-            {"php":"8.2","laravel":"9.*","testbench":"7.*","quality":false},
-            {"php":"8.1","laravel":"10.*","testbench":"8.*","quality":false},
-            {"php":"8.2","laravel":"10.*","testbench":"8.*","quality":false},
-            {"php":"8.3","laravel":"10.*","testbench":"8.*","quality":false},
             {"php":"8.2","laravel":"11.*","testbench":"9.*","quality":false},
             {"php":"8.3","laravel":"11.*","testbench":"9.*","quality":false},
             {"php":"8.4","laravel":"11.*","testbench":"9.*","quality":false},
@@ -72,16 +63,11 @@ jobs:
 
       - name: Install Composer dependencies
         run: |
-          if [ "${{ matrix.laravel }}" = "8.*" ]; then
-            composer remove --dev larastan/larastan --no-interaction --no-update
+          if [ "${{ matrix.laravel }}" = "11.*" ]; then
+            # Laravel 11 is a legacy compatibility target as of January 2027.
+            # Keep full advisory blocking enabled for active Laravel 12.x/13.x jobs.
+            composer config --no-interaction policy.advisories.block false
           fi
-          case "${{ matrix.laravel }}" in
-            8.*|9.*|10.*|11.*)
-              # Legacy/EOL compatibility targets trigger Composer's advisory block on CI.
-              # Keep full advisory blocking enabled for active Laravel 12.x/13.x jobs.
-              composer config --no-interaction policy.advisories.block false
-              ;;
-          esac
           composer require "laravel/framework:${{ matrix.laravel }}" "orchestra/testbench:${{ matrix.testbench }}" --no-interaction --no-update
           composer update --prefer-dist --no-interaction --no-progress
 

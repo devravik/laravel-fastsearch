@@ -7,25 +7,26 @@
 - PHP namespace: `DevRavik\FastSearch`
 - Native engine language: Blood (pinned toolchain: `0.0.28`)
 - License: MIT
-- Primary integration: Laravel Eloquent (targeting PHP 8.0+ and Laravel 8.x through 13.x)
+- Primary integration: Laravel Eloquent (targeting PHP 8.2+ and Laravel 11.x, 12.x, and 13.x)
 - Primary database: MySQL 8.0 and 8.4
 
 FastSearch is a native search acceleration package for existing Laravel applications. It is not a replacement for Eloquent or a general-purpose SQL database.
 
-## Supported Framework and Runtime Versions
+## Framework Compatibility
 
-- Laravel: `8.x` through `13.x`
-- Minimum PHP version: `8.0`
-- Primary database: MySQL `8.0` and `8.4`
+- Support Laravel 11, 12 and 13.
+- Require PHP 8.2 or newer.
+- Use PHP 8.2-compatible syntax in shared runtime code.
+- Verify framework APIs against supported Laravel versions.
+- Prefer public, documented framework APIs.
+- Avoid unnecessary version-specific abstractions.
+- Do not support Laravel versions below 11.
+- Do not add legacy compatibility code.
+- Run the complete compatibility matrix before releases.
+- Add support for future Laravel releases only after testing.
+- Distinguish package compatibility from upstream framework and PHP security support.
 
-All shared PHP runtime code must remain compatible with PHP 8.0 syntax and standard library APIs:
-
-- Do not use PHP 8.1+ exclusive language features (`enum`, `readonly` properties/classes, typed class constants) in shared runtime code.
-- Prefer stable public Laravel APIs available across all supported framework versions.
-- Do not create separate implementations for each Laravel version unless an actual incompatibility requires an isolated adapter.
-- New functionality must preserve existing supported framework versions.
-- Execute the full 18-combination compatibility test matrix before publishing a release.
-- Compatibility with an end-of-life framework or PHP version (such as PHP 8.0 and 8.1) is a legacy compatibility target and does not imply upstream security support.
+Laravel 11 and PHP 8.2 are legacy compatibility targets from a security-support perspective as of January 2027; newer supported environments should be recommended for production.
 
 ## Primary Objectives
 
@@ -80,7 +81,7 @@ When introducing or changing Laravel functionality:
 3. Inspect installed framework source where necessary.
 4. Verify behavior through integration tests.
 
-Do not use newer PHP (8.1+) or newer Laravel-only APIs in shared runtime code supporting older versions unless an isolated compatibility adapter is implemented and tested.
+Use PHP 8.2-compatible syntax and public APIs verified against Laravel 11, 12, and 13. Do not add legacy compatibility code for Laravel versions below 11.
 
 Official sources:
 

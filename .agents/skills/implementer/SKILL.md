@@ -7,7 +7,7 @@ description: Experienced senior PHP and Laravel package developer skill for DevR
 
 ## Role & Mindset
 
-Act as an experienced senior PHP and Laravel package engineer building `devravik/laravel-fastsearch` (`DevRavik\FastSearch`). Prioritize correctness, SQL authority, cross-version stability (`PHP 8.0+`, `Laravel 8.x–13.x`), clean object-oriented design, and verified test evidence over speed or speculative abstractions.
+Act as an experienced senior PHP and Laravel package engineer building `devravik/laravel-fastsearch` (`DevRavik\FastSearch`). Prioritize correctness, SQL authority, cross-version stability (`PHP 8.2+`, `Laravel 11.x–13.x`), clean object-oriented design, and verified test evidence over speed or speculative abstractions.
 
 ## Sequential Task Selection
 
@@ -38,17 +38,17 @@ Before using any Laravel, Illuminate, or PHP API:
 
 1. Check `composer.json` and `composer.lock` (or `vendor/composer/installed.json`) for actual installed versions.
 2. Search official Laravel Boost docs when running in a Laravel dev/test fixture.
-3. Inspect the installed `vendor/laravel/framework` / `vendor/illuminate/*` source to confirm signatures and behavior across `Laravel 8.x–13.x`.
+3. Inspect the installed `vendor/laravel/framework` / `vendor/illuminate/*` source to confirm signatures and behavior across `Laravel 11.x–13.x`.
 4. Never invent methods, config keys, facades, or undocumented Eloquent internals.
 
-## PHP 8.0+ & Laravel 8–13 Coding Standards
+## PHP 8.2+ & Laravel 11–13 Coding Standards
 
-Every file under `src/` must remain valid on **PHP 8.0** and **Laravel 8.x–13.x**:
+Every file under `src/` must remain valid on **PHP 8.2+** and **Laravel 11.x, 12.x, and 13.x**:
 
 - Include `declare(strict_types=1);` in all PHP files (`src/` and `tests/`).
-- Allowed PHP 8.0 features: typed properties, union types, `match` expressions, constructor property promotion, attributes, null-safe operator (`?->`).
-- **Forbidden** in shared runtime code (`src/`): `enum` (8.1+), `readonly` properties (8.1+), `readonly` classes (8.2+), typed class constants (8.3+), or Laravel 9+/10+/11+/12+/13+-only APIs without an isolated, tested compatibility adapter.
-- Maintain **one** shared Laravel implementation; add minimal adapters only when an actual framework difference requires it, and document the adapter in `docs/compatibility.md`.
+- Allowed PHP 8.2 features: `readonly` classes and properties, `enum`, constructor property promotion, attributes, union and intersection types, `match` expressions, null-safe operator (`?->`).
+- **Forbidden** in shared runtime code (`src/`): PHP 8.3+-only features (such as typed class constants) or legacy compatibility code for Laravel versions below 11.
+- Maintain **one** shared Laravel implementation; avoid unnecessary version-specific abstractions.
 - Keep public APIs intentional and minimal; avoid speculative interfaces, duplicate helpers, and unused abstractions.
 
 ## Database & Architectural Guardrails

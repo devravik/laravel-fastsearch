@@ -15,6 +15,7 @@ use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use RuntimeException;
+use Symfony\Component\Console\Output\BufferedOutput;
 
 final class SynchronizationAndCommandsTest extends TestCase
 {
@@ -128,6 +129,8 @@ final class SynchronizationAndCommandsTest extends TestCase
 
     public function test_artisan_commands_execute_cleanly(): void
     {
+        $this->withoutMockingConsoleOutput();
+
         Product::query()->create([
             'tenant_id' => 1,
             'name' => 'CLI Product',
@@ -153,8 +156,9 @@ final class SynchronizationAndCommandsTest extends TestCase
      */
     private function assertCommandSucceedsWithOutput(string $command, array $parameters, string $expected): void
     {
-        $exitCode = Artisan::call($command, $parameters);
+        $buffer = new BufferedOutput;
+        $exitCode = Artisan::call($command, $parameters, $buffer);
         $this->assertSame(0, $exitCode, "Command {$command} failed.");
-        $this->assertStringContainsString($expected, Artisan::output());
+        $this->assertStringContainsString($expected, $buffer->fetch());
     }
 }

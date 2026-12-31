@@ -14,7 +14,7 @@ Build idiomatic, maintainable Laravel package code that integrates into existing
 Before introducing or modifying a Laravel API:
 
 1. Inspect `composer.json` and `composer.lock`.
-2. Determine the supported and installed versions (project target: PHP `8.0+`; Laravel `8.x` through `13.x`).
+2. Determine the supported and installed versions (project target: PHP `8.2+`; Laravel `11.x`, `12.x`, `13.x`).
 3. Use Laravel Boost Search Docs when available in the development/test fixture (`php artisan boost:mcp`).
 4. Read the official version-matched documentation.
 5. Inspect installed framework source in `vendor/` if behavior is unclear.
@@ -22,13 +22,14 @@ Before introducing or modifying a Laravel API:
 
 Do not rely on remembered APIs when framework behavior or version compatibility is uncertain.
 
-## PHP 8.0+ Compatibility Policy
+## PHP 8.2+ & Laravel 11–13 Compatibility Policy
 
-Shared package runtime code must remain compatible with PHP 8.0 syntax and standard library APIs:
+Shared package runtime code must remain compatible with PHP 8.2+ and Laravel 11, 12, and 13:
 
-- Allowed: typed properties (7.4), union types (8.0), `match` expressions (8.0), constructor property promotion (8.0), attributes (8.0), null-safe operator `?->` (8.0).
-- Disallowed in shared runtime code: `enum` (8.1+), `readonly` properties (8.1+), `readonly` classes (8.2+), typed class constants (8.3+).
-- Maintain one shared Laravel implementation; introduce isolated compatibility adapters only where actual differences between Laravel `8.x`–`13.x` require them.
+- Allowed: `readonly` classes and properties, `enum`, constructor property promotion, attributes, union and intersection types, `match` expressions, null-safe operator `?->`, strict typing.
+- Disallowed in shared runtime code: PHP 8.3+-only syntax (such as typed class constants) and legacy compatibility code for Laravel versions below 11.
+- Maintain one shared Laravel implementation; avoid unnecessary version-specific abstractions.
+- Laravel 11 and PHP 8.2 are legacy compatibility targets as of January 2027; recommend newer supported environments for production.
 
 ## Official References
 

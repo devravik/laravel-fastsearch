@@ -18,7 +18,7 @@
 
 - `FS-033`, `FS-034` - Concurrent multi-client handling and stricter daemon resource limits in `fastsearchd`
 - Multi-segment `manifest.json` publication & background compaction on disk (`M03` completion)
-- MySQL `8.0`/`8.4` integration tests and 18-combination PHP/Laravel CI matrix (`G05`, `G06`)
+- MySQL `8.0`/`8.4` integration tests and 10-combination PHP `8.2`–`8.5` / Laravel `11`–`13` CI matrix (`G05`, `G06`)
 - `FS-004.8` (`laravel/boost`) when setting up a Laravel dev/test fixture app
 - Resolve `LICENSE` Apache-2.0 vs MIT mismatch (see [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md))
 

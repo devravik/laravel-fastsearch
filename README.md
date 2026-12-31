@@ -5,8 +5,8 @@
 
 <p align="center">
   <a href="https://github.com/devravik/laravel-fastsearch/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/devravik/laravel-fastsearch/ci.yml?branch=main&label=CI" alt="CI Status"></a>
-  <img src="https://img.shields.io/badge/PHP-8.0%2B-777BB4?logo=php&logoColor=white" alt="PHP 8.0+">
-  <img src="https://img.shields.io/badge/Laravel-8.x--13.x-FF2D20?logo=laravel&logoColor=white" alt="Laravel 8.x-13.x">
+  <img src="https://img.shields.io/badge/PHP-8.2%2B-777BB4?logo=php&logoColor=white" alt="PHP 8.2+">
+  <img src="https://img.shields.io/badge/Laravel-11.x--13.x-FF2D20?logo=laravel&logoColor=white" alt="Laravel 11.x-13.x">
   <img src="https://img.shields.io/badge/Blood-0.0.28-8B0000" alt="Blood 0.0.28">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-see%20LICENSE-blue" alt="License"></a>
 </p>
@@ -34,7 +34,7 @@ Product::fastSearch('iphone')
 - **Zero extra infrastructure**: Runs as a lightweight local daemon on the same application server over a Unix domain socket—no separate Elasticsearch, OpenSearch, or Meilisearch cluster to host.
 - **SQL remains authoritative**: Your SQL database stays the single source of truth. Global/local scopes, soft deletes, tenant isolation, relationship filters, ordering, and exact pagination counts are always preserved.
 - **Graceful SQL fallback**: If the native daemon is unavailable, an index is missing/stale, or a query requires unsupported semantics, FastSearch falls back safely to SQL.
-- **Broad compatibility**: Single shared PHP `8.0+` codebase supporting **Laravel 8.x through 13.x**, backed by an engine independent of PHP and Laravel versions.
+- **Modern compatibility**: Single shared PHP `8.2+` codebase supporting **Laravel 11.x, 12.x, and 13.x**, backed by an engine independent of PHP and Laravel versions.
 
 ---
 
@@ -42,12 +42,12 @@ Product::fastSearch('iphone')
 
 | Component | Supported Versions | Notes |
 | --- | --- | --- |
-| **PHP** | `8.0` – `8.5` | PHP `8.0` and `8.1` are legacy compatibility targets (upstream EOL). |
-| **Laravel** | `8.x` – `13.x` | Single shared implementation; 18 PHP × Laravel CI combinations. |
-| **Database** | MySQL `8.0`, `8.4` | Primary target (PostgreSQL / SQLite planned for later phases). |
+| **PHP** | `8.2` – `8.5` | PHP `8.2` is a legacy compatibility target as of January 2027. |
+| **Laravel** | `11.x`, `12.x`, `13.x` | Single shared implementation; 10 PHP × Laravel CI combinations. Laravel `11.x` is a legacy compatibility target. |
+| **Database** | MySQL `8.0`, `8.4` LTS | Primary target (PostgreSQL / MariaDB planned for Phase 2). |
 | **Native Engine** | Blood `0.0.28` (pinned) | Prebuilt engine binaries planned for release; Clang 16+ required when compiling from source. |
 
-See [`docs/compatibility.md`](docs/compatibility.md) for the full 18-combination matrix and PHP 8.0 syntax policy.
+See [`docs/compatibility.md`](docs/compatibility.md) for the full 10-combination matrix and PHP 8.2 syntax policy.
 
 ---
 

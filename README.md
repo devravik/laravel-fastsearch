@@ -1,0 +1,235 @@
+<p align="center">
+  <strong>Laravel FastSearch</strong><br>
+  Native search acceleration for Laravel Eloquent, powered by <a href="https://blood-lang.org">Blood</a>.
+</p>
+
+<p align="center">
+  <a href="https://github.com/devravik/laravel-fastsearch/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/devravik/laravel-fastsearch/ci.yml?branch=main&label=CI" alt="CI Status"></a>
+  <img src="https://img.shields.io/badge/PHP-8.0%2B-777BB4?logo=php&logoColor=white" alt="PHP 8.0+">
+  <img src="https://img.shields.io/badge/Laravel-8.x--13.x-FF2D20?logo=laravel&logoColor=white" alt="Laravel 8.x-13.x">
+  <img src="https://img.shields.io/badge/Blood-0.0.28-8B0000" alt="Blood 0.0.28">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-see%20LICENSE-blue" alt="License"></a>
+</p>
+
+---
+
+**Laravel FastSearch** accelerates expensive Eloquent text searches (including multi-column substring `LIKE '%term%'` queries) using a local native search engine written in [Blood](https://blood-lang.org)—without requiring an external search server, changing your database schema, or sacrificing Eloquent correctness.
+
+```php
+Product::fastSearch('iphone')
+    ->where('status', 'active')
+    ->whereBetween('price', [10000, 100000])
+    ->orderBy('price')
+    ->paginate(20);
+```
+
+> [!WARNING]
+> **Pre-Alpha Development Status (`M00`)**: `devravik/laravel-fastsearch` is currently in early foundation development and has **not** yet shipped a release (`v0.1.0-alpha` is targeted at Milestone `M05`). The package APIs and Artisan commands shown in the usage sections below are **proposed interfaces** from [`PROJECT_PLAN.md`](PROJECT_PLAN.md), not yet implemented runtime features. See [`docs/development/PROGRESS.md`](docs/development/PROGRESS.md) for live progress.
+
+---
+
+## Why Laravel FastSearch?
+
+- **Accelerates slow SQL wildcard queries**: Uses native trigram, prefix, and inverted indexes to narrow candidate primary keys on large MySQL tables before Eloquent hydrates models.
+- **Zero extra infrastructure**: Runs as a lightweight local daemon on the same application server over a Unix domain socket—no separate Elasticsearch, OpenSearch, or Meilisearch cluster to host.
+- **SQL remains authoritative**: Your SQL database stays the single source of truth. Global/local scopes, soft deletes, tenant isolation, relationship filters, ordering, and exact pagination counts are always preserved.
+- **Graceful SQL fallback**: If the native daemon is unavailable, an index is missing/stale, or a query requires unsupported semantics, FastSearch falls back safely to SQL.
+- **Broad compatibility**: Single shared PHP `8.0+` codebase supporting **Laravel 8.x through 13.x**, backed by an engine independent of PHP and Laravel versions.
+
+---
+
+## Requirements & Compatibility
+
+| Component | Supported Versions | Notes |
+| --- | --- | --- |
+| **PHP** | `8.0` – `8.5` | PHP `8.0` and `8.1` are legacy compatibility targets (upstream EOL). |
+| **Laravel** | `8.x` – `13.x` | Single shared implementation; 18 PHP × Laravel CI combinations. |
+| **Database** | MySQL `8.0`, `8.4` | Primary target (PostgreSQL / SQLite planned for later phases). |
+| **Native Engine** | Blood `0.0.28` (pinned) | Prebuilt engine binaries planned for release; Clang 16+ required when compiling from source. |
+
+See [`docs/compatibility.md`](docs/compatibility.md) for the full 18-combination matrix and PHP 8.0 syntax policy.
+
+---
+
+## Planned Installation
+
+> The installation flow below describes the target `v0.1.0-alpha` setup.
+
+1. Require the package via Composer:
+
+```bash
+composer require devravik/laravel-fastsearch
+```
+
+2. Run the installer to publish configuration, verify/fetch the local engine binary, and prepare index storage:
+
+```bash
+php artisan fastsearch:install
+```
+
+---
+
+## Planned Usage
+
+> All code examples below reflect the proposed API in [`PROJECT_PLAN.md`](PROJECT_PLAN.md) (`M05` / `v0.1.0-alpha`).
+
+### 1. Prepare Your Model
+
+Add the `FastSearchable` trait to an Eloquent model and declare its searchable, filterable, and sortable attributes:
+
+```php
+<?php
+
+namespace App\Models;
+
+use DevRavik\FastSearch\Concerns\FastSearchable;
+use Illuminate\Database\Eloquent\Model;
+
+class Product extends Model
+{
+    use FastSearchable;
+
+    public function fastSearchConfiguration(): array
+    {
+        return [
+            'searchable' => [
+                'name',
+                'description',
+                'sku',
+            ],
+            'filterable' => [
+                'category_id',
+                'status',
+                'price',
+            ],
+            'sortable' => [
+                'price',
+                'created_at',
+            ],
+        ];
+    }
+}
+```
+
+### 2. Build the Index
+
+```bash
+php artisan fastsearch:index Product
+
+# Or index all registered searchable models
+php artisan fastsearch:index --all
+```
+
+### 3. Search with Eloquent
+
+Because `fastSearch()` behaves as an Eloquent query scope, standard scopes, filters, relationships, sorting, and pagination continue to work as expected:
+
+```php
+// Basic search
+Product::fastSearch('iphone')->get();
+
+// Search specific columns
+Customer::fastSearch('ravi', ['name', 'email'])->get();
+
+// Combine with filters, sorting, and pagination
+Product::fastSearch('iphone')
+    ->where('status', 'active')
+    ->where('category_id', 10)
+    ->whereBetween('price', [10000, 100000])
+    ->orderBy('price')
+    ->paginate(20);
+
+// Combine with relationships and local scopes
+Product::active()
+    ->fastSearch('samsung')
+    ->with(['category', 'brand'])
+    ->whereHas('category', fn ($query) => $query->where('status', 'active'))
+    ->latest()
+    ->paginate(20);
+```
+
+### 4. Planned Artisan Commands
+
+| Command | Purpose |
+| --- | --- |
+| `fastsearch:install` | Install/verify the native engine binary and publish config |
+| `fastsearch:index` | Build indexes for a model or `--all` models |
+| `fastsearch:reindex` | Rebuild and atomically swap an index generation |
+| `fastsearch:status` | Show engine health, mode, and index readiness |
+| `fastsearch:stats` | Show index and query statistics |
+| `fastsearch:sync` | Process pending index synchronization changes |
+| `fastsearch:compact` | Merge immutable index segments |
+| `fastsearch:verify` | Verify index integrity |
+| `fastsearch:start` / `fastsearch:stop` | Manage the local engine daemon |
+
+---
+
+## Architecture Overview
+
+Laravel FastSearch cleanly separates framework integration from native indexing:
+
+- **Laravel Package (`src/`, `DevRavik\FastSearch`)**: Owns model configuration, Eloquent scopes, query planning, SQL fallback, authoritative model hydration, synchronization orchestration, and Artisan commands.
+- **Native Engine (`engine/`, Blood `0.0.28`)**: Owns text normalization, tokenization, inverted/trigram/prefix indexes, immutable disk-backed segments with memory-mapped reads, atomic manifest publication, and compaction.
+- **Transport**: Phase 1 uses a local daemon (`fastsearchd`) over a Unix domain socket to isolate native faults from PHP-FPM workers and share OS page cache across workers. Optional embedded FFI mode (`libfastsearch.so`) is deferred to Phase 2 (`M09`).
+
+Read more in [`docs/architecture.md`](docs/architecture.md) and our Architecture Decision Records under [`docs/decisions/`](docs/decisions/).
+
+---
+
+## Development & Testing
+
+This repository uses Composer quality tooling for PHP and the pinned Blood `0.0.28` toolchain for `engine/`.
+
+### PHP Checks
+
+```bash
+composer validate --strict
+composer lint       # Laravel Pint style check
+composer analyse    # PHPStan / Larastan (level 8)
+composer test       # PHPUnit + Orchestra Testbench
+composer check      # Runs lint, analyse, and test
+```
+
+### Native Blood Engine Checks
+
+```bash
+cd engine
+blood check
+blood lint
+blood test --engine vm   # VM test runner (no C linker required)
+blood test               # Native test binary (requires Clang 16+ and lld)
+blood build              # Compile native binary (requires Clang 16+ and lld)
+```
+
+---
+
+## Documentation & Roadmap
+
+- [Project Plan](PROJECT_PLAN.md)
+- [Architecture](docs/architecture.md)
+- [Index Format](docs/index-format.md)
+- [Engine Protocol](docs/engine-protocol.md)
+- [Compatibility Matrix](docs/compatibility.md)
+- [Development Roadmap](docs/development/ROADMAP.md) · [Task Index](docs/development/TASKS.md) · [Progress](docs/development/PROGRESS.md) · [Release Gates](docs/development/RELEASE_GATES.md)
+- [Architecture Decision Records](docs/decisions/)
+
+---
+
+## Security
+
+FastSearch is designed so the native index never acts as an authorization boundary: tenant scopes, soft deletes, and query permissions are enforced in SQL before pagination, and local IPC sockets/index files are restricted to the application host.
+
+If you discover a security vulnerability, please avoid opening a public issue with exploit details and contact the maintainer privately via the repository security policy or GitHub private vulnerability reporting.
+
+---
+
+## Credits
+
+- [K Ravi](https://github.com/devravik)
+- Built on [Laravel](https://laravel.com) and [Blood](https://blood-lang.org)
+
+---
+
+## License
+
+Please refer to the [`LICENSE`](LICENSE) file in this repository for full license terms.

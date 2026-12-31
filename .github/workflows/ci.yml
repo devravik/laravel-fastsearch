@@ -1,0 +1,130 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  php-matrix:
+    name: Select PHP/Laravel Matrix
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - id: set-matrix
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            cat <<'JSON' > matrix.json
+          [
+            {"php":"8.0","laravel":"8.*","testbench":"6.*","quality":false},
+            {"php":"8.1","laravel":"10.*","testbench":"8.*","quality":false},
+            {"php":"8.2","laravel":"11.*","testbench":"9.*","quality":false},
+            {"php":"8.5","laravel":"13.*","testbench":"11.*","quality":true}
+          ]
+          JSON
+          else
+            cat <<'JSON' > matrix.json
+          [
+            {"php":"8.0","laravel":"8.*","testbench":"6.*","quality":false},
+            {"php":"8.1","laravel":"8.*","testbench":"6.*","quality":false},
+            {"php":"8.0","laravel":"9.*","testbench":"7.*","quality":false},
+            {"php":"8.1","laravel":"9.*","testbench":"7.*","quality":false},
+            {"php":"8.2","laravel":"9.*","testbench":"7.*","quality":false},
+            {"php":"8.1","laravel":"10.*","testbench":"8.*","quality":false},
+            {"php":"8.2","laravel":"10.*","testbench":"8.*","quality":false},
+            {"php":"8.3","laravel":"10.*","testbench":"8.*","quality":false},
+            {"php":"8.2","laravel":"11.*","testbench":"9.*","quality":false},
+            {"php":"8.3","laravel":"11.*","testbench":"9.*","quality":false},
+            {"php":"8.4","laravel":"11.*","testbench":"9.*","quality":false},
+            {"php":"8.2","laravel":"12.*","testbench":"10.*","quality":false},
+            {"php":"8.3","laravel":"12.*","testbench":"10.*","quality":false},
+            {"php":"8.4","laravel":"12.*","testbench":"10.*","quality":false},
+            {"php":"8.5","laravel":"12.*","testbench":"10.*","quality":false},
+            {"php":"8.3","laravel":"13.*","testbench":"11.*","quality":false},
+            {"php":"8.4","laravel":"13.*","testbench":"11.*","quality":false},
+            {"php":"8.5","laravel":"13.*","testbench":"11.*","quality":true}
+          ]
+          JSON
+          fi
+          echo "matrix=$(jq -c . matrix.json)" >> "$GITHUB_OUTPUT"
+
+  php:
+    name: PHP ${{ matrix.php }} / Laravel ${{ matrix.laravel }}
+    needs: php-matrix
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.php-matrix.outputs.matrix) }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          coverage: none
+
+      - name: Install Composer dependencies
+        run: |
+          if [ "${{ matrix.laravel }}" = "8.*" ]; then
+            composer remove --dev larastan/larastan --no-interaction --no-update
+          fi
+          composer require "laravel/framework:${{ matrix.laravel }}" "orchestra/testbench:${{ matrix.testbench }}" --no-interaction --no-update
+          composer update --prefer-dist --no-interaction --no-progress
+
+      - name: Validate composer.json
+        run: composer validate --strict
+
+      - name: Run Laravel Pint
+        if: matrix.quality
+        run: composer lint
+
+      - name: Run PHPStan
+        if: matrix.quality
+        run: composer analyse
+
+      - name: Run PHPUnit
+        run: composer test
+
+  blood:
+    name: Blood Engine (${{ env.BLOOD_VERSION }})
+    runs-on: ubuntu-24.04
+    env:
+      BLOOD_VERSION: '0.0.28'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang 16+ and lld
+        run: sudo apt-get update && sudo apt-get install -y clang lld
+
+      - name: Install pinned Blood toolchain
+        run: |
+          ver="${{ env.BLOOD_VERSION }}"
+          archive="blood-${ver}-linux-x86_64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${ver}"
+          tmp="$(mktemp -d)"
+          curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+          (cd "${tmp}" && grep "  ${archive}\$" SHA256SUMS.txt | sha256sum -c -)
+          mkdir -p "${HOME}/.local/blood"
+          tar -xzf "${tmp}/${archive}" -C "${HOME}/.local/blood"
+          echo "${HOME}/.local/blood" >> "${GITHUB_PATH}"
+
+      - name: Verify Blood version
+        run: blood --version
+
+      - name: Check, lint, test, and build native engine
+        working-directory: engine
+        run: |
+          blood check
+          blood lint
+          blood test
+          blood build -o fastsearch_engine
+          ./fastsearch_engine

@@ -1,0 +1,10 @@
+/vendor/
+/composer.lock
+/.phpunit.cache/
+.phpunit.result.cache
+/build/
+.DS_Store
+*.log
+storage/
+engine/.blood/
+engine/fastsearch_engine

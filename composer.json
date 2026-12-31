@@ -1,0 +1,61 @@
+{
+    "name": "devravik/laravel-fastsearch",
+    "description": "Native search acceleration package for Laravel Eloquent powered by Blood.",
+    "type": "library",
+    "license": "MIT",
+    "keywords": [
+        "laravel",
+        "eloquent",
+        "search",
+        "fulltext",
+        "trigram",
+        "blood"
+    ],
+    "homepage": "https://github.com/devravik/laravel-fastsearch",
+    "require": {
+        "php": "^8.0",
+        "illuminate/console": "^8.0 || ^9.0 || ^10.0 || ^11.0 || ^12.0 || ^13.0",
+        "illuminate/contracts": "^8.0 || ^9.0 || ^10.0 || ^11.0 || ^12.0 || ^13.0",
+        "illuminate/database": "^8.0 || ^9.0 || ^10.0 || ^11.0 || ^12.0 || ^13.0",
+        "illuminate/support": "^8.0 || ^9.0 || ^10.0 || ^11.0 || ^12.0 || ^13.0"
+    },
+    "require-dev": {
+        "larastan/larastan": "^2.0 || ^3.0",
+        "laravel/pint": "^1.0",
+        "orchestra/testbench": "^6.24 || ^7.0 || ^8.0 || ^9.12 || ^10.1 || ^11.0",
+        "phpunit/phpunit": "^9.5 || ^10.1 || ^11.5 || ^12.0"
+    },
+    "autoload": {
+        "psr-4": {
+            "DevRavik\\FastSearch\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "DevRavik\\FastSearch\\Tests\\": "tests/"
+        }
+    },
+    "extra": {
+        "laravel": {
+            "providers": [
+                "DevRavik\\FastSearch\\FastSearchServiceProvider"
+            ]
+        }
+    },
+    "scripts": {
+        "test": "vendor/bin/phpunit",
+        "lint": "vendor/bin/pint --test",
+        "lint:fix": "vendor/bin/pint",
+        "analyse": "vendor/bin/phpstan analyse --memory-limit=512M",
+        "check": [
+            "@lint",
+            "@analyse",
+            "@test"
+        ]
+    },
+    "config": {
+        "sort-packages": true
+    },
+    "minimum-stability": "stable",
+    "prefer-stable": true
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "fastsearch_engine"
+    version: "0.1.0"
+    entry: "fastsearch_engine.main"
+    toolchain: "0.0.28"
+}

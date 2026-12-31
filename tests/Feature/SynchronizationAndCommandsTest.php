@@ -11,6 +11,7 @@ use DevRavik\FastSearch\Tests\Fixtures\FakeEngine;
 use DevRavik\FastSearch\Tests\Fixtures\Product;
 use DevRavik\FastSearch\Tests\TestCase;
 use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use RuntimeException;
@@ -133,43 +134,27 @@ final class SynchronizationAndCommandsTest extends TestCase
             'sku' => 'CLI-1',
         ]);
 
-        $this->artisan('fastsearch:index', ['--all' => true])
-            ->expectsOutputToContain('Indexed 1 record(s)')
-            ->assertExitCode(0);
+        $this->assertCommandSucceedsWithOutput('fastsearch:index', ['--all' => true], 'Indexed 1 record(s)');
+        $this->assertCommandSucceedsWithOutput('fastsearch:stats', ['model' => Product::class], 'active_docs: 1');
+        $this->assertCommandSucceedsWithOutput('fastsearch:compact', [], 'Compacted index products.');
+        $this->assertCommandSucceedsWithOutput('fastsearch:verify', [], 'Verified index products.');
+        $this->assertCommandSucceedsWithOutput('fastsearch:sync', [], 'Processed 1 change(s)');
+        $this->assertCommandSucceedsWithOutput('fastsearch:status', [], 'Laravel FastSearch');
+        $this->assertCommandSucceedsWithOutput('fastsearch:doctor', [], 'Outbox table:       present');
+        $this->assertCommandSucceedsWithOutput('fastsearch:reindex', ['model' => Product::class], 'Reindexed 1 record(s)');
+        $this->assertCommandSucceedsWithOutput('fastsearch:drop', ['model' => Product::class], 'Dropped index');
+        $this->assertSame(0, Artisan::call('fastsearch:stop'));
+    }
 
-        $this->artisan('fastsearch:stats', ['model' => Product::class])
-            ->expectsOutputToContain('active_docs: 1')
-            ->assertExitCode(0);
-
-        $this->artisan('fastsearch:compact')
-            ->expectsOutputToContain('Compacted index products.')
-            ->assertExitCode(0);
-
-        $this->artisan('fastsearch:verify')
-            ->expectsOutputToContain('Verified index products.')
-            ->assertExitCode(0);
-
-        $this->artisan('fastsearch:sync')
-            ->expectsOutputToContain('Processed 1 change(s)')
-            ->assertExitCode(0);
-
-        $this->artisan('fastsearch:status')
-            ->expectsOutputToContain('Laravel FastSearch')
-            ->assertExitCode(0);
-
-        $this->artisan('fastsearch:doctor')
-            ->expectsOutputToContain('Outbox table:       present')
-            ->assertExitCode(0);
-
-        $this->artisan('fastsearch:reindex', ['model' => Product::class])
-            ->expectsOutputToContain('Reindexed 1 record(s)')
-            ->assertExitCode(0);
-
-        $this->artisan('fastsearch:drop', ['model' => Product::class])
-            ->expectsOutputToContain('Dropped index')
-            ->assertExitCode(0);
-
-        $this->artisan('fastsearch:stop')
-            ->assertExitCode(0);
+    /**
+     * Uses Artisan::call()/output() instead of expectsOutputToContain() for Laravel 8.x compatibility.
+     *
+     * @param  array<string, mixed>  $parameters
+     */
+    private function assertCommandSucceedsWithOutput(string $command, array $parameters, string $expected): void
+    {
+        $exitCode = Artisan::call($command, $parameters);
+        $this->assertSame(0, $exitCode, "Command {$command} failed.");
+        $this->assertStringContainsString($expected, Artisan::output());
     }
 }

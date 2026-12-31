@@ -15,8 +15,8 @@
 - `FS-047`–`FS-049`, `FS-051`, `FS-052` (`M06`) - Durable `fastsearch_changes` migration, `ChangeRepository`, `ModelObserver`, `SyncWorker`, InnoDB rollback/retry tests
 - `FS-054`, `FS-055`, `FS-057`–`FS-059` (`M07` subset) - `engine/filters.blood` (`BitSet`, `FilterIndex`), `engine/advanced.blood` (`suggest`, `search_fuzzy`, `search_ranked`)
 - `FS-061`, `FS-062`, `FS-064`, `FS-067`, `FS-068` (`M08` subset) - `engine/fuzz_tests.blood` (64-seed fuzz sweep, byte-by-byte CRC32C bit-flip rejection, path-traversal rejection), peer-UID verification, `BinaryVerifier` + `fastsearch:install` SHA-256 verification (`tests/Unit/BinaryVerifierTest.php`)
-- `FS-075`, `FS-078` (`M09` optimizations) - Zero-copy `map.remove()` / `get_view_str()` indexing (`2,959` → `72,988 docs/sec`) and cold `MappedSegment` serving (`299.9 MiB` → **`32.4 MiB`** at 100k docs, **`2.17 MiB`** idle)
-- `FS-085` (local verified binary mode), `FS-087`, `FS-088` (`M10` docs) - `fastsearch:install`, `docs/installation.md`, `docs/eloquent.md`, `docs/synchronization.md`, `docs/security.md`, `docs/performance.md`, updated `README.md`
+- `FS-072`, `FS-075`, `FS-078` (`M09` / `G09`) - Zero-copy indexing (`72k docs/sec`), cold `MappedSegment` serving (`2.17 MiB` idle, `32.4–40.7 MiB` cold RSS at 100k), and 4-way 100k competitor benchmark (`benchmarks/scenarios/competitor_compare.php`, `benchmarks/results/competitor_100k.json`: **`4,443×`** vs `11.8.6-MariaDB LIKE`, **`810×`** vs SQLite `LIKE`, **`2.06×`** vs in-process SQLite FTS5 trigram over Unix socket IPC)
+- `FS-085` (local verified binary mode), `FS-086`–`FS-088` (`M10` docs) - `fastsearch:install`, `CHANGELOG.md`, `docs/upgrade-guide.md`, `docs/installation.md`, `docs/eloquent.md`, `docs/synchronization.md`, `docs/security.md`, `docs/performance.md`, updated `README.md`
 
 ## Remaining / External Blockers
 
@@ -38,10 +38,11 @@
   - `vendor/bin/pint --test`: `passed`
   - `vendor/bin/phpstan analyse --memory-limit=512M` (level 8): `[OK] No errors` (35 files)
   - `FASTSEARCH_BINARY=/tmp/fastsearchd vendor/bin/phpunit` (with `FASTSEARCH_MYSQL_*` against local `11.8.6-MariaDB`): `OK (31 tests, 193 assertions)` (`0.501 s`)
-- 100k-doc Measurements (`docs/performance.md`, `benchmarks/results/m01_latest.json`):
-  - Indexing: `71,655.1 docs/sec` (`1,395.57 ms`), `FSS1` segment `25,367,458` bytes (`24.19 MiB`)
-  - RSS: **`2,220 kB` (`2.17 MiB`)** idle; **`33,156 kB` (`32.4 MiB`)** cold serving 100k via `MappedSegment`; `234–310 MiB` high-water right after in-memory build
-  - Query `'iphone'`: SQLite `LIKE` p50 `13.765 ms` / p95 `14.08 ms` vs `fastsearchd` IPC p50 **`0.016 ms`** / p95 **`0.019 ms`** (**`860.31×`** faster)
+- 4-way 100k Competitor Benchmark (`benchmarks/results/competitor_100k.json`, `parity_ok: true`):
+  - `11.8.6-MariaDB` InnoDB `LIKE`: p50 `75.534 ms` / p95 `76.869 ms` (`4,443×` slower than `fastsearchd` IPC)
+  - SQLite `3.46.1` `LIKE`: p50 `13.775 ms` / p95 `14.042 ms` (`810×` slower than `fastsearchd` IPC)
+  - SQLite `3.46.1` FTS5 (`trigram`): p50 `0.035 ms` / p95 `0.038 ms` (`2.06×` slower than `fastsearchd` IPC)
+  - Blood `fastsearchd` (`MappedSegment` cold `mmap_ro` + IPC): p50 **`0.017 ms`** / p95 **`0.021 ms`** (native **`0.001 ms`**), `71,866.4 docs/sec`, `2.17 MiB` idle RSS, `40.7 MiB` cold serving RSS
 
 ## Important decisions
 

@@ -1,0 +1,43 @@
+{
+    "timestamp_utc": "2026-12-31T19:39:47Z",
+    "dataset_docs": 100000,
+    "iterations": 100,
+    "query": "iphone",
+    "php_version": "8.5.4",
+    "engines": {
+        "sqlite_like": {
+            "version": "3.46.1",
+            "index_ms": 84.3,
+            "parity_ok": true,
+            "p50_ms": 13.775,
+            "p95_ms": 14.042
+        },
+        "sqlite_fts5_trigram": {
+            "version": "3.46.1",
+            "index_ms": 840.24,
+            "parity_ok": true,
+            "p50_ms": 0.035,
+            "p95_ms": 0.038
+        },
+        "mysql_or_mariadb_like": {
+            "version": "11.8.6-MariaDB-5ubuntu0.1 from Ubuntu",
+            "index_ms": 2163.05,
+            "parity_ok": true,
+            "p50_ms": 75.534,
+            "p95_ms": 76.869
+        },
+        "fastsearchd_mmap_ipc": {
+            "version": "0.1.0",
+            "index_ms": 1391.47,
+            "docs_per_sec": 71866.4,
+            "segment_bytes": 25367458,
+            "idle_rss_kb": 2220,
+            "cold_serving_rss_kb": 41680,
+            "parity_ok": true,
+            "p50_ms": 0.017,
+            "p95_ms": 0.021,
+            "native_p50_ms": 0.001,
+            "native_p95_ms": 0.001
+        }
+    }
+}

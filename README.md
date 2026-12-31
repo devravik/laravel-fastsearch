@@ -55,7 +55,8 @@ See [`docs/compatibility.md`](docs/compatibility.md) for the full 10-combination
 - [`docs/eloquent.md`](docs/eloquent.md) — `FastSearchable`, search modes, fallback rules, autocomplete & fuzzy
 - [`docs/synchronization.md`](docs/synchronization.md) — `manual` and `outbox` sync, rollback safety, bulk updates
 - [`docs/security.md`](docs/security.md) — SQL authority, socket/peer-UID hardening, bounds, checksums
-- [`docs/performance.md`](docs/performance.md) — Measured 10k / 25k / 100k benchmarks (`72k docs/sec`, `32.4 MiB` cold RSS at 100k, `860×` vs SQLite `LIKE` p50)
+- [`docs/performance.md`](docs/performance.md) — Measured 100k 4-way benchmarks (`4,443×` vs MariaDB `LIKE`, `810×` vs SQLite `LIKE`, `2.06×` vs SQLite FTS5 trigram)
+- [`docs/upgrade-guide.md`](docs/upgrade-guide.md) & [`CHANGELOG.md`](CHANGELOG.md) — Versioning, upgrade steps, and unreleased notes
 - [`docs/engine-protocol.md`](docs/engine-protocol.md) & [`docs/index-format.md`](docs/index-format.md) — Wire protocol and `FSS1` binary format specs
 
 ---

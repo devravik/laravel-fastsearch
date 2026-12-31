@@ -93,7 +93,7 @@ jobs:
         run: composer test
 
   blood:
-    name: Blood Engine (${{ env.BLOOD_VERSION }})
+    name: Blood Engine (0.0.28)
     runs-on: ubuntu-24.04
     env:
       BLOOD_VERSION: '0.0.28'

@@ -8,9 +8,10 @@ pub const MAX_FIELDS_PER_DOC: u64 = 64
 pub const MAX_FIELD_VALUE_BYTES: u64 = 65536
 pub const MAX_CANDIDATE_LIMIT: u64 = 50000
 
-pub struct DaemonState {
+pub linear struct DaemonState {
     pub index_path: str,
     pub indexes: Map<str, SearchIndex>,
+    pub mapped: Vec<MappedSegment>,
     pub should_stop: bool,
 }
 
@@ -18,14 +19,59 @@ pub fn DaemonState.new(index_path: str) -> DaemonState {
     DaemonState {
         index_path: index_path.clone(),
         indexes: Map.new(),
+        mapped: Vec.new_linear<MappedSegment>(),
         should_stop: false,
     }
 }
 
+priv fn close_all_mapped(mut state: DaemonState) {
+    let drained = std.mem.replace(mut state.mapped, Vec.new_linear<MappedSegment>())
+    let _ = drained.drain_with { move seg =>
+        let _ = MappedSegment.close(move seg)
+    }
+}
+
+priv fn find_mapped_pos(mapped: [MappedSegment], name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < mapped.len() {
+        if mapped[i].name == name {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn remove_mapped(mut state: DaemonState, name: str) {
+    let prev = std.mem.replace(mut state.mapped, Vec.new_linear<MappedSegment>())
+    let next = Vec.new_linear<MappedSegment>()
+    let _ = prev.drain_with { move seg =>
+        if seg.name == name {
+            let _ = MappedSegment.close(move seg)
+        } else {
+            next.push_linear(move seg)
+        }
+    }
+    let empty = std.mem.replace(mut state.mapped, move next)
+    let _ = empty.drain_with { move seg =>
+        let _ = MappedSegment.close(move seg)
+    }
+}
+
+priv fn install_mapped(mut state: DaemonState, move seg: MappedSegment) {
+    let target = seg.name.clone()
+    remove_mapped(mut state, target)
+    state.mapped.push_linear(move seg)
+}
+
+priv fn total_loaded_indexes(state: DaemonState) -> u64 {
+    state.indexes.len() + state.mapped.len()
+}
+
 pub fn run_daemon(socket_path: str, index_path: str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
     std.sys.Fs.make_dir_all(index_path)?
-    let state = DaemonState.new(index_path)
     let listener = std.os.unix_listen_with_mode(socket_path, 64, 0o600)?
+    let state = DaemonState.new(index_path)
 
     while !state.should_stop {
         let client = std.os.unix_accept(listener) catch {
@@ -38,6 +84,11 @@ pub fn run_daemon(socket_path: str, index_path: str) needs { std.sys.Fs, std.os.
         handle_client(mut state, client)
     }
 
+    close_all_mapped(mut state)
+    let DaemonState { mapped, .. } = state
+    let _ = mapped.drain_with { move seg =>
+        let _ = MappedSegment.close(move seg)
+    }
     std.os.close_quiet(move listener)
     std.os.unlink_quiet(socket_path)
 }
@@ -55,9 +106,6 @@ priv fn peer_is_authorized(client: std.os.Fd) -> bool needs { std.os.Libc } {
 }
 
 priv fn handle_client(mut state: DaemonState, move client: std.os.Fd) needs { std.sys.Fs, std.os.Libc } {
-    // Serve one request per Unix-socket connection so an idle PHP worker can never
-    // starve other workers waiting in the accept backlog (FS-033). Use send_all
-    // (MSG_NOSIGNAL on Linux) so a disconnected client cannot kill the daemon with SIGPIPE.
     let hdr_opt = read_exact_fd(client, FRAME_HEADER_BYTES)
     if hdr_opt is .Some(hdr_bytes) {
         let hdr_res: Option<FrameHeader> = try {
@@ -153,6 +201,23 @@ priv fn legacy_segment_path(index_path: str, index_name: str) -> str {
     std.path.join(index_path, "${index_name}.fss")
 }
 
+priv fn read_manifest_generation(index_path: str, index_name: str) -> u64 needs { std.sys.Fs } {
+    let mpath = manifest_file_path(index_path, index_name)
+    try {
+        let m = load_manifest_fs(mpath)?
+        m.generation
+    } catch {
+        StorageError.Truncated => 1
+        StorageError.BadMagic => 1
+        StorageError.UnsupportedVersion => 1
+        StorageError.LengthMismatch => 1
+        StorageError.ChecksumMismatch => 1
+        StorageError.Malformed => 1
+        StorageError.LimitExceeded => 1
+        std.sys.IoError { .. } => 1
+    }
+}
+
 priv fn active_segment_path(index_path: str, index_name: str) -> Option<str> needs { std.sys.Fs } {
     let mpath = manifest_file_path(index_path, index_name)
     let m_opt: Option<Manifest> = try {
@@ -180,13 +245,13 @@ priv fn active_segment_path(index_path: str, index_name: str) -> Option<str> nee
     .None
 }
 
-priv fn persist_generation(index_path: str, name: str, idx: SearchIndex, gen: u64) -> bool needs { std.sys.Fs } {
+priv fn persist_generation(index_path: str, name: str, idx: SearchIndex, gen: u64) -> Option<str> needs { std.sys.Fs } {
     let seg_name = generation_segment_filename(name, gen)
     let seg_path = std.path.join(index_path, seg_name)
     let old_seg_opt = active_segment_path(index_path, name)
 
     let bytes = encode_segment_bundle(idx) catch {
-        std.Malformed { .. } => { return false }
+        std.Malformed { .. } => { return .None }
     }
     let seg_len = bytes.len()
     let wrote_seg = try {
@@ -196,7 +261,7 @@ priv fn persist_generation(index_path: str, name: str, idx: SearchIndex, gen: u6
         std.sys.IoError { .. } => false
     }
     if !wrote_seg {
-        return false
+        return .None
     }
 
     let st = idx.stats()
@@ -219,7 +284,7 @@ priv fn persist_generation(index_path: str, name: str, idx: SearchIndex, gen: u6
         std.sys.IoError { .. } => false
     }
     if !wrote_manifest {
-        return false
+        return .None
     }
 
     if old_seg_opt is .Some(old_path) {
@@ -232,10 +297,46 @@ priv fn persist_generation(index_path: str, name: str, idx: SearchIndex, gen: u6
             }
         }
     }
-    true
+    .Some(seg_path)
 }
 
-priv fn ensure_loaded(mut state: DaemonState, index_name: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+/// Ensures index is available for reads (preferring zero-hydration MappedSegment).
+priv fn ensure_readable(mut state: DaemonState, index_name: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if state.indexes.contains(index_name) {
+        return true
+    }
+    if find_mapped_pos(state.mapped.view_of(), index_name) is .Some(_) {
+        return true
+    }
+    let path_opt = active_segment_path(state.index_path, index_name)
+    let path = match path_opt {
+        .Some(p) => p,
+        .None => { return false }
+    }
+    let gen = read_manifest_generation(state.index_path, index_name)
+    let seg_opt: Option<MappedSegment> = try {
+        Option.Some(MappedSegment.open_path(index_name, path, gen)?)
+    } catch {
+        StorageError.Truncated => Option.None
+        StorageError.BadMagic => Option.None
+        StorageError.UnsupportedVersion => Option.None
+        StorageError.LengthMismatch => Option.None
+        StorageError.ChecksumMismatch => Option.None
+        StorageError.Malformed => Option.None
+        StorageError.LimitExceeded => Option.None
+        std.os.Errno { .. } => Option.None
+    }
+    match seg_opt {
+        .Some(seg) => {
+            install_mapped(mut state, move seg)
+            true
+        }
+        .None => false,
+    }
+}
+
+/// Promotes a read-only MappedSegment into mutable SearchIndex only when writing.
+priv fn promote_to_writable(mut state: DaemonState, index_name: str) -> bool needs { std.sys.Fs, std.os.Libc } {
     if state.indexes.contains(index_name) {
         return true
     }
@@ -254,24 +355,8 @@ priv fn ensure_loaded(mut state: DaemonState, index_name: str) -> bool needs { s
         StorageError.LimitExceeded => { return false }
         std.os.Errno { .. } => { return false }
     }
-    // Restore generation number from manifest when available
-    let mpath = manifest_file_path(state.index_path, index_name)
-    let gen_opt: Option<u64> = try {
-        let m = load_manifest_fs(mpath)?
-        Option.Some(m.generation)
-    } catch {
-        StorageError.Truncated => Option.None
-        StorageError.BadMagic => Option.None
-        StorageError.UnsupportedVersion => Option.None
-        StorageError.LengthMismatch => Option.None
-        StorageError.ChecksumMismatch => Option.None
-        StorageError.Malformed => Option.None
-        StorageError.LimitExceeded => Option.None
-        std.sys.IoError { .. } => Option.None
-    }
-    if gen_opt is .Some(g) {
-        loaded.generation = g
-    }
+    loaded.generation = read_manifest_generation(state.index_path, index_name)
+    remove_mapped(mut state, index_name)
     state.indexes.insert(index_name.clone(), move loaded)
     true
 }
@@ -310,7 +395,7 @@ priv fn dispatch_request(mut state: DaemonState, body: [u8]) -> std.bytes.Bytes 
             .None => {
                 let d = std.bytes.Bytes.new()
                 d.push_str("{\"index_count\":")
-                d.push_u64(state.indexes.len())
+                d.push_u64(total_loaded_indexes(state))
                 d.push_byte('}')
                 return json_ok_raw(d.view_of())
             }
@@ -318,12 +403,17 @@ priv fn dispatch_request(mut state: DaemonState, body: [u8]) -> std.bytes.Bytes 
                 if !validate_index_name(name) {
                     return json_error("BAD_REQUEST", "Invalid index name.")
                 }
-                if !ensure_loaded(mut state, name) {
+                if !ensure_readable(mut state, name) {
                     return json_error("INDEX_NOT_FOUND", "Index not found.")
                 }
-                let idx_v = state.indexes.get_view(name)
-                if idx_v is .Some(idx) {
-                    let st = idx.stats()
+                let st_opt: Option<IndexStats> = if state.indexes.get_view(name) is .Some(idx) {
+                    .Some(idx.stats())
+                } else if find_mapped_pos(state.mapped.view_of(), name) is .Some(pos) {
+                    .Some(state.mapped[pos].stats())
+                } else {
+                    .None
+                }
+                if st_opt is .Some(st) {
                     let d = std.bytes.Bytes.new()
                     d.push_str("{\"index\":")
                     std.json.push_str(mut d, name)
@@ -358,6 +448,7 @@ priv fn dispatch_request(mut state: DaemonState, body: [u8]) -> std.bytes.Bytes 
     if op == "drop_index" {
         let seg_opt = active_segment_path(state.index_path, name)
         let _ = state.indexes.remove(name)
+        remove_mapped(mut state, name)
         std.os.unlink_quiet(manifest_file_path(state.index_path, name))
         std.os.unlink_quiet(legacy_segment_path(state.index_path, name))
         if seg_opt is .Some(seg_path) {
@@ -409,6 +500,14 @@ priv fn dispatch_request(mut state: DaemonState, body: [u8]) -> std.bytes.Bytes 
 
     if op == "commit" {
         if !state.indexes.contains(name) {
+            if ensure_readable(mut state, name) {
+                let st_gen = read_manifest_generation(state.index_path, name)
+                let d = std.bytes.Bytes.new()
+                d.push_str("{\"generation\":")
+                d.push_u64(st_gen)
+                d.push_byte('}')
+                return json_ok_raw(d.view_of())
+            }
             return json_error("INDEX_NOT_FOUND", "Index not found.")
         }
         let idx = match state.indexes.remove(name) {
@@ -416,10 +515,34 @@ priv fn dispatch_request(mut state: DaemonState, body: [u8]) -> std.bytes.Bytes 
             .None => { return json_error("INDEX_NOT_FOUND", "Index not found.") }
         }
         let gen = idx.commit()
-        let saved = persist_generation(state.index_path, name, idx, gen)
-        state.indexes.insert(name.clone(), move idx)
-        if !saved {
-            return json_error("INTERNAL_ERROR", "Failed to persist index generation.")
+        let seg_path_opt = persist_generation(state.index_path, name, idx, gen)
+        let seg_path = match seg_path_opt {
+            .Some(p) => p,
+            .None => {
+                state.indexes.insert(name.clone(), move idx)
+                return json_error("INTERNAL_ERROR", "Failed to persist index generation.")
+            }
+        }
+        // Evict uncompressed SearchIndex from heap and swap to read-only MappedSegment!
+        let seg_opt: Option<MappedSegment> = try {
+            Option.Some(MappedSegment.open_path(name, seg_path, gen)?)
+        } catch {
+            StorageError.Truncated => Option.None
+            StorageError.BadMagic => Option.None
+            StorageError.UnsupportedVersion => Option.None
+            StorageError.LengthMismatch => Option.None
+            StorageError.ChecksumMismatch => Option.None
+            StorageError.Malformed => Option.None
+            StorageError.LimitExceeded => Option.None
+            std.os.Errno { .. } => Option.None
+        }
+        match seg_opt {
+            .Some(seg) => {
+                install_mapped(mut state, move seg)
+            }
+            .None => {
+                state.indexes.insert(name.clone(), move idx)
+            }
         }
         let d = std.bytes.Bytes.new()
         d.push_str("{\"generation\":")
@@ -429,7 +552,7 @@ priv fn dispatch_request(mut state: DaemonState, body: [u8]) -> std.bytes.Bytes 
     }
 
     if op == "compact" {
-        if !ensure_loaded(mut state, name) {
+        if !promote_to_writable(mut state, name) {
             return json_error("INDEX_NOT_FOUND", "Index not found.")
         }
         let idx = match state.indexes.remove(name) {
@@ -438,10 +561,33 @@ priv fn dispatch_request(mut state: DaemonState, body: [u8]) -> std.bytes.Bytes 
         }
         idx.compact()
         let st = idx.stats()
-        let saved = persist_generation(state.index_path, name, idx, st.generation)
-        state.indexes.insert(name.clone(), move idx)
-        if !saved {
-            return json_error("INTERNAL_ERROR", "Failed to persist compacted generation.")
+        let seg_path_opt = persist_generation(state.index_path, name, idx, st.generation)
+        let seg_path = match seg_path_opt {
+            .Some(p) => p,
+            .None => {
+                state.indexes.insert(name.clone(), move idx)
+                return json_error("INTERNAL_ERROR", "Failed to persist compacted generation.")
+            }
+        }
+        let seg_opt: Option<MappedSegment> = try {
+            Option.Some(MappedSegment.open_path(name, seg_path, st.generation)?)
+        } catch {
+            StorageError.Truncated => Option.None
+            StorageError.BadMagic => Option.None
+            StorageError.UnsupportedVersion => Option.None
+            StorageError.LengthMismatch => Option.None
+            StorageError.ChecksumMismatch => Option.None
+            StorageError.Malformed => Option.None
+            StorageError.LimitExceeded => Option.None
+            std.os.Errno { .. } => Option.None
+        }
+        match seg_opt {
+            .Some(seg) => {
+                install_mapped(mut state, move seg)
+            }
+            .None => {
+                state.indexes.insert(name.clone(), move idx)
+            }
         }
         let d = std.bytes.Bytes.new()
         d.push_str("{\"compacted\":true,\"active_docs\":")
@@ -480,13 +626,14 @@ priv fn dispatch_request(mut state: DaemonState, body: [u8]) -> std.bytes.Bytes 
 }
 
 priv fn handle_index_batch(mut state: DaemonState, name: str, payload: std.json.Cursor) -> std.bytes.Bytes needs { std.sys.Fs, std.os.Libc } {
-    if !state.indexes.contains(name) && state.indexes.len() >= MAX_INDEXES {
+    let exists = state.indexes.contains(name) || find_mapped_pos(state.mapped.view_of(), name) is .Some(_)
+    if !exists && total_loaded_indexes(state) >= MAX_INDEXES {
         return json_error("PAYLOAD_TOO_LARGE", "Maximum number of indexes reached.")
     }
     let docs_cur = payload.field("documents") catch {
         std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Missing documents array.") }
     }
-    let _ = ensure_loaded(mut state, name)
+    let _ = promote_to_writable(mut state, name)
     let idx = match state.indexes.remove(name) {
         .Some(i) => i,
         .None => SearchIndex.new(name, []),
@@ -573,7 +720,7 @@ priv fn handle_delete_batch(mut state: DaemonState, name: str, payload: std.json
     let ids_cur = payload.field("ids") catch {
         std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Missing ids array.") }
     }
-    if !ensure_loaded(mut state, name) {
+    if !promote_to_writable(mut state, name) {
         return json_ok_raw(b"{\"deleted\":0}")
     }
     let idx = match state.indexes.remove(name) {
@@ -614,7 +761,7 @@ priv fn handle_delete_batch(mut state: DaemonState, name: str, payload: std.json
 }
 
 priv fn handle_search(mut state: DaemonState, name: str, payload: std.json.Cursor) -> std.bytes.Bytes needs { std.sys.Fs, std.os.Libc } {
-    if !ensure_loaded(mut state, name) {
+    if !ensure_readable(mut state, name) {
         return json_error("INDEX_NOT_FOUND", "Index not found.")
     }
     let query = payload.str_or("query", "") catch {
@@ -660,22 +807,21 @@ priv fn handle_search(mut state: DaemonState, name: str, payload: std.json.Curso
         }
     }
 
+    let req = SearchRequest {
+        query: query,
+        mode: mode,
+        fields: fields,
+        limit: if raw_limit == 0 { 1 } else { raw_limit },
+    }
     let t0 = std.perf.now_ns()
-    let idx_v = state.indexes.get_view(name)
-    let result = match idx_v {
-        .Some(idx) => idx.search(SearchRequest {
-            query: query,
-            mode: mode,
-            fields: fields,
-            limit: if raw_limit == 0 { 1 } else { raw_limit },
-        }),
-        .None => { return json_error("INDEX_NOT_FOUND", "Index not found.") }
+    let (result, gen) = if state.indexes.get_view(name) is .Some(idx) {
+        (idx.search(req), idx.generation)
+    } else if find_mapped_pos(state.mapped.view_of(), name) is .Some(pos) {
+        (state.mapped[pos].search(req), state.mapped[pos].generation)
+    } else {
+        return json_error("INDEX_NOT_FOUND", "Index not found.")
     }
     let elapsed_us = (std.perf.now_ns() - t0) / 1000
-    let gen = match state.indexes.get_view(name) {
-        .Some(idx) => idx.generation,
-        .None => 0,
-    }
 
     let d = std.bytes.Bytes.new()
     d.push_str("{\"ids\":[")
@@ -700,7 +846,7 @@ priv fn handle_search(mut state: DaemonState, name: str, payload: std.json.Curso
 }
 
 priv fn handle_suggest(mut state: DaemonState, name: str, payload: std.json.Cursor) -> std.bytes.Bytes needs { std.sys.Fs, std.os.Libc } {
-    if !ensure_loaded(mut state, name) {
+    if !ensure_readable(mut state, name) {
         return json_error("INDEX_NOT_FOUND", "Index not found.")
     }
     let prefix = payload.str_or("prefix", "") catch {
@@ -713,15 +859,14 @@ priv fn handle_suggest(mut state: DaemonState, name: str, payload: std.json.Curs
         std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Invalid limit.") }
     }
     let t0 = std.perf.now_ns()
-    let terms = match state.indexes.get_view(name) {
-        .Some(idx) => idx.suggest(prefix, limit),
-        .None => { return json_error("INDEX_NOT_FOUND", "Index not found.") }
+    let (terms, gen) = if state.indexes.get_view(name) is .Some(idx) {
+        (idx.suggest(prefix, limit), idx.generation)
+    } else if find_mapped_pos(state.mapped.view_of(), name) is .Some(pos) {
+        (state.mapped[pos].suggest(prefix, limit), state.mapped[pos].generation)
+    } else {
+        return json_error("INDEX_NOT_FOUND", "Index not found.")
     }
     let elapsed_us = (std.perf.now_ns() - t0) / 1000
-    let gen = match state.indexes.get_view(name) {
-        .Some(idx) => idx.generation,
-        .None => 0,
-    }
     let d = std.bytes.Bytes.new()
     d.push_str("{\"terms\":[")
     let i: u64 = 0
@@ -741,7 +886,7 @@ priv fn handle_suggest(mut state: DaemonState, name: str, payload: std.json.Curs
 }
 
 priv fn handle_fuzzy(mut state: DaemonState, name: str, payload: std.json.Cursor) -> std.bytes.Bytes needs { std.sys.Fs, std.os.Libc } {
-    if !ensure_loaded(mut state, name) {
+    if !ensure_readable(mut state, name) {
         return json_error("INDEX_NOT_FOUND", "Index not found.")
     }
     let query = payload.str_or("query", "") catch {
@@ -782,16 +927,16 @@ priv fn handle_fuzzy(mut state: DaemonState, name: str, payload: std.json.Cursor
             fields.push(move fname)
         }
     }
+    let capped_limit = if raw_limit == 0 { 1 } else { raw_limit }
     let t0 = std.perf.now_ns()
-    let result = match state.indexes.get_view(name) {
-        .Some(idx) => idx.search_fuzzy(query, fields, max_distance, if raw_limit == 0 { 1 } else { raw_limit }),
-        .None => { return json_error("INDEX_NOT_FOUND", "Index not found.") }
+    let (result, gen) = if state.indexes.get_view(name) is .Some(idx) {
+        (idx.search_fuzzy(query, fields, max_distance, capped_limit), idx.generation)
+    } else if find_mapped_pos(state.mapped.view_of(), name) is .Some(pos) {
+        (state.mapped[pos].search_fuzzy(query, fields, max_distance, capped_limit), state.mapped[pos].generation)
+    } else {
+        return json_error("INDEX_NOT_FOUND", "Index not found.")
     }
     let elapsed_us = (std.perf.now_ns() - t0) / 1000
-    let gen = match state.indexes.get_view(name) {
-        .Some(idx) => idx.generation,
-        .None => 0,
-    }
     let d = std.bytes.Bytes.new()
     d.push_str("{\"ids\":[")
     let i: u64 = 0

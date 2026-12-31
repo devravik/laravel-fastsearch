@@ -23,8 +23,8 @@ Product::fastSearch('iphone')
     ->paginate(20);
 ```
 
-> [!WARNING]
-> **Pre-Alpha Development Status (`M00`)**: `devravik/laravel-fastsearch` is currently in early foundation development and has **not** yet shipped a release (`v0.1.0-alpha` is targeted at Milestone `M05`). The package APIs and Artisan commands shown in the usage sections below are **proposed interfaces** from [`PROJECT_PLAN.md`](PROJECT_PLAN.md), not yet implemented runtime features. See [`docs/development/PROGRESS.md`](docs/development/PROGRESS.md) for live progress.
+> [!NOTE]
+> **Active Alpha Development (`M00`–`M08` core complete)**: `G00`–`G04` gates have passed natively (`blood 0.0.28`, `fastsearchd`, `mmap_ro`, atomic `manifest.json`, `0600` peer-UID Unix socket daemon), and the Laravel package (`FastSearchable`, `QueryPlanner`, `SearchBuilder`, outbox sync, 12 Artisan commands) is tested on `PHP 8.5.4`, `Laravel 13.50`, SQLite `:memory:`, and `11.8.6-MariaDB`. See [`docs/development/PROGRESS.md`](docs/development/PROGRESS.md) for verified status and remaining work (including Oracle MySQL `8.0`/`8.4` CI runs and `LICENSE` alignment).
 
 ---
 
@@ -48,6 +48,15 @@ Product::fastSearch('iphone')
 | **Native Engine** | Blood `0.0.28` (pinned) | Prebuilt engine binaries planned for release; Clang 16+ required when compiling from source. |
 
 See [`docs/compatibility.md`](docs/compatibility.md) for the full 10-combination matrix and PHP 8.2 syntax policy.
+
+## Documentation
+
+- [`docs/installation.md`](docs/installation.md) — Building `fastsearchd`, SHA-256 verified install, setup
+- [`docs/eloquent.md`](docs/eloquent.md) — `FastSearchable`, search modes, fallback rules, autocomplete & fuzzy
+- [`docs/synchronization.md`](docs/synchronization.md) — `manual` and `outbox` sync, rollback safety, bulk updates
+- [`docs/security.md`](docs/security.md) — SQL authority, socket/peer-UID hardening, bounds, checksums
+- [`docs/performance.md`](docs/performance.md) — Measured 10k / 25k / 100k benchmarks (`72k docs/sec`, `32.4 MiB` cold RSS at 100k, `860×` vs SQLite `LIKE` p50)
+- [`docs/engine-protocol.md`](docs/engine-protocol.md) & [`docs/index-format.md`](docs/index-format.md) — Wire protocol and `FSS1` binary format specs
 
 ---
 

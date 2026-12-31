@@ -2,44 +2,46 @@
 
 ## Current milestone
 
-`M00`, `M01`, `M02`, `M03`, and `M04` gates (`G00`–`G04`) **passed**; `M05`, `M06`, `M07` (autocomplete, Damerau-Levenshtein fuzzy search, deterministic field-weighted ranking), `M08` hardening (fuzzing, peer-UID, bounded limits, path-traversal), CI Oracle MySQL `8.0`/`8.4` integration job, and 25k-doc benchmark (`311.82×` p50 speedup vs SQLite `LIKE`) are implemented and verified.
+`M00`, `M01`, `M02`, `M03`, `M04`, and `M09` core performance gates (`G00`–`G04`, `G09` initial 100k suite) are verified; `M05`, `M06`, `M07` (autocomplete, fuzzy, ranking, bitmap/numeric filter engine), `M08` (fuzzing, peer-UID, `SIGPIPE`, bounded limits, SHA-256 `BinaryVerifier`), and `M10` docs (`installation.md`, `eloquent.md`, `synchronization.md`, `security.md`, `performance.md`, `README.md`) are complete and verified.
 
 ## Completed
 
 - `FS-001`–`FS-005` - Repository, Composer (`php: ^8.2`, Laravel `11–13`), Blood `0.0.28` native toolchain (`FS-003.5`), instructions, Pint/Larastan/PHPUnit/CI (10-combo matrix, `actions/checkout@v5`, Oracle MySQL `8.0`/`8.4` service job)
 - `FS-006`–`FS-009` (`M01` / `G01`) - Native Blood build (`fastsearchd`), search proof, live PHP ↔ Blood Unix socket IPC (`tests/Integration/NativeDaemonTest.php`), comparative benchmarks (`benchmarks/scenarios/m01_compare.php`, `benchmarks/results/m01_latest.json`)
-- `FS-010`–`FS-020` (`M02` / `G02`) - Blood core engine (`tokenize.blood`, `postings.blood`, `index.blood`, `engine_tests.blood`): 16/16 native tests passed
-- `FS-021`–`FS-029` (`M03` / `G03`) - `docs/index-format.md` v1, canonical delta-varint postings, `FSS1` bundle + CRC32C, `engine/manifest.blood` (atomic `manifest.json` + generation swap + path-traversal validation), `std.os.mmap_ro` loader + restart recovery tests
-- `FS-030`–`FS-036` (`M04` / `G04`) - `docs/engine-protocol.md` v1, `engine/protocol.blood`, `engine/daemon.blood` (`0600` Unix socket, peer-UID check, `send_all` `MSG_NOSIGNAL` SIGPIPE safety, non-starving per-request connections eliminating idle keep-alive blocking, bounded limits, `suggest`/`fuzzy` opcodes), PHP `ProtocolFrame`/`SocketConnection`/`SocketEngine`/`EngineLifecycle`
-- `FS-037`–`FS-046` (`M05`) - Laravel config, service provider, `FastSearchable`, PHP 8.2 `readonly` service classes, Artisan commands, SQLite `:memory:` and `11.8.6-MariaDB` differential/security/fallback tests, portable `ESCAPE '!'` fix
+- `FS-010`–`FS-020` (`M02` / `G02`) - Blood core engine (`tokenize.blood`, `postings.blood`, `index.blood`, `engine_tests.blood`): 18/18 native tests passed
+- `FS-021`–`FS-029` (`M03` / `G03`) - `docs/index-format.md` v1, canonical delta-varint postings, `FSS1` bundle + CRC32C, `engine/manifest.blood`, `engine/mapped.blood` (`MappedSegment` zero-hydration `mmap_ro` reader)
+- `FS-030`–`FS-036` (`M04` / `G04`) - `docs/engine-protocol.md` v1, `engine/protocol.blood`, `engine/daemon.blood` (`0600` Unix socket, peer-UID, `send_all` `MSG_NOSIGNAL`, per-request connections, bounded limits, `MappedSegment` swap on commit/compact, `suggest`/`fuzzy` opcodes), PHP `ProtocolFrame`/`SocketConnection`/`SocketEngine`/`EngineLifecycle`
+- `FS-037`–`FS-046` (`M05`) - Laravel config, service provider, `FastSearchable`, PHP 8.2 `readonly` service classes, 12 Artisan commands, SQLite `:memory:` and `11.8.6-MariaDB` differential/security/fallback tests, portable `ESCAPE '!'`
 - `FS-047`–`FS-049`, `FS-051`, `FS-052` (`M06`) - Durable `fastsearch_changes` migration, `ChangeRepository`, `ModelObserver`, `SyncWorker`, InnoDB rollback/retry tests
-- `FS-054`, `FS-055`, `FS-057`–`FS-059` (`M07` subset) - `engine/filters.blood` (`BitSet`, `FilterIndex` exact/`IN`/numeric-range filters) and `engine/advanced.blood` (`suggest`, `search_fuzzy`, `search_ranked`)
-- `FS-075` (`M09` optimization) - Eliminated O(N²) posting-list deep-cloning in `engine/index.blood` (`add_posting` uses `map.remove()` move instead of `map.lookup()` clone; reads in `index.blood` and `advanced.blood` use zero-copy `get_view_str()`), boosting 25k-doc indexing from `2,959.3` → **`72,710.5 docs/sec`** (`24.6×` faster)
-- `FS-061`, `FS-062`, `FS-064`, `FS-067` (`M08` subset) - `engine/fuzz_tests.blood` (64-seed arbitrary-bytes fuzz sweep, byte-by-byte CRC32C bit-flip rejection, manifest path-traversal rejection), peer-UID verification, oversized query rejection, 4-client forked burst test
+- `FS-054`, `FS-055`, `FS-057`–`FS-059` (`M07` subset) - `engine/filters.blood` (`BitSet`, `FilterIndex`), `engine/advanced.blood` (`suggest`, `search_fuzzy`, `search_ranked`)
+- `FS-061`, `FS-062`, `FS-064`, `FS-067`, `FS-068` (`M08` subset) - `engine/fuzz_tests.blood` (64-seed fuzz sweep, byte-by-byte CRC32C bit-flip rejection, path-traversal rejection), peer-UID verification, `BinaryVerifier` + `fastsearch:install` SHA-256 verification (`tests/Unit/BinaryVerifierTest.php`)
+- `FS-075`, `FS-078` (`M09` optimizations) - Zero-copy `map.remove()` / `get_view_str()` indexing (`2,959` → `72,988 docs/sec`) and cold `MappedSegment` serving (`299.9 MiB` → **`32.4 MiB`** at 100k docs, **`2.17 MiB`** idle)
+- `FS-085` (local verified binary mode), `FS-087`, `FS-088` (`M10` docs) - `fastsearch:install`, `docs/installation.md`, `docs/eloquent.md`, `docs/synchronization.md`, `docs/security.md`, `docs/performance.md`, updated `README.md`
 
-## Remaining / Next
+## Remaining / External Blockers
 
-- `M07` remaining: `FS-056` (hybrid query planner filter pushdown), `FS-060` (Laravel Scout adapter), wiring `FilterIndex` into `daemon.blood`
-- `M09` memory target: at 100k docs, `FSS1` on disk is `24.2 MiB` while daemon `VmRSS` is `299.9 MiB` (`~3 KB/doc`); move queries to mmap-backed compressed segment reads to hit the `< 64 MB` working-memory target at 1M docs
-- Oracle MySQL `8.0`/`8.4` CI run verification (job added to `.github/workflows/ci.yml`)
-- `FS-004.8` (`laravel/boost`) when setting up a Laravel dev/test fixture app
-- Resolve `LICENSE` Apache-2.0 vs MIT mismatch (see [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md))
+- **Remote CI verification** of the Oracle MySQL `8.0`/`8.4` service job and 10-combination PHP `8.2`–`8.5` × Laravel `11`–`13` matrix (local DB is `11.8.6-MariaDB`, already verified)
+- **`LICENSE` mismatch**: Apache-2.0 vs MIT (awaiting owner decision)
+- **`M07` optional/future**: wiring `FilterIndex` into `daemon.blood`, `FS-056` (hybrid planner pushdown), `FS-060` (Laravel Scout adapter)
+- **`M09` optional/future**: streaming disk-backed batch writer to lower *build-time* peak RSS (`234–310 MiB` at 100k docs; steady-state cold serving RSS is already `32.4 MiB`), embedded `libfastsearch.so` evaluation (`FS-082`/`FS-083`)
+- **`FS-084` / `FS-089` / `FS-090`**: release artifact publishing, cross-platform binary builds, beta testing, `v1.0.0` release
+- **`FS-004.8` (`laravel/boost`)**: deferred to dev/test Laravel fixture app setup
 
 ## Validation
 
-- Native Blood (`engine/`, `blood 0.0.28`, `clang 20.0.0`, `lld 20.0.0`):
+- Native Blood (`engine/`, `blood 0.0.28`, NDK 29 `clang 20.0.0` / `lld 20.0.0`):
   - `blood check`: `ok: check`
   - `blood lint`: `ok: 0 lint findings`
-  - `blood test --engine native --all-reaching`: `ok listed=0 picked=17 executed=17 passed=17 failed=0 skipped=0 refused=0`
+  - `blood test --engine native --all-reaching`: `ok listed=0 picked=18 executed=18 passed=18 failed=0 skipped=0 refused=0`
   - `blood build -o /tmp/fastsearchd`: `ok: built fastsearch_engine.main -> /tmp/fastsearchd`
 - PHP (`PHP 8.5.4`, `laravel/framework v13.50.0`, `orchestra/testbench 11.5.1`):
   - `vendor/bin/pint --test`: `passed`
-  - `vendor/bin/phpstan analyse --memory-limit=512M` (level 8): `[OK] No errors`
-  - `FASTSEARCH_BINARY=/tmp/fastsearchd vendor/bin/phpunit` (with `FASTSEARCH_MYSQL_*` against local `11.8.6-MariaDB`): `OK (29 tests, 186 assertions)` (`0.523 s`)
-- Benchmarks (`benchmarks/results/m01_latest.json`, `parity_ok: true`):
-  - **10,000 docs (pre-`M09`)**: indexing `6,982.8 docs/sec`, RSS `33,428 kB`, SQLite `LIKE` p50 `1.363 ms` vs `fastsearchd` IPC p50 `0.011 ms` (`123.91×`)
-  - **25,000 docs (post-`M09`)**: indexing **`72,710.5 docs/sec`** (`343.83 ms`), `FSS1` `6,295,787` bytes, RSS `82,260 kB`, SQLite `LIKE` p50 `3.405 ms` vs `fastsearchd` IPC p50 `0.011 ms` (`309.55×`)
-  - **100,000 docs (post-`M09`, per-request sockets)**: indexing **`72,988.3 docs/sec`** (`1,370.08 ms`), `FSS1` `25,367,458` bytes, RSS `307,068 kB`, SQLite `LIKE` p50 `13.819 ms` / p95 `14.147 ms` vs `fastsearchd` IPC p50 **`0.018 ms`** / p95 **`0.02 ms`** (**`767.72×`**, native p95 `0.001 ms`)
+  - `vendor/bin/phpstan analyse --memory-limit=512M` (level 8): `[OK] No errors` (35 files)
+  - `FASTSEARCH_BINARY=/tmp/fastsearchd vendor/bin/phpunit` (with `FASTSEARCH_MYSQL_*` against local `11.8.6-MariaDB`): `OK (31 tests, 193 assertions)` (`0.501 s`)
+- 100k-doc Measurements (`docs/performance.md`, `benchmarks/results/m01_latest.json`):
+  - Indexing: `71,655.1 docs/sec` (`1,395.57 ms`), `FSS1` segment `25,367,458` bytes (`24.19 MiB`)
+  - RSS: **`2,220 kB` (`2.17 MiB`)** idle; **`33,156 kB` (`32.4 MiB`)** cold serving 100k via `MappedSegment`; `234–310 MiB` high-water right after in-memory build
+  - Query `'iphone'`: SQLite `LIKE` p50 `13.765 ms` / p95 `14.08 ms` vs `fastsearchd` IPC p50 **`0.016 ms`** / p95 **`0.019 ms`** (**`860.31×`** faster)
 
 ## Important decisions
 

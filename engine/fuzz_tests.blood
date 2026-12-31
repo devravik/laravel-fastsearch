@@ -224,3 +224,85 @@ test "M07 bitmap exact IN and numeric range filters" {
     assert combined.len() == 1
     assert combined[0] == 3
 }
+
+@tag("native")
+test "MappedSegment serves exact prefix contains tokens suggest and fuzzy from mmap" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("fastsearch-mapped-reader")?
+        let path_opt: Option<str> = try {
+            Option.Some(dir.join("products.fss")?)
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        let path = match path_opt {
+            .Some(p) => p,
+            .None => {
+                std.r#test.TempDir.close(move dir)?
+                assert false
+                ""
+            }
+        }
+        let idx = SearchIndex.new("products", ["name", "description", "sku"])
+        let _ = idx.upsert("1", make_doc("Apple iPhone 16 Pro", "Titanium smartphone", "APL-IP16"))
+        let _ = idx.upsert("2", make_doc("Samsung Galaxy S25", "Android phone", "SAM-S25"))
+        let _ = idx.upsert("3", make_doc("Triphammer", "Microphone test", "TRI-01"))
+        let _ = idx.upsert("4", make_doc("Deleted iPhone", "Removed", "DEL-01"))
+        assert idx.delete("4") == true
+
+        let saved = try {
+            save_segment_atomic_fs(path, idx)?
+            true
+        } catch {
+            StorageError.Truncated => false
+            StorageError.BadMagic => false
+            StorageError.UnsupportedVersion => false
+            StorageError.LengthMismatch => false
+            StorageError.ChecksumMismatch => false
+            StorageError.Malformed => false
+            StorageError.LimitExceeded => false
+            std.sys.IoError { .. } => false
+        }
+        let ok_search = false
+        let ok_suggest = false
+        let ok_fuzzy = false
+        if saved {
+            let seg_opt: Option<MappedSegment> = try {
+                Option.Some(MappedSegment.open_path("products", path, 3)?)
+            } catch {
+                StorageError.Truncated => Option.None
+                StorageError.BadMagic => Option.None
+                StorageError.UnsupportedVersion => Option.None
+                StorageError.LengthMismatch => Option.None
+                StorageError.ChecksumMismatch => Option.None
+                StorageError.Malformed => Option.None
+                StorageError.LimitExceeded => Option.None
+                std.os.Errno { .. } => Option.None
+            }
+            match seg_opt {
+                .Some(seg) => {
+                    let s1 = seg.search(SearchRequest { query: "iphone", mode: .Contains, fields: [], limit: 10 })
+                    let s2 = seg.search(SearchRequest { query: "sam gal", mode: .Prefix, fields: ["name"], limit: 10 })
+                    let s3 = seg.search(SearchRequest { query: "SAM-S25", mode: .Exact, fields: ["sku"], limit: 10 })
+                    let s4 = seg.search(SearchRequest { query: "pro apple", mode: .Tokens, fields: ["name"], limit: 10 })
+                    let st = seg.stats()
+                    ok_search = s1.total_candidates == 1 && s1.ids[0] == "1"
+                        && s2.total_candidates == 1 && s2.ids[0] == "2"
+                        && s3.total_candidates == 1 && s3.ids[0] == "2"
+                        && s4.total_candidates == 1 && s4.ids[0] == "1"
+                        && st.active_docs == 3 && st.tombstones == 1 && st.generation == 3
+                    let sug = seg.suggest("ip", 5)
+                    ok_suggest = sug.len() == 2 && sug[0] == "ip16" && sug[1] == "iphone"
+                    let fuz = seg.search_fuzzy("iphoen", ["name"], 1, 10)
+                    ok_fuzzy = fuz.total_candidates == 1 && fuz.ids[0] == "1"
+                    let _ = MappedSegment.close(move seg)
+                }
+                .None => {}
+            }
+        }
+        std.r#test.TempDir.close(move dir)?
+        assert saved == true
+        assert ok_search == true
+        assert ok_suggest == true
+        assert ok_fuzzy == true
+    }
+}

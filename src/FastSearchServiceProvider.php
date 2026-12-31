@@ -9,6 +9,7 @@ use DevRavik\FastSearch\Console\CompactCommand;
 use DevRavik\FastSearch\Console\DoctorCommand;
 use DevRavik\FastSearch\Console\DropCommand;
 use DevRavik\FastSearch\Console\IndexCommand;
+use DevRavik\FastSearch\Console\InstallCommand;
 use DevRavik\FastSearch\Console\ReindexCommand;
 use DevRavik\FastSearch\Console\StartCommand;
 use DevRavik\FastSearch\Console\StatsCommand;
@@ -26,6 +27,7 @@ use DevRavik\FastSearch\Indexing\ModelRegistry;
 use DevRavik\FastSearch\Query\CandidateResolver;
 use DevRavik\FastSearch\Query\QueryPlanner;
 use DevRavik\FastSearch\Query\SearchBuilder;
+use DevRavik\FastSearch\Support\BinaryVerifier;
 use DevRavik\FastSearch\Synchronization\ChangeRepository;
 use DevRavik\FastSearch\Synchronization\ModelObserver;
 use DevRavik\FastSearch\Synchronization\SyncWorker;
@@ -125,6 +127,7 @@ final class FastSearchServiceProvider extends ServiceProvider
         });
 
         $this->app->singleton(SearchBuilder::class, static fn (): SearchBuilder => new SearchBuilder);
+        $this->app->singleton(BinaryVerifier::class, static fn (): BinaryVerifier => new BinaryVerifier);
 
         $this->app->singleton(ChangeRepository::class, function (Application $app): ChangeRepository {
             /** @var DatabaseManager $db */
@@ -186,6 +189,7 @@ final class FastSearchServiceProvider extends ServiceProvider
 
             $this->commands([
                 IndexCommand::class,
+                InstallCommand::class,
                 ReindexCommand::class,
                 DropCommand::class,
                 StatusCommand::class,

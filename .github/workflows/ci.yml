@@ -53,7 +53,7 @@ jobs:
         include: ${{ fromJson(needs.php-matrix.outputs.matrix) }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Setup PHP
         uses: shivammathur/setup-php@v2
@@ -92,7 +92,7 @@ jobs:
       BLOOD_VERSION: '0.0.28'
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install Clang 16+ and lld
         run: sudo apt-get update && sudo apt-get install -y clang lld

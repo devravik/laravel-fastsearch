@@ -107,7 +107,7 @@ foreach ($queries as $q) {
     $sqlIds = $sqlStmt->fetchAll(PDO::FETCH_COLUMN);
     sort($sqlIds, SORT_NATURAL);
 
-    $res = $engine->search('products', $q, 'contains', ['name', 'description', 'sku'], 5000);
+    $res = $engine->search('products', $q, 'contains', ['name', 'description', 'sku'], min(50000, max(5000, $docCount)));
     $fsIds = $res['ids'];
     sort($fsIds, SORT_NATURAL);
 

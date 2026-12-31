@@ -13,9 +13,9 @@ Only verified issues and open discrepancies belong here.
    - `blood 0.0.28` is installed at `/home/ravi/.blood/bin/blood`, which may not be in the default `PATH` for non-interactive agent commands unless `$HOME/.blood/bin` is exported.
 4. **Blood lint configuration (`engine/blood-lint.json`)**:
    - `unwired_export` is disabled in `engine/blood-lint.json` for library/test-exercised exports; `empty_catch_swallow` warnings were eliminated via `close_map_quiet()`. `blood lint` now exits `0` (`ok: 0 lint findings`).
-5. **Single-threaded sequential daemon accept loop & idle keep-alive blocking (`FS-033`)**:
-   - `fastsearchd` (`engine/daemon.blood`) enforces peer-UID verification, bounded resource limits, atomic `manifest.json` generation swaps, and `mmap_ro` reload on restart, but serves one client connection at a time sequentially. A client holding an idle keep-alive socket open blocks queued connections in the listen backlog until it disconnects.
+5. **Sequential per-request daemon accept loop**:
+   - `fastsearchd` (`engine/daemon.blood`) now uses `send_all` (`MSG_NOSIGNAL`) and closes each client connection after serving one request, eliminating idle keep-alive blocking (`FS-033`) and `SIGPIPE` crashes. Heavy long-running `index_batch` or `compact` calls still serialize subsequent requests until completion.
 6. **Oracle MySQL `8.0`/`8.4` integration tests & 10-combination CI matrix**:
    - The local database server is `11.8.6-MariaDB-5ubuntu0.1` (verified end-to-end with live `fastsearchd` via `tests/Integration/MySqlIntegrationTest.php`, no hardcoded credentials). A CI job for Oracle MySQL `8.0` and `8.4` has been added to `.github/workflows/ci.yml` and awaits its first remote run.
-7. **Observed 25k-doc RSS (`M09`)**:
-   - After fixing the O(N²) posting-list clone in `engine/index.blood`, 25k-doc indexing rose from `2,959.3` → **`72,710.5 docs/sec`** (`343.83 ms`), while `VmRSS` dropped modestly (`85,344` → `82,260 kB`) because active `SearchIndex` state remains in memory until compaction/restart. Streaming multi-segment commits remain future `M09` work.
+7. **Observed 100k-doc RSS (`M09`)**:
+   - Linear O(N) indexing throughput is now verified (`72,710.5 docs/sec` at 25k, **`72,988.3 docs/sec`** at 100k, **`767.72×`** faster than SQLite `LIKE` p50 at 100k). However, daemon `VmRSS` reached `307,068 kB` (`299.9 MiB`) at 100k docs vs `25,367,458` bytes (`24.2 MiB`) on disk because active `SearchIndex` state is held uncompressed in memory. Direct mmap-backed compressed segment reads remain the primary `M09` memory optimization target.

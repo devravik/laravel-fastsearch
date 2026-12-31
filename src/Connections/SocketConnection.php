@@ -115,9 +115,9 @@ final class SocketConnection
             $payloadBytes = $this->readExact($header['length']);
 
             return ProtocolFrame::decodePayload($payloadBytes);
-        } catch (EngineUnavailableException|ProtocolException $e) {
+        } finally {
+            // Release socket after each request so idle PHP workers never block peers (FS-033).
             $this->disconnect();
-            throw $e;
         }
     }
 

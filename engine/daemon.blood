@@ -7,7 +7,6 @@ pub const MAX_BATCH_DELETE_IDS: u64 = 10000
 pub const MAX_FIELDS_PER_DOC: u64 = 64
 pub const MAX_FIELD_VALUE_BYTES: u64 = 65536
 pub const MAX_CANDIDATE_LIMIT: u64 = 50000
-pub const MAX_REQUESTS_PER_CONN: u64 = 1000
 
 pub struct DaemonState {
     pub index_path: str,
@@ -56,85 +55,45 @@ priv fn peer_is_authorized(client: std.os.Fd) -> bool needs { std.os.Libc } {
 }
 
 priv fn handle_client(mut state: DaemonState, move client: std.os.Fd) needs { std.sys.Fs, std.os.Libc } {
-    let active = true
-    let handled: u64 = 0
-    while active && !state.should_stop && handled < MAX_REQUESTS_PER_CONN {
-        let hdr_opt = read_exact_fd(client, FRAME_HEADER_BYTES)
-        let hdr_bytes = match hdr_opt {
-            .Some(b) => b,
-            .None => {
-                active = false
-                continue
+    // Serve one request per Unix-socket connection so an idle PHP worker can never
+    // starve other workers waiting in the accept backlog (FS-033). Use send_all
+    // (MSG_NOSIGNAL on Linux) so a disconnected client cannot kill the daemon with SIGPIPE.
+    let hdr_opt = read_exact_fd(client, FRAME_HEADER_BYTES)
+    if hdr_opt is .Some(hdr_bytes) {
+        let hdr_res: Option<FrameHeader> = try {
+            Option.Some(decode_frame_header(hdr_bytes)?)
+        } catch {
+            ProtocolError.Truncated => Option.None
+            ProtocolError.BadMagic => Option.None
+            ProtocolError.UnsupportedVersion => Option.None
+            ProtocolError.PayloadTooLarge => Option.None
+            ProtocolError.LengthMismatch => Option.None
+            ProtocolError.InvalidIndexName => Option.None
+        }
+        if hdr_res is .Some(hdr) {
+            let body_opt = read_exact_fd(client, hdr.payload_len.to_u64())
+            if body_opt is .Some(body) {
+                let resp_json = dispatch_request(mut state, body)
+                let frame_opt: Option<Vec<u8>> = try {
+                    Option.Some(encode_frame(hdr.request_id, resp_json.view_of())?)
+                } catch {
+                    ProtocolError.Truncated => Option.None
+                    ProtocolError.BadMagic => Option.None
+                    ProtocolError.UnsupportedVersion => Option.None
+                    ProtocolError.PayloadTooLarge => Option.None
+                    ProtocolError.LengthMismatch => Option.None
+                    ProtocolError.InvalidIndexName => Option.None
+                }
+                if frame_opt is .Some(frame) {
+                    let _sent = try {
+                        std.os.send_all(client, frame)?
+                        true
+                    } catch {
+                        std.os.Errno { .. } => false
+                    }
+                }
             }
         }
-        let hdr = decode_frame_header(hdr_bytes) catch {
-            ProtocolError.Truncated => {
-                active = false
-                continue
-            }
-            ProtocolError.BadMagic => {
-                active = false
-                continue
-            }
-            ProtocolError.UnsupportedVersion => {
-                active = false
-                continue
-            }
-            ProtocolError.PayloadTooLarge => {
-                active = false
-                continue
-            }
-            ProtocolError.LengthMismatch => {
-                active = false
-                continue
-            }
-            ProtocolError.InvalidIndexName => {
-                active = false
-                continue
-            }
-        }
-        let body_opt = read_exact_fd(client, hdr.payload_len.to_u64())
-        let body = match body_opt {
-            .Some(b) => b,
-            .None => {
-                active = false
-                continue
-            }
-        }
-
-        let resp_json = dispatch_request(mut state, body)
-        let frame = encode_frame(hdr.request_id, resp_json.view_of()) catch {
-            ProtocolError.Truncated => {
-                active = false
-                continue
-            }
-            ProtocolError.BadMagic => {
-                active = false
-                continue
-            }
-            ProtocolError.UnsupportedVersion => {
-                active = false
-                continue
-            }
-            ProtocolError.PayloadTooLarge => {
-                active = false
-                continue
-            }
-            ProtocolError.LengthMismatch => {
-                active = false
-                continue
-            }
-            ProtocolError.InvalidIndexName => {
-                active = false
-                continue
-            }
-        }
-        std.os.write_all(client, frame) catch {
-            std.os.Errno { .. } => {
-                active = false
-            }
-        }
-        handled += 1
     }
     std.os.close_quiet(move client)
 }

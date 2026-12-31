@@ -52,8 +52,7 @@ final class NativeDaemonTest extends TestCase
     public function test_end_to_end_php_to_blood_unix_socket_and_mmap_restart_persistence(): void
     {
         $binary = (string) getenv('FASTSEARCH_BINARY');
-        $conn = new SocketConnection($this->socketPath, 1000);
-        $engine = new SocketEngine($conn);
+        $engine = new SocketEngine(new SocketConnection($this->socketPath, 1000));
 
         // 1. Ping & protocol version negotiation
         $this->assertTrue($engine->isAvailable());
@@ -127,9 +126,8 @@ final class NativeDaemonTest extends TestCase
         $this->assertFalse($fuzzy['truncated']);
         $this->assertNotEmpty($fuzzy['scores']);
 
-        // Multi-client burst check: release idle keep-alive socket before concurrent forked clients
-        // connect against sequential fastsearchd (backlog queuing verified).
-        $conn->disconnect();
+        // Multi-client burst check: even without manually disconnecting $engine,
+        // concurrent forked PHP clients must never block on an idle peer (FS-033).
         if (function_exists('pcntl_fork')) {
             $pids = [];
             for ($c = 0; $c < 4; $c++) {

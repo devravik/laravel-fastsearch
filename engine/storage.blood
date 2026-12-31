@@ -288,9 +288,92 @@ pub fn save_segment_fs(path: str, index: SearchIndex) needs { std.sys.Fs } fails
     std.sys.Fs.write(path, bytes)?
 }
 
+pub fn save_segment_atomic_fs(path: str, index: SearchIndex) needs { std.sys.Fs } fails { StorageError, std.sys.IoError } {
+    let bytes = encode_segment_bundle(index) catch {
+        std.Malformed { .. } => { fail StorageError.Malformed }
+    }
+    std.sys.Fs.write_atomic(path, bytes)?
+}
+
 pub fn load_segment_fs(name: str, path: str) -> SearchIndex needs { std.sys.Fs } fails { StorageError, std.sys.IoError } {
     let bytes = std.sys.Fs.read(path)?
     decode_segment_bundle(name, bytes)?
+}
+
+pub fn load_segment_mmap(name: str, path: str) -> SearchIndex needs { std.os.Libc } fails { StorageError, std.os.Errno } {
+    let mapped = std.os.mmap_ro(path)?
+    let decoded = try {
+        decode_segment_bundle(name, mapped.view_of())?
+    } catch {
+        StorageError.Truncated => {
+            let _ = mapped.close() catch { std.os.Errno { .. } => () }
+            fail StorageError.Truncated
+        }
+        StorageError.BadMagic => {
+            let _ = mapped.close() catch { std.os.Errno { .. } => () }
+            fail StorageError.BadMagic
+        }
+        StorageError.UnsupportedVersion => {
+            let _ = mapped.close() catch { std.os.Errno { .. } => () }
+            fail StorageError.UnsupportedVersion
+        }
+        StorageError.LengthMismatch => {
+            let _ = mapped.close() catch { std.os.Errno { .. } => () }
+            fail StorageError.LengthMismatch
+        }
+        StorageError.ChecksumMismatch => {
+            let _ = mapped.close() catch { std.os.Errno { .. } => () }
+            fail StorageError.ChecksumMismatch
+        }
+        StorageError.Malformed => {
+            let _ = mapped.close() catch { std.os.Errno { .. } => () }
+            fail StorageError.Malformed
+        }
+        StorageError.LimitExceeded => {
+            let _ = mapped.close() catch { std.os.Errno { .. } => () }
+            fail StorageError.LimitExceeded
+        }
+    }
+    mapped.close()?
+    decoded
+}
+
+pub fn verify_segment_mmap(path: str) -> (u64, u64) needs { std.os.Libc } fails { StorageError, std.os.Errno } {
+    let mapped = std.os.mmap_ro(path)?
+    let res = try {
+        verify_segment_bundle(mapped.view_of())?
+    } catch {
+        StorageError.Truncated => {
+            let _ = mapped.close() catch { std.os.Errno { .. } => () }
+            fail StorageError.Truncated
+        }
+        StorageError.BadMagic => {
+            let _ = mapped.close() catch { std.os.Errno { .. } => () }
+            fail StorageError.BadMagic
+        }
+        StorageError.UnsupportedVersion => {
+            let _ = mapped.close() catch { std.os.Errno { .. } => () }
+            fail StorageError.UnsupportedVersion
+        }
+        StorageError.LengthMismatch => {
+            let _ = mapped.close() catch { std.os.Errno { .. } => () }
+            fail StorageError.LengthMismatch
+        }
+        StorageError.ChecksumMismatch => {
+            let _ = mapped.close() catch { std.os.Errno { .. } => () }
+            fail StorageError.ChecksumMismatch
+        }
+        StorageError.Malformed => {
+            let _ = mapped.close() catch { std.os.Errno { .. } => () }
+            fail StorageError.Malformed
+        }
+        StorageError.LimitExceeded => {
+            let _ = mapped.close() catch { std.os.Errno { .. } => () }
+            fail StorageError.LimitExceeded
+        }
+    }
+    mapped.close()?
+    res
 }
 
 priv fn push_str_u16(mut out: std.bytes.Bytes, s: str) fails { std.Malformed } {

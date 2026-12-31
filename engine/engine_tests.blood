@@ -360,9 +360,91 @@ test "segment bundle persists via MemFs" {
     let idx = SearchIndex.new("products", ["name", "description", "sku"])
     let _ = idx.upsert("1", make_doc("Apple iPhone 16", "Phone", "IP16"))
     provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/index")?
         save_segment_fs("/index/segment-00001.fss", idx)?
         let loaded = load_segment_fs("products", "/index/segment-00001.fss")?
         assert loaded.stats().active_docs == 1
+    }
+}
+
+@tag("native")
+test "segment bundle atomic write and mmap read round trip" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("fastsearch-mmap")?
+        let path_opt: Option<str> = try {
+            Option.Some(dir.join("products.fss")?)
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        let path = match path_opt {
+            .Some(p) => p,
+            .None => {
+                std.r#test.TempDir.close(move dir)?
+                assert false
+                ""
+            }
+        }
+        let idx = SearchIndex.new("products", ["name", "description", "sku"])
+        let _ = idx.upsert("10", make_doc("Apple iPhone 16 Pro", "Titanium phone", "APL-16"))
+        let _ = idx.upsert("20", make_doc("Samsung Galaxy", "Android", "SAM-25"))
+        let saved = try {
+            save_segment_atomic_fs(path, idx)?
+            true
+        } catch {
+            StorageError.Truncated => false
+            StorageError.BadMagic => false
+            StorageError.UnsupportedVersion => false
+            StorageError.LengthMismatch => false
+            StorageError.ChecksumMismatch => false
+            StorageError.Malformed => false
+            StorageError.LimitExceeded => false
+            std.sys.IoError { .. } => false
+        }
+        let matched: u64 = 0
+        let first_id = ""
+        let doc_count: u64 = 0
+        if saved {
+            let vres = try {
+                let (dc, _) = verify_segment_mmap(path)?
+                dc
+            } catch {
+                StorageError.Truncated => 0
+                StorageError.BadMagic => 0
+                StorageError.UnsupportedVersion => 0
+                StorageError.LengthMismatch => 0
+                StorageError.ChecksumMismatch => 0
+                StorageError.Malformed => 0
+                StorageError.LimitExceeded => 0
+                std.os.Errno { .. } => 0
+            }
+            doc_count = vres
+            let lres: (u64, str) = try {
+                let loaded = load_segment_mmap("products", path)?
+                let r = loaded.search(SearchRequest {
+                    query: "iphone",
+                    mode: .Contains,
+                    fields: [],
+                    limit: 10,
+                })
+                (r.total_candidates, if r.ids.len() > 0 { r.ids[0].clone() } else { "" })
+            } catch {
+                StorageError.Truncated => (0, "")
+                StorageError.BadMagic => (0, "")
+                StorageError.UnsupportedVersion => (0, "")
+                StorageError.LengthMismatch => (0, "")
+                StorageError.ChecksumMismatch => (0, "")
+                StorageError.Malformed => (0, "")
+                StorageError.LimitExceeded => (0, "")
+                std.os.Errno { .. } => (0, "")
+            }
+            matched = lres.0
+            first_id = lres.1
+        }
+        std.r#test.TempDir.close(move dir)?
+        assert saved == true
+        assert doc_count == 2
+        assert matched == 1
+        assert first_id == "10"
     }
 }
 

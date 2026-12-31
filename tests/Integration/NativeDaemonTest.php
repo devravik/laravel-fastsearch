@@ -1,0 +1,210 @@
+<?php
+
+declare(strict_types=1);
+
+namespace DevRavik\FastSearch\Tests\Integration;
+
+use DevRavik\FastSearch\Connections\SocketConnection;
+use DevRavik\FastSearch\Engines\SocketEngine;
+use DevRavik\FastSearch\Exceptions\CandidateLimitExceededException;
+use PHPUnit\Framework\TestCase;
+
+final class NativeDaemonTest extends TestCase
+{
+    private string $tempDir = '';
+
+    private string $socketPath = '';
+
+    private string $indexPath = '';
+
+    /** @var resource|null */
+    private $proc = null;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        $binary = getenv('FASTSEARCH_BINARY');
+        if (! is_string($binary) || $binary === '' || ! is_file($binary) || ! is_executable($binary)) {
+            $this->markTestSkipped('Set FASTSEARCH_BINARY to a built fastsearchd binary to run native daemon integration tests.');
+        }
+
+        $this->tempDir = sys_get_temp_dir().'/fastsearch-native-'.bin2hex(random_bytes(6));
+        $this->socketPath = $this->tempDir.'/engine.sock';
+        $this->indexPath = $this->tempDir.'/indexes';
+        mkdir($this->indexPath, 0700, true);
+
+        $this->startDaemon($binary);
+    }
+
+    protected function tearDown(): void
+    {
+        $this->stopDaemon();
+
+        if ($this->tempDir !== '' && is_dir($this->tempDir)) {
+            $this->removeDir($this->tempDir);
+        }
+
+        parent::tearDown();
+    }
+
+    public function test_end_to_end_php_to_blood_unix_socket_and_mmap_restart_persistence(): void
+    {
+        $binary = (string) getenv('FASTSEARCH_BINARY');
+        $engine = new SocketEngine(new SocketConnection($this->socketPath, 1000));
+
+        // 1. Ping & protocol version negotiation
+        $this->assertTrue($engine->isAvailable());
+        $ping = $engine->ping();
+        $this->assertSame(1, $ping['protocol_version']);
+        $this->assertSame('0.1.0', $ping['engine_version']);
+
+        // 2. Check socket permissions are strictly 0600
+        $perms = fileperms($this->socketPath);
+        $this->assertIsInt($perms);
+        $this->assertSame(0600, $perms & 0777);
+
+        // 3. Batch index + commit (atomic write) + verify (mmap CRC32C)
+        $indexed = $engine->indexBatch('products', [
+            ['id' => '101', 'fields' => ['name' => 'Apple iPhone 16 Pro', 'description' => 'Titanium smartphone', 'sku' => 'APL-IP16']],
+            ['id' => '102', 'fields' => ['name' => 'Samsung Galaxy S25', 'description' => 'Android phone', 'sku' => 'SAM-S25']],
+            ['id' => '103', 'fields' => ['name' => 'Triphammer', 'description' => 'Microphone test', 'sku' => 'TRI-01']],
+            ['id' => '104', 'fields' => ['name' => 'Café Latte Mug', 'description' => 'Ceramic cup', 'sku' => 'MUG-01']],
+        ]);
+        $this->assertSame(4, $indexed['indexed']);
+
+        $commit = $engine->commit('products');
+        $this->assertSame(1, $commit['generation']);
+
+        $verified = $engine->verify('products');
+        $this->assertTrue($verified['valid']);
+        $this->assertSame(4, $verified['doc_count']);
+
+        // 4. Search modes + UTF-8 + trigram false-positive elimination + truncation
+        $contains = $engine->search('products', 'iphone', 'contains', ['name', 'description', 'sku'], 50);
+        $this->assertSame(['101'], $contains['ids']);
+        $this->assertFalse($contains['truncated']);
+
+        $short = $engine->search('products', '16', 'contains', ['name'], 50);
+        $this->assertSame(['101'], $short['ids']);
+
+        $prefix = $engine->search('products', 'sam gal', 'prefix', ['name'], 50);
+        $this->assertSame(['102'], $prefix['ids']);
+
+        $exact = $engine->search('products', 'SAM-S25', 'exact', ['sku'], 50);
+        $this->assertSame(['102'], $exact['ids']);
+
+        $tokens = $engine->search('products', 'pro apple', 'tokens', ['name'], 50);
+        $this->assertSame(['101'], $tokens['ids']);
+
+        $utf8 = $engine->search('products', 'café', 'contains', ['name'], 50);
+        $this->assertSame(['104'], $utf8['ids']);
+
+        try {
+            $engine->search('products', 'phone', 'contains', ['name', 'description'], 1);
+            $this->fail('Expected CandidateLimitExceededException when matches exceed limit.');
+        } catch (CandidateLimitExceededException $e) {
+            $this->assertStringContainsString('limit', strtolower($e->getMessage()));
+        }
+
+        // 5. Delete + compact
+        $del = $engine->deleteBatch('products', ['103']);
+        $this->assertSame(1, $del['deleted']);
+        $compact = $engine->compact('products');
+        $this->assertTrue($compact['compacted']);
+        $this->assertSame(3, $compact['active_docs']);
+
+        // 6. Restart daemon and confirm persistence via mmap_ro
+        $this->sendShutdown();
+        $this->stopDaemon();
+        $this->startDaemon($binary);
+
+        $reloaded = new SocketEngine(new SocketConnection($this->socketPath, 1000));
+        $stats = $reloaded->stats('products');
+        $this->assertSame(3, $stats['active_docs']);
+        $this->assertSame(0, $stats['tombstones']);
+
+        $afterRestart = $reloaded->search('products', 'iphone', 'contains', ['name'], 50);
+        $this->assertSame(['101'], $afterRestart['ids']);
+
+        // 7. Drop index
+        $dropped = $reloaded->dropIndex('products');
+        $this->assertTrue($dropped['dropped']);
+        $this->assertFileDoesNotExist($this->indexPath.'/products.fss');
+
+        $this->sendShutdown();
+    }
+
+    private function startDaemon(string $binary): void
+    {
+        if (file_exists($this->socketPath)) {
+            @unlink($this->socketPath);
+        }
+
+        $descriptors = [
+            0 => ['pipe', 'r'],
+            1 => ['file', $this->tempDir.'/stdout.log', 'a'],
+            2 => ['file', $this->tempDir.'/stderr.log', 'a'],
+        ];
+
+        $cmd = [$binary, '--socket', $this->socketPath, '--index-path', $this->indexPath];
+        $proc = proc_open($cmd, $descriptors, $pipes);
+        $this->assertIsResource($proc);
+        fclose($pipes[0]);
+        $this->proc = $proc;
+
+        $deadline = microtime(true) + 3.0;
+        while (! file_exists($this->socketPath) && microtime(true) < $deadline) {
+            usleep(10000);
+        }
+        $this->assertFileExists($this->socketPath, 'fastsearchd did not publish Unix socket in time.');
+    }
+
+    private function sendShutdown(): void
+    {
+        try {
+            $conn = new SocketConnection($this->socketPath, 500);
+            $conn->send(['op' => 'shutdown', 'payload' => []]);
+            $conn->disconnect();
+        } catch (\Throwable $e) {
+            // Daemon may close immediately on shutdown
+        }
+    }
+
+    private function stopDaemon(): void
+    {
+        if (is_resource($this->proc)) {
+            $deadline = microtime(true) + 1.5;
+            while (microtime(true) < $deadline) {
+                $status = proc_get_status($this->proc);
+                if (! $status['running']) {
+                    break;
+                }
+                usleep(10000);
+            }
+            $status = proc_get_status($this->proc);
+            if ($status['running']) {
+                proc_terminate($this->proc, 15);
+            }
+            proc_close($this->proc);
+        }
+        $this->proc = null;
+    }
+
+    private function removeDir(string $dir): void
+    {
+        $items = scandir($dir) ?: [];
+        foreach ($items as $item) {
+            if ($item === '.' || $item === '..') {
+                continue;
+            }
+            $path = $dir.'/'.$item;
+            if (is_dir($path)) {
+                $this->removeDir($path);
+            } else {
+                @unlink($path);
+            }
+        }
+        @rmdir($dir);
+    }
+}

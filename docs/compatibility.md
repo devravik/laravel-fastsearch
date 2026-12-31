@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | PHP | `8.0+` (`8.0`–`8.5`) | `8.0`/`8.1` are EOL legacy compatibility targets. Verified locally on `8.5.4`. |
 | Laravel | `8.x` through `13.x` | Verified locally on `v13.50.0` via `orchestra/testbench 11.5.1`. |
-| Blood Compiler | Pinned `0.0.28` | `blood check` ok; `blood test --engine vm --all-reaching --skip-tag native` 10 passed / 0 failed. Native `build`/socket daemon/`@tag("native")` tests pending Clang 16+ (`lld`). |
+| Blood Compiler | Pinned `0.0.28` | Verified natively via local Android NDK 29 LLVM (`clang 20.0.0`, `lld 20.0.0`): `blood check` ok, `blood test --engine native --all-reaching` 12/12 passed, `blood build` (`431K` `fastsearchd`), `mmap_ro`, `0600` Unix socket daemon, live PHP IPC test passed (29 assertions). |
 | Primary Database | MySQL `8.0` and `8.4` | Pending MySQL integration tests. Feature tests currently verified on SQLite `:memory:` only. |
 | Future Databases | MariaDB (post-MVP), PostgreSQL (Phase 2), SQLite (testing/future) | SQLite `:memory:` used for unit/feature tests only (not a substitute for MySQL collations/transactions). |
 | Platforms | Linux x86-64 (primary), Linux ARM64 (secondary), macOS ARM64 (dev) | Linux x86-64 (Ubuntu 26.04.1 LTS dev host). |

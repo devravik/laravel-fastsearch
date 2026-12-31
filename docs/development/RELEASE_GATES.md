@@ -4,13 +4,13 @@ A milestone is complete only when its corresponding gate passes with recorded ev
 
 | Gate | Milestone | Requirement | Status |
 | --- | --- | --- | --- |
-| `G00` | `M00` | Repository and toolchains ready (PHP & Blood compile/test cleanly with committed guidelines) | In Progress |
-| `G01` | `M01` | Technical feasibility demonstrated (Blood ↔ PHP IPC, reference correctness, stable compilation, competitive benchmark) | Pending |
-| `G02` | `M02` | Core search correctness verified (deterministic exact, prefix, and substring search matching reference tests) | Pending |
-| `G03` | `M03` | Persistent storage and recovery verified (survives restart, incremental updates, interrupted-write recovery) | Pending |
-| `G04` | `M04` | Native communication verified (same-machine Unix socket protocol with bounded resources and graceful fallback) | Pending |
-| `G05` | `M05` | Functional Laravel alpha (`v0.1.0-alpha`: `Product::fastSearch(...)->where(...)->paginate(20)` on MySQL with fallback) | Pending |
-| `G06` | `M06` | Supported synchronization paths verified (`v0.2.0-beta`: eventual consistency with retries and failures) | Pending |
+| `G00` | `M00` | Repository and toolchains ready (PHP & Blood compile/test cleanly with committed guidelines) | Passed (`clang 20.0.0` + `lld 20.0.0` via Android NDK 29; `LICENSE` mismatch tracked separately in `KNOWN_ISSUES.md`) |
+| `G01` | `M01` | Technical feasibility demonstrated (Blood ↔ PHP IPC, reference correctness, stable compilation, competitive benchmark) | Passed (10k-doc parity 100%, `fastsearchd` IPC p50 `0.011 ms` vs SQLite `LIKE` `1.363 ms` = `123.91x`; see `benchmarks/results/m01_latest.json`) |
+| `G02` | `M02` | Core search correctness verified (deterministic exact, prefix, and substring search matching reference tests) | Passed (`blood test --engine native --all-reaching`: 12/12 passed) |
+| `G03` | `M03` | Persistent storage and recovery verified (survives restart, incremental updates, interrupted-write recovery) | In Progress (`FSS1` atomic write + `mmap_ro` + restart persistence + CRC32C verified; multi-segment manifest compaction pending) |
+| `G04` | `M04` | Native communication verified (same-machine Unix socket protocol with bounded resources and graceful fallback) | Passed (`0600` Unix socket `fastsearchd` + PHP `SocketEngine` verified end-to-end: 29 assertions) |
+| `G05` | `M05` | Functional Laravel alpha (`v0.1.0-alpha`: `Product::fastSearch(...)->where(...)->paginate(20)` on MySQL with fallback) | In Progress (SQLite `:memory:` verified; MySQL `8.0`/`8.4` integration run pending) |
+| `G06` | `M06` | Supported synchronization paths verified (`v0.2.0-beta`: eventual consistency with retries and failures) | In Progress (outbox migration/observer/worker/rollback/retry verified on SQLite; MySQL trigger/reliability tests pending) |
 | `G07` | `M07` | Advanced search correctness verified (`v0.3.0-beta`: native filters, ranking, typo tolerance, autocomplete, Scout) | Pending |
 | `G08` | `M08` | Security and reliability requirements satisfied (fuzzing, crash recovery, tenant isolation, filesystem & diagnostics safety) | Pending |
 | `G09` | `M09` | Published reproducible benchmarks (measured against baselines; embedded mode evaluated if beneficial) | Pending |

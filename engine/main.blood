@@ -20,7 +20,26 @@ pub fn smoke_report() -> str {
     "fastsearch_engine ${ENGINE_VERSION} protocol=${PROTOCOL_VERSION} docs=${st.active_docs} hits=${found.total_candidates}\n"
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let args = std.os.args()
+    let socket_path = ""
+    let index_path = ""
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == "--socket" {
+            socket_path = args[i + 1].clone()
+            i += 2
+        } else if args[i] == "--index-path" {
+            index_path = args[i + 1].clone()
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    if !socket_path.is_empty() && !index_path.is_empty() {
+        run_daemon(socket_path, index_path)?
+        return
+    }
     std.sys.Stdio.write_out(greet())?
 }
 

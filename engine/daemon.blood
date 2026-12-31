@@ -1,0 +1,588 @@
+namespace fastsearch_engine
+
+pub struct DaemonState {
+    pub index_path: str,
+    pub indexes: Map<str, SearchIndex>,
+    pub should_stop: bool,
+}
+
+pub fn DaemonState.new(index_path: str) -> DaemonState {
+    DaemonState {
+        index_path: index_path.clone(),
+        indexes: Map.new(),
+        should_stop: false,
+    }
+}
+
+pub fn run_daemon(socket_path: str, index_path: str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    std.sys.Fs.make_dir_all(index_path)?
+    let state = DaemonState.new(index_path)
+    let listener = std.os.unix_listen_with_mode(socket_path, 64, 0o600)?
+
+    while !state.should_stop {
+        let client = std.os.unix_accept(listener) catch {
+            std.os.Errno { .. } => { continue }
+        }
+        handle_client(mut state, client)
+    }
+
+    std.os.close_quiet(move listener)
+    std.os.unlink_quiet(socket_path)
+}
+
+priv fn handle_client(mut state: DaemonState, move client: std.os.Fd) needs { std.sys.Fs, std.os.Libc } {
+    let active = true
+    while active && !state.should_stop {
+        let hdr_opt = read_exact_fd(client, FRAME_HEADER_BYTES)
+        let hdr_bytes = match hdr_opt {
+            .Some(b) => b,
+            .None => {
+                active = false
+                continue
+            }
+        }
+        let hdr = decode_frame_header(hdr_bytes) catch {
+            ProtocolError.Truncated => {
+                active = false
+                continue
+            }
+            ProtocolError.BadMagic => {
+                active = false
+                continue
+            }
+            ProtocolError.UnsupportedVersion => {
+                active = false
+                continue
+            }
+            ProtocolError.PayloadTooLarge => {
+                active = false
+                continue
+            }
+            ProtocolError.LengthMismatch => {
+                active = false
+                continue
+            }
+            ProtocolError.InvalidIndexName => {
+                active = false
+                continue
+            }
+        }
+        let body_opt = read_exact_fd(client, hdr.payload_len.to_u64())
+        let body = match body_opt {
+            .Some(b) => b,
+            .None => {
+                active = false
+                continue
+            }
+        }
+
+        let resp_json = dispatch_request(mut state, body)
+        let frame = encode_frame(hdr.request_id, resp_json.view_of()) catch {
+            ProtocolError.Truncated => {
+                active = false
+                continue
+            }
+            ProtocolError.BadMagic => {
+                active = false
+                continue
+            }
+            ProtocolError.UnsupportedVersion => {
+                active = false
+                continue
+            }
+            ProtocolError.PayloadTooLarge => {
+                active = false
+                continue
+            }
+            ProtocolError.LengthMismatch => {
+                active = false
+                continue
+            }
+            ProtocolError.InvalidIndexName => {
+                active = false
+                continue
+            }
+        }
+        std.os.write_all(client, frame) catch {
+            std.os.Errno { .. } => {
+                active = false
+            }
+        }
+    }
+    std.os.close_quiet(move client)
+}
+
+priv fn read_exact_fd(fd: std.os.Fd, count: u64) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let out = std.bytes.Bytes.with_capacity(count)
+    let tmp = Vec.filled<u8>(if count < 65536 { count } else { 65536 }, 0)
+    while out.len() < count {
+        let want = count - out.len()
+        let chunk_cap = if want < tmp.len() { want } else { tmp.len() }
+        let n = std.os.read(fd, mut tmp[0..chunk_cap]) catch {
+            std.os.Errno { .. } => { return .None }
+        }
+        if n == 0 {
+            return .None
+        }
+        out.push_bytes(tmp[0..n])
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn json_error(code: str, message: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"status\":\"error\",\"code\":")
+    std.json.push_str(mut out, code)
+    out.push_str(",\"protocol_version\":")
+    out.push_u64(PROTOCOL_VERSION.to_u64())
+    out.push_str(",\"engine_version\":")
+    std.json.push_str(mut out, ENGINE_VERSION)
+    out.push_str(",\"message\":")
+    std.json.push_str(mut out, message)
+    out.push_byte('}')
+    out
+}
+
+priv fn json_ok_raw(data_json: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(data_json.len() + 96)
+    out.push_str("{\"status\":\"ok\",\"code\":\"OK\",\"protocol_version\":")
+    out.push_u64(PROTOCOL_VERSION.to_u64())
+    out.push_str(",\"engine_version\":")
+    std.json.push_str(mut out, ENGINE_VERSION)
+    out.push_str(",\"data\":")
+    out.push_bytes(data_json)
+    out.push_byte('}')
+    out
+}
+
+priv fn index_file_path(index_path: str, index_name: str) -> str {
+    std.path.join(index_path, "${index_name}.fss")
+}
+
+priv fn ensure_loaded(mut state: DaemonState, index_name: str) -> bool needs { std.os.Libc } {
+    if state.indexes.contains(index_name) {
+        return true
+    }
+    let path = index_file_path(state.index_path, index_name)
+    let loaded = load_segment_mmap(index_name, path) catch {
+        StorageError.Truncated => { return false }
+        StorageError.BadMagic => { return false }
+        StorageError.UnsupportedVersion => { return false }
+        StorageError.LengthMismatch => { return false }
+        StorageError.ChecksumMismatch => { return false }
+        StorageError.Malformed => { return false }
+        StorageError.LimitExceeded => { return false }
+        std.os.Errno { .. } => { return false }
+    }
+    state.indexes.insert(index_name.clone(), move loaded)
+    true
+}
+
+priv fn parse_mode(s: str) -> Option<SearchMode> {
+    match s {
+        "exact" => .Some(.Exact),
+        "prefix" => .Some(.Prefix),
+        "contains" => .Some(.Contains),
+        "tokens" => .Some(.Tokens),
+        _ => .None,
+    }
+}
+
+priv fn dispatch_request(mut state: DaemonState, body: [u8]) -> std.bytes.Bytes needs { std.sys.Fs, std.os.Libc } {
+    let root = std.json.Cursor.new(body)
+    let op = root.str_or("op", "") catch {
+        std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Invalid JSON request.") }
+    }
+    if op == "ping" {
+        return json_ok_raw(b"{}")
+    }
+    if op == "shutdown" {
+        state.should_stop = true
+        return json_ok_raw(b"{\"stopping\":true}")
+    }
+    let index_opt = root.opt_str("index") catch {
+        std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Invalid index field.") }
+    }
+    let payload_opt = root.opt_field("payload") catch {
+        std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Invalid payload field.") }
+    }
+
+    if op == "stats" {
+        match index_opt {
+            .None => {
+                let d = std.bytes.Bytes.new()
+                d.push_str("{\"index_count\":")
+                out_push_u64(mut d, state.indexes.len())
+                d.push_byte('}')
+                return json_ok_raw(d.view_of())
+            }
+            .Some(name) => {
+                if !validate_index_name(name) {
+                    return json_error("BAD_REQUEST", "Invalid index name.")
+                }
+                if !ensure_loaded(mut state, name) {
+                    return json_error("INDEX_NOT_FOUND", "Index not found.")
+                }
+                let idx_v = state.indexes.get_view(name)
+                if idx_v is .Some(idx) {
+                    let st = idx.stats()
+                    let d = std.bytes.Bytes.new()
+                    d.push_str("{\"index\":")
+                    std.json.push_str(mut d, name)
+                    d.push_str(",\"total_docs\":")
+                    d.push_u64(st.total_docs)
+                    d.push_str(",\"active_docs\":")
+                    d.push_u64(st.active_docs)
+                    d.push_str(",\"tombstones\":")
+                    d.push_u64(st.tombstones)
+                    d.push_str(",\"term_count\":")
+                    d.push_u64(st.term_count)
+                    d.push_str(",\"trigram_count\":")
+                    d.push_u64(st.trigram_count)
+                    d.push_str(",\"generation\":")
+                    d.push_u64(st.generation)
+                    d.push_byte('}')
+                    return json_ok_raw(d.view_of())
+                }
+                return json_error("INDEX_NOT_FOUND", "Index not found.")
+            }
+        }
+    }
+
+    let name = match index_opt {
+        .Some(n) => n,
+        .None => { return json_error("BAD_REQUEST", "Missing required index name.") }
+    }
+    if !validate_index_name(name) {
+        return json_error("BAD_REQUEST", "Invalid index name.")
+    }
+
+    if op == "drop_index" {
+        let _ = state.indexes.remove(name)
+        std.os.unlink_quiet(index_file_path(state.index_path, name))
+        return json_ok_raw(b"{\"dropped\":true}")
+    }
+
+    if op == "verify" {
+        let path = index_file_path(state.index_path, name)
+        let res = verify_segment_mmap(path) catch {
+            StorageError.Truncated => { return json_error("CORRUPT_INDEX", "Segment file is truncated.") }
+            StorageError.BadMagic => { return json_error("CORRUPT_INDEX", "Invalid segment magic header.") }
+            StorageError.UnsupportedVersion => { return json_error("CORRUPT_INDEX", "Unsupported segment format version.") }
+            StorageError.LengthMismatch => { return json_error("CORRUPT_INDEX", "Segment payload length mismatch.") }
+            StorageError.ChecksumMismatch => { return json_error("CORRUPT_INDEX", "Segment CRC32C checksum mismatch.") }
+            StorageError.Malformed => { return json_error("CORRUPT_INDEX", "Malformed segment data.") }
+            StorageError.LimitExceeded => { return json_error("CORRUPT_INDEX", "Segment exceeded format limits.") }
+            std.os.Errno { .. } => { return json_error("INDEX_NOT_FOUND", "Index file not found.") }
+        }
+        let d = std.bytes.Bytes.new()
+        d.push_str("{\"valid\":true,\"doc_count\":")
+        d.push_u64(res.0)
+        d.push_str(",\"payload_bytes\":")
+        d.push_u64(res.1)
+        d.push_byte('}')
+        return json_ok_raw(d.view_of())
+    }
+
+    if op == "index_batch" {
+        let p = match payload_opt {
+            .Some(c) => c,
+            .None => { return json_error("BAD_REQUEST", "Missing payload.") }
+        }
+        return handle_index_batch(mut state, name, p)
+    }
+
+    if op == "delete_batch" {
+        let p = match payload_opt {
+            .Some(c) => c,
+            .None => { return json_error("BAD_REQUEST", "Missing payload.") }
+        }
+        return handle_delete_batch(mut state, name, p)
+    }
+
+    if op == "commit" {
+        if !state.indexes.contains(name) {
+            return json_error("INDEX_NOT_FOUND", "Index not found.")
+        }
+        let idx_opt = state.indexes.remove(name)
+        let idx = match idx_opt {
+            .Some(i) => i,
+            .None => { return json_error("INDEX_NOT_FOUND", "Index not found.") }
+        }
+        let gen = idx.commit()
+        let path = index_file_path(state.index_path, name)
+        let saved = try {
+            save_segment_atomic_fs(path, idx)?
+            true
+        } catch {
+            StorageError.Truncated => false
+            StorageError.BadMagic => false
+            StorageError.UnsupportedVersion => false
+            StorageError.LengthMismatch => false
+            StorageError.ChecksumMismatch => false
+            StorageError.Malformed => false
+            StorageError.LimitExceeded => false
+            std.sys.IoError { .. } => false
+        }
+        state.indexes.insert(name.clone(), move idx)
+        if !saved {
+            return json_error("INTERNAL_ERROR", "Failed to persist index segment.")
+        }
+        let d = std.bytes.Bytes.new()
+        d.push_str("{\"generation\":")
+        d.push_u64(gen)
+        d.push_byte('}')
+        return json_ok_raw(d.view_of())
+    }
+
+    if op == "compact" {
+        if !ensure_loaded(mut state, name) {
+            return json_error("INDEX_NOT_FOUND", "Index not found.")
+        }
+        let idx_opt = state.indexes.remove(name)
+        let idx = match idx_opt {
+            .Some(i) => i,
+            .None => { return json_error("INDEX_NOT_FOUND", "Index not found.") }
+        }
+        idx.compact()
+        let st = idx.stats()
+        let path = index_file_path(state.index_path, name)
+        let saved = try {
+            save_segment_atomic_fs(path, idx)?
+            true
+        } catch {
+            StorageError.Truncated => false
+            StorageError.BadMagic => false
+            StorageError.UnsupportedVersion => false
+            StorageError.LengthMismatch => false
+            StorageError.ChecksumMismatch => false
+            StorageError.Malformed => false
+            StorageError.LimitExceeded => false
+            std.sys.IoError { .. } => false
+        }
+        state.indexes.insert(name.clone(), move idx)
+        if !saved {
+            return json_error("INTERNAL_ERROR", "Failed to persist compacted segment.")
+        }
+        let d = std.bytes.Bytes.new()
+        d.push_str("{\"compacted\":true,\"active_docs\":")
+        d.push_u64(st.active_docs)
+        d.push_str(",\"generation\":")
+        d.push_u64(st.generation)
+        d.push_byte('}')
+        return json_ok_raw(d.view_of())
+    }
+
+    if op == "search" {
+        let p = match payload_opt {
+            .Some(c) => c,
+            .None => { return json_error("BAD_REQUEST", "Missing payload.") }
+        }
+        return handle_search(mut state, name, p)
+    }
+
+    json_error("UNKNOWN_OP", "Unsupported engine operation.")
+}
+
+priv fn handle_index_batch(mut state: DaemonState, name: str, payload: std.json.Cursor) -> std.bytes.Bytes needs { std.os.Libc } {
+    let docs_cur = payload.field("documents") catch {
+        std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Missing documents array.") }
+    }
+    let _ = ensure_loaded(mut state, name)
+    let idx = match state.indexes.remove(name) {
+        .Some(i) => i,
+        .None => SearchIndex.new(name, []),
+    }
+
+    let count: u64 = 0
+    loop {
+        let elem_opt = docs_cur.next_elem() catch {
+            std.json.Bad { .. } => {
+                state.indexes.insert(name.clone(), move idx)
+                return json_error("BAD_REQUEST", "Invalid document element.")
+            }
+        }
+        let elem = match elem_opt {
+            .Some(e) => e,
+            .None => { break }
+        }
+        let ext_id = elem.str_or("id", "") catch {
+            std.json.Bad { .. } => {
+                state.indexes.insert(name.clone(), move idx)
+                return json_error("BAD_REQUEST", "Invalid document id.")
+            }
+        }
+        if ext_id.is_empty() {
+            continue
+        }
+        let fields_opt = elem.opt_field("fields") catch {
+            std.json.Bad { .. } => {
+                state.indexes.insert(name.clone(), move idx)
+                return json_error("BAD_REQUEST", "Invalid document fields.")
+            }
+        }
+        let fields_map: Map<str, str> = Map.new()
+        if fields_opt is .Some(fc) {
+            let cur = fc
+            loop {
+                let member_opt = cur.next_field() catch {
+                    std.json.Bad { .. } => {
+                        state.indexes.insert(name.clone(), move idx)
+                        return json_error("BAD_REQUEST", "Malformed field entry.")
+                    }
+                }
+                let member = match member_opt {
+                    .Some(m) => m,
+                    .None => { break }
+                }
+                let k = std.text.from_utf8_slice(member.key_raw) catch {
+                    std.Malformed { .. } => { continue }
+                }
+                let v = member.value.as_str() catch {
+                    std.json.Bad { .. } => { continue }
+                }
+                ensure_schema_field(mut idx, k)
+                fields_map.insert(move k, move v)
+            }
+        }
+        let _ = idx.upsert(ext_id, fields_map)
+        count += 1
+    }
+
+    state.indexes.insert(name.clone(), move idx)
+    let d = std.bytes.Bytes.new()
+    d.push_str("{\"indexed\":")
+    d.push_u64(count)
+    d.push_byte('}')
+    json_ok_raw(d.view_of())
+}
+
+priv fn handle_delete_batch(mut state: DaemonState, name: str, payload: std.json.Cursor) -> std.bytes.Bytes needs { std.os.Libc } {
+    let ids_cur = payload.field("ids") catch {
+        std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Missing ids array.") }
+    }
+    if !ensure_loaded(mut state, name) {
+        return json_ok_raw(b"{\"deleted\":0}")
+    }
+    let idx = match state.indexes.remove(name) {
+        .Some(i) => i,
+        .None => { return json_ok_raw(b"{\"deleted\":0}") }
+    }
+    let deleted: u64 = 0
+    loop {
+        let elem_opt = ids_cur.next_elem() catch {
+            std.json.Bad { .. } => {
+                state.indexes.insert(name.clone(), move idx)
+                return json_error("BAD_REQUEST", "Invalid id element.")
+            }
+        }
+        let elem = match elem_opt {
+            .Some(e) => e,
+            .None => { break }
+        }
+        let ext_id = elem.as_str() catch {
+            std.json.Bad { .. } => { continue }
+        }
+        if idx.delete(ext_id) {
+            deleted += 1
+        }
+    }
+    state.indexes.insert(name.clone(), move idx)
+    let d = std.bytes.Bytes.new()
+    d.push_str("{\"deleted\":")
+    d.push_u64(deleted)
+    d.push_byte('}')
+    json_ok_raw(d.view_of())
+}
+
+priv fn handle_search(mut state: DaemonState, name: str, payload: std.json.Cursor) -> std.bytes.Bytes needs { std.os.Libc } {
+    if !ensure_loaded(mut state, name) {
+        return json_error("INDEX_NOT_FOUND", "Index not found.")
+    }
+    let query = payload.str_or("query", "") catch {
+        std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Invalid query string.") }
+    }
+    let mode_str = payload.str_or("mode", "contains") catch {
+        std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Invalid search mode.") }
+    }
+    let mode = match parse_mode(mode_str) {
+        .Some(m) => m,
+        .None => { return json_error("BAD_REQUEST", "Unsupported search mode.") }
+    }
+    let limit = payload.u64_or("limit", 5000) catch {
+        std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Invalid limit.") }
+    }
+    let fields: Vec<str> = []
+    let fields_opt = payload.opt_field("fields") catch {
+        std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Invalid fields array.") }
+    }
+    if fields_opt is .Some(fc) {
+        let cur = fc
+        loop {
+            let elem_opt = cur.next_elem() catch {
+                std.json.Bad { .. } => { break }
+            }
+            let elem = match elem_opt {
+                .Some(e) => e,
+                .None => { break }
+            }
+            let fname = elem.as_str() catch {
+                std.json.Bad { .. } => { continue }
+            }
+            fields.push(move fname)
+        }
+    }
+
+    let t0 = std.perf.now_ns()
+    let idx_v = state.indexes.get_view(name)
+    let result = match idx_v {
+        .Some(idx) => idx.search(SearchRequest {
+            query: query,
+            mode: mode,
+            fields: fields,
+            limit: if limit == 0 { 1 } else { limit },
+        }),
+        .None => { return json_error("INDEX_NOT_FOUND", "Index not found.") }
+    }
+    let elapsed_us = (std.perf.now_ns() - t0) / 1000
+    let gen = match state.indexes.get_view(name) {
+        .Some(idx) => idx.generation,
+        .None => 0,
+    }
+
+    let d = std.bytes.Bytes.new()
+    d.push_str("{\"ids\":[")
+    let i: u64 = 0
+    while i < result.ids.len() {
+        if i > 0 {
+            d.push_byte(',')
+        }
+        std.json.push_str(mut d, result.ids[i])
+        i += 1
+    }
+    d.push_str("],\"total_candidates\":")
+    d.push_u64(result.total_candidates)
+    d.push_str(",\"truncated\":")
+    d.push_str(if result.truncated { "true" } else { "false" })
+    d.push_str(",\"generation\":")
+    d.push_u64(gen)
+    d.push_str(",\"latency_us\":")
+    d.push_u64(elapsed_us)
+    d.push_byte('}')
+    json_ok_raw(d.view_of())
+}
+
+priv fn ensure_schema_field(mut idx: SearchIndex, field: str) {
+    let i: u64 = 0
+    while i < idx.schema_fields.len() {
+        if idx.schema_fields[i] == field {
+            return
+        }
+        i += 1
+    }
+    idx.schema_fields.push(field.clone())
+}
+
+priv fn out_push_u64(mut b: std.bytes.Bytes, x: u64) {
+    b.push_u64(x)
+}

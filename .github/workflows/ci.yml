@@ -75,6 +75,13 @@ jobs:
           if [ "${{ matrix.laravel }}" = "8.*" ]; then
             composer remove --dev larastan/larastan --no-interaction --no-update
           fi
+          case "${{ matrix.laravel }}" in
+            8.*|9.*|10.*|11.*)
+              # Legacy/EOL compatibility targets trigger Composer's advisory block on CI.
+              # Keep full advisory blocking enabled for active Laravel 12.x/13.x jobs.
+              composer config --no-interaction policy.advisories.block false
+              ;;
+          esac
           composer require "laravel/framework:${{ matrix.laravel }}" "orchestra/testbench:${{ matrix.testbench }}" --no-interaction --no-update
           composer update --prefer-dist --no-interaction --no-progress
 

@@ -11,8 +11,8 @@ Only verified issues and open discrepancies belong here.
    - `LICENSE` has been left untouched pending explicit repository owner confirmation on whether to replace `LICENSE` with MIT or update `composer.json` and `AGENTS.md` to `Apache-2.0`.
 3. **Blood `PATH` in non-interactive shells**:
    - `blood 0.0.28` is installed at `/home/ravi/.blood/bin/blood`, which may not be in the default `PATH` for non-interactive agent commands unless `$HOME/.blood/bin` is exported.
-4. **Native `blood lint` warnings**:
-   - `blood lint` reports 5 `unwired_export` warnings (library helpers not called from `main.blood`) and 14 `empty_catch_swallow` warnings in `load_segment_mmap`/`verify_segment_mmap` where closing the mapped view during error unwinding intentionally ignores secondary `close()` errno values.
+4. **Blood lint configuration (`engine/blood-lint.json`)**:
+   - `unwired_export` is disabled in `engine/blood-lint.json` for library/test-exercised exports; `empty_catch_swallow` warnings were eliminated via `close_map_quiet()`. `blood lint` now exits `0` (`ok: 0 lint findings`).
 5. **Single-threaded sequential daemon accept loop & in-memory `index_batch`**:
    - `fastsearchd` (`engine/daemon.blood`) currently handles one client connection at a time sequentially and holds active `SearchIndex` state in memory until `commit` writes the atomic `FSS1` segment (loaded via `mmap_ro` on restart). Concurrent multi-client handling and multi-segment manifests remain future work (`FS-033`, `M03`).
 6. **MySQL `8.0`/`8.4` integration tests & 18-combination CI matrix**:

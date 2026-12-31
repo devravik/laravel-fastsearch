@@ -15,14 +15,11 @@ use DevRavik\FastSearch\Exceptions\ProtocolException;
 /**
  * Local daemon engine client communicating over a Unix domain socket.
  */
-final class SocketEngine implements EngineInterface
+final readonly class SocketEngine implements EngineInterface
 {
-    private SocketConnection $connection;
-
-    public function __construct(SocketConnection $connection)
-    {
-        $this->connection = $connection;
-    }
+    public function __construct(
+        private SocketConnection $connection
+    ) {}
 
     public function isAvailable(): bool
     {

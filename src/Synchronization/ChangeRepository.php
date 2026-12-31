@@ -11,7 +11,7 @@ use stdClass;
 /**
  * Durable outbox repository for incremental index synchronization (ADR-005).
  */
-final class ChangeRepository
+final readonly class ChangeRepository
 {
     public const TABLE = 'fastsearch_changes';
 
@@ -19,12 +19,9 @@ final class ChangeRepository
 
     public const OP_DELETE = 'delete';
 
-    private ConnectionInterface $connection;
-
-    public function __construct(ConnectionInterface $connection)
-    {
-        $this->connection = $connection;
-    }
+    public function __construct(
+        private ConnectionInterface $connection
+    ) {}
 
     public function record(string $indexName, string $recordId, string $operation): void
     {

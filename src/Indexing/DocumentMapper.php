@@ -10,14 +10,11 @@ use Illuminate\Database\Eloquent\Model;
  * Maps an Eloquent model strictly to its configured searchable columns.
  * Non-searchable columns are never sent to the native engine.
  */
-final class DocumentMapper
+final readonly class DocumentMapper
 {
-    private ModelRegistry $registry;
-
-    public function __construct(ModelRegistry $registry)
-    {
-        $this->registry = $registry;
-    }
+    public function __construct(
+        private ModelRegistry $registry
+    ) {}
 
     /**
      * @return array{id: string, fields: array<string, string>}

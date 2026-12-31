@@ -1,0 +1,151 @@
+namespace fastsearch_engine
+
+pub const MANIFEST_FORMAT_VERSION: u16 = 1
+
+pub struct Manifest {
+    pub format_version: u16,
+    pub index_name: str,
+    pub generation: u64,
+    pub searchable_fields: Vec<str>,
+    pub document_count: u64,
+    pub active_document_count: u64,
+    pub tombstone_count: u64,
+    pub segment_file: str,
+    pub segment_bytes: u64,
+}
+
+pub fn validate_segment_filename(name: str) -> bool {
+    let n = name.len()
+    if n == 0 || n > 128 {
+        return false
+    }
+    if name.contains("/") || name.contains("\\") || name.contains("..") {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    name.ends_with(".fss")
+}
+
+pub fn encode_manifest(m: Manifest) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"format_version\":")
+    out.push_u64(MANIFEST_FORMAT_VERSION.to_u64())
+    out.push_str(",\"index_name\":")
+    std.json.push_str(mut out, m.index_name)
+    out.push_str(",\"generation\":")
+    out.push_u64(m.generation)
+    out.push_str(",\"searchable_fields\":[")
+    let i: u64 = 0
+    while i < m.searchable_fields.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        std.json.push_str(mut out, m.searchable_fields[i])
+        i += 1
+    }
+    out.push_str("],\"document_count\":")
+    out.push_u64(m.document_count)
+    out.push_str(",\"active_document_count\":")
+    out.push_u64(m.active_document_count)
+    out.push_str(",\"tombstone_count\":")
+    out.push_u64(m.tombstone_count)
+    out.push_str(",\"segment_file\":")
+    std.json.push_str(mut out, m.segment_file)
+    out.push_str(",\"segment_bytes\":")
+    out.push_u64(m.segment_bytes)
+    out.push_byte('}')
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_manifest(data: [u8]) -> Manifest fails { StorageError } {
+    let cur = std.json.Cursor.new(data)
+    let version = cur.u64_or("format_version", 0) catch {
+        std.json.Bad { .. } => { fail StorageError.Malformed }
+    }
+    if version != MANIFEST_FORMAT_VERSION.to_u64() {
+        fail StorageError.UnsupportedVersion
+    }
+    let index_name = cur.str_or("index_name", "") catch {
+        std.json.Bad { .. } => { fail StorageError.Malformed }
+    }
+    if !validate_index_name(index_name) {
+        fail StorageError.Malformed
+    }
+    let generation = cur.u64_or("generation", 0) catch {
+        std.json.Bad { .. } => { fail StorageError.Malformed }
+    }
+    let document_count = cur.u64_or("document_count", 0) catch {
+        std.json.Bad { .. } => { fail StorageError.Malformed }
+    }
+    let active_document_count = cur.u64_or("active_document_count", 0) catch {
+        std.json.Bad { .. } => { fail StorageError.Malformed }
+    }
+    let tombstone_count = cur.u64_or("tombstone_count", 0) catch {
+        std.json.Bad { .. } => { fail StorageError.Malformed }
+    }
+    if active_document_count > document_count || document_count > MAX_SEGMENT_DOCS {
+        fail StorageError.Malformed
+    }
+    let segment_file = cur.str_or("segment_file", "") catch {
+        std.json.Bad { .. } => { fail StorageError.Malformed }
+    }
+    if !validate_segment_filename(segment_file) {
+        fail StorageError.Malformed
+    }
+    let segment_bytes = cur.u64_or("segment_bytes", 0) catch {
+        std.json.Bad { .. } => { fail StorageError.Malformed }
+    }
+    let fields: Vec<str> = []
+    let fields_opt = cur.opt_field("searchable_fields") catch {
+        std.json.Bad { .. } => { fail StorageError.Malformed }
+    }
+    if fields_opt is .Some(fc) {
+        let iter = fc
+        loop {
+            let elem_opt = iter.next_elem() catch {
+                std.json.Bad { .. } => { fail StorageError.Malformed }
+            }
+            let elem = match elem_opt {
+                .Some(e) => e,
+                .None => { break }
+            }
+            let fname = elem.as_str() catch {
+                std.json.Bad { .. } => { fail StorageError.Malformed }
+            }
+            if fields.len() >= MAX_SEGMENT_FIELDS {
+                fail StorageError.LimitExceeded
+            }
+            fields.push(move fname)
+        }
+    }
+
+    Manifest {
+        format_version: MANIFEST_FORMAT_VERSION,
+        index_name: index_name,
+        generation: generation,
+        searchable_fields: fields,
+        document_count: document_count,
+        active_document_count: active_document_count,
+        tombstone_count: tombstone_count,
+        segment_file: segment_file,
+        segment_bytes: segment_bytes,
+    }
+}
+
+pub fn save_manifest_atomic_fs(path: str, m: Manifest) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = encode_manifest(m)
+    std.sys.Fs.write_atomic(path, bytes)?
+}
+
+pub fn load_manifest_fs(path: str) -> Manifest needs { std.sys.Fs } fails { StorageError, std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, 65536)?
+    decode_manifest(bytes.view_of())?
+}

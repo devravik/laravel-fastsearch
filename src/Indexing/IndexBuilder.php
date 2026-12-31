@@ -8,25 +8,16 @@ use DevRavik\FastSearch\Contracts\EngineInterface;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\Eloquent\Model;
 
-final class IndexBuilder
+final readonly class IndexBuilder
 {
-    private EngineInterface $engine;
-
-    private ModelRegistry $registry;
-
-    private DocumentMapper $mapper;
-
     private int $batchSize;
 
     public function __construct(
-        EngineInterface $engine,
-        ModelRegistry $registry,
-        DocumentMapper $mapper,
+        private EngineInterface $engine,
+        private ModelRegistry $registry,
+        private DocumentMapper $mapper,
         int $batchSize = 1000
     ) {
-        $this->engine = $engine;
-        $this->registry = $registry;
-        $this->mapper = $mapper;
         $this->batchSize = max(1, $batchSize);
     }
 

@@ -1,0 +1,154 @@
+namespace fastsearch_engine
+
+test "manifest round trip and path traversal rejection" {
+    assert validate_segment_filename("products.gen-1.fss") == true
+    assert validate_segment_filename("products.fss") == true
+    assert validate_segment_filename("../escape.fss") == false
+    assert validate_segment_filename("/etc/passwd.fss") == false
+    assert validate_segment_filename("dir/seg.fss") == false
+    assert validate_segment_filename("products.txt") == false
+    assert validate_segment_filename("") == false
+
+    let m = Manifest {
+        format_version: MANIFEST_FORMAT_VERSION,
+        index_name: "products",
+        generation: 7,
+        searchable_fields: ["name", "description", "sku"],
+        document_count: 100,
+        active_document_count: 95,
+        tombstone_count: 5,
+        segment_file: "products.gen-7.fss",
+        segment_bytes: 4096,
+    }
+    let encoded = encode_manifest(m)
+    let decoded = decode_manifest(encoded)?
+    assert decoded.format_version == 1
+    assert decoded.index_name == "products"
+    assert decoded.generation == 7
+    assert decoded.searchable_fields.len() == 3
+    assert decoded.document_count == 100
+    assert decoded.active_document_count == 95
+    assert decoded.tombstone_count == 5
+    assert decoded.segment_file == "products.gen-7.fss"
+    assert decoded.segment_bytes == 4096
+
+    // Path traversal segment filename rejected
+    let evil = std.bytes.of_str("{\"format_version\":1,\"index_name\":\"products\",\"generation\":1,\"searchable_fields\":[\"name\"],\"document_count\":1,\"active_document_count\":1,\"tombstone_count\":0,\"segment_file\":\"../evil.fss\",\"segment_bytes\":100}")
+    let evil_rej = try {
+        let _ = decode_manifest(evil)?
+        false
+    } catch {
+        StorageError.Malformed => true
+        StorageError.Truncated => false
+        StorageError.BadMagic => false
+        StorageError.UnsupportedVersion => false
+        StorageError.LengthMismatch => false
+        StorageError.ChecksumMismatch => false
+        StorageError.LimitExceeded => false
+    }
+    assert evil_rej == true
+
+    // Unsupported manifest version rejected
+    let bad_ver = std.bytes.of_str("{\"format_version\":9,\"index_name\":\"products\",\"generation\":1,\"searchable_fields\":[\"name\"],\"document_count\":1,\"active_document_count\":1,\"tombstone_count\":0,\"segment_file\":\"products.gen-1.fss\",\"segment_bytes\":100}")
+    let ver_rej = try {
+        let _ = decode_manifest(bad_ver)?
+        false
+    } catch {
+        StorageError.UnsupportedVersion => true
+        StorageError.Truncated => false
+        StorageError.BadMagic => false
+        StorageError.LengthMismatch => false
+        StorageError.ChecksumMismatch => false
+        StorageError.Malformed => false
+        StorageError.LimitExceeded => false
+    }
+    assert ver_rej == true
+}
+
+test "binary decoders never trap on arbitrary bytes" (seed: u64) {
+    let buf = std.bytes.Bytes.new()
+    let x = seed
+    let i: u64 = 0
+    let len = (seed % 64) + 1
+    while i < len {
+        x = std.hash.mix64(x ^ (i + 1))
+        buf.push_byte((x & 0xff).to_u8())
+        i += 1
+    }
+    let raw = buf.view_of()
+
+    // None of these may trap or panic; errors must be returned cleanly.
+    let _p: u64 = try {
+        let _ = decode_postings(raw, 1024)?
+        1
+    } catch {
+        std.Malformed { .. } => 0
+    }
+    let _s: u64 = try {
+        let _ = decode_segment_bundle("fuzz", raw)?
+        1
+    } catch {
+        StorageError.Truncated => 0
+        StorageError.BadMagic => 0
+        StorageError.UnsupportedVersion => 0
+        StorageError.LengthMismatch => 0
+        StorageError.ChecksumMismatch => 0
+        StorageError.Malformed => 0
+        StorageError.LimitExceeded => 0
+    }
+    let _f: u64 = try {
+        let _ = decode_frame(raw)?
+        1
+    } catch {
+        ProtocolError.Truncated => 0
+        ProtocolError.BadMagic => 0
+        ProtocolError.UnsupportedVersion => 0
+        ProtocolError.PayloadTooLarge => 0
+        ProtocolError.LengthMismatch => 0
+        ProtocolError.InvalidIndexName => 0
+    }
+    let _m: u64 = try {
+        let _ = decode_manifest(raw)?
+        1
+    } catch {
+        StorageError.Truncated => 0
+        StorageError.BadMagic => 0
+        StorageError.UnsupportedVersion => 0
+        StorageError.LengthMismatch => 0
+        StorageError.ChecksumMismatch => 0
+        StorageError.Malformed => 0
+        StorageError.LimitExceeded => 0
+    }
+    assert true
+}
+
+test "segment decoder rejects bit flips across valid header and payload" {
+    let idx = SearchIndex.new("products", ["name", "sku"])
+    let _ = idx.upsert("1", make_doc("Apple iPhone", "Phone", "IP-1"))
+    let _ = idx.upsert("2", make_doc("Samsung Galaxy", "Phone", "SG-2"))
+    let valid = encode_segment_bundle(idx)?
+    let n = valid.len()
+    let rejected: u64 = 0
+    let pos: u64 = 0
+    while pos < n {
+        let mutated = valid.clone()
+        mutated[pos] = mutated[pos] ^ 0x55
+        let ok = try {
+            let _ = verify_segment_bundle(mutated)?
+            true
+        } catch {
+            StorageError.Truncated => false
+            StorageError.BadMagic => false
+            StorageError.UnsupportedVersion => false
+            StorageError.LengthMismatch => false
+            StorageError.ChecksumMismatch => false
+            StorageError.Malformed => false
+            StorageError.LimitExceeded => false
+        }
+        if !ok {
+            rejected += 1
+        }
+        pos += 1
+    }
+    assert rejected == n
+}

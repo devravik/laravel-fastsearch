@@ -12,17 +12,12 @@ use Illuminate\Database\Eloquent\Model;
  * Because inserts execute on the model's current DB transaction, rolled-back
  * transactions never leave phantom change rows (ADR-005).
  */
-final class ModelObserver
+final readonly class ModelObserver
 {
-    private ChangeRepository $changes;
-
-    private ModelRegistry $registry;
-
-    public function __construct(ChangeRepository $changes, ModelRegistry $registry)
-    {
-        $this->changes = $changes;
-        $this->registry = $registry;
-    }
+    public function __construct(
+        private ChangeRepository $changes,
+        private ModelRegistry $registry
+    ) {}
 
     public function created(Model $model): void
     {

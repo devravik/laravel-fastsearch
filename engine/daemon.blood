@@ -1,5 +1,14 @@
 namespace fastsearch_engine
 
+pub const MAX_INDEXES: u64 = 64
+pub const MAX_QUERY_BYTES: u64 = 1024
+pub const MAX_BATCH_DOCS: u64 = 5000
+pub const MAX_BATCH_DELETE_IDS: u64 = 10000
+pub const MAX_FIELDS_PER_DOC: u64 = 64
+pub const MAX_FIELD_VALUE_BYTES: u64 = 65536
+pub const MAX_CANDIDATE_LIMIT: u64 = 50000
+pub const MAX_REQUESTS_PER_CONN: u64 = 1000
+
 pub struct DaemonState {
     pub index_path: str,
     pub indexes: Map<str, SearchIndex>,
@@ -23,6 +32,10 @@ pub fn run_daemon(socket_path: str, index_path: str) needs { std.sys.Fs, std.os.
         let client = std.os.unix_accept(listener) catch {
             std.os.Errno { .. } => { continue }
         }
+        if !peer_is_authorized(client) {
+            std.os.close_quiet(move client)
+            continue
+        }
         handle_client(mut state, client)
     }
 
@@ -30,9 +43,22 @@ pub fn run_daemon(socket_path: str, index_path: str) needs { std.sys.Fs, std.os.
     std.os.unlink_quiet(socket_path)
 }
 
+priv fn peer_is_authorized(client: std.os.Fd) -> bool needs { std.os.Libc } {
+    let euid_opt = std.os.current_euid()
+    let euid = match euid_opt {
+        .Some(u) => u,
+        .None => { return true }
+    }
+    let peer = std.os.unix_peer(client) catch {
+        std.os.Errno { .. } => { return false }
+    }
+    peer.uid() == euid
+}
+
 priv fn handle_client(mut state: DaemonState, move client: std.os.Fd) needs { std.sys.Fs, std.os.Libc } {
     let active = true
-    while active && !state.should_stop {
+    let handled: u64 = 0
+    while active && !state.should_stop && handled < MAX_REQUESTS_PER_CONN {
         let hdr_opt = read_exact_fd(client, FRAME_HEADER_BYTES)
         let hdr_bytes = match hdr_opt {
             .Some(b) => b,
@@ -108,6 +134,7 @@ priv fn handle_client(mut state: DaemonState, move client: std.os.Fd) needs { st
                 active = false
             }
         }
+        handled += 1
     }
     std.os.close_quiet(move client)
 }
@@ -155,15 +182,109 @@ priv fn json_ok_raw(data_json: [u8]) -> std.bytes.Bytes {
     out
 }
 
-priv fn index_file_path(index_path: str, index_name: str) -> str {
+priv fn manifest_file_path(index_path: str, index_name: str) -> str {
+    std.path.join(index_path, "${index_name}.manifest.json")
+}
+
+priv fn generation_segment_filename(index_name: str, gen: u64) -> str {
+    "${index_name}.gen-${gen}.fss"
+}
+
+priv fn legacy_segment_path(index_path: str, index_name: str) -> str {
     std.path.join(index_path, "${index_name}.fss")
 }
 
-priv fn ensure_loaded(mut state: DaemonState, index_name: str) -> bool needs { std.os.Libc } {
+priv fn active_segment_path(index_path: str, index_name: str) -> Option<str> needs { std.sys.Fs } {
+    let mpath = manifest_file_path(index_path, index_name)
+    let m_opt: Option<Manifest> = try {
+        Option.Some(load_manifest_fs(mpath)?)
+    } catch {
+        StorageError.Truncated => Option.None
+        StorageError.BadMagic => Option.None
+        StorageError.UnsupportedVersion => Option.None
+        StorageError.LengthMismatch => Option.None
+        StorageError.ChecksumMismatch => Option.None
+        StorageError.Malformed => Option.None
+        StorageError.LimitExceeded => Option.None
+        std.sys.IoError { .. } => Option.None
+    }
+    if m_opt is .Some(m) {
+        return .Some(std.path.join(index_path, m.segment_file))
+    }
+    let legacy = legacy_segment_path(index_path, index_name)
+    let legacy_exists = std.sys.Fs.exists(legacy) catch {
+        std.sys.IoError { .. } => false
+    }
+    if legacy_exists {
+        return .Some(legacy)
+    }
+    .None
+}
+
+priv fn persist_generation(index_path: str, name: str, idx: SearchIndex, gen: u64) -> bool needs { std.sys.Fs } {
+    let seg_name = generation_segment_filename(name, gen)
+    let seg_path = std.path.join(index_path, seg_name)
+    let old_seg_opt = active_segment_path(index_path, name)
+
+    let bytes = encode_segment_bundle(idx) catch {
+        std.Malformed { .. } => { return false }
+    }
+    let seg_len = bytes.len()
+    let wrote_seg = try {
+        std.sys.Fs.write_atomic(seg_path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote_seg {
+        return false
+    }
+
+    let st = idx.stats()
+    let manifest = Manifest {
+        format_version: MANIFEST_FORMAT_VERSION,
+        index_name: name.clone(),
+        generation: gen,
+        searchable_fields: idx.schema_fields.clone(),
+        document_count: st.total_docs,
+        active_document_count: st.active_docs,
+        tombstone_count: st.tombstones,
+        segment_file: seg_name.clone(),
+        segment_bytes: seg_len,
+    }
+    let mpath = manifest_file_path(index_path, name)
+    let wrote_manifest = try {
+        save_manifest_atomic_fs(mpath, manifest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote_manifest {
+        return false
+    }
+
+    if old_seg_opt is .Some(old_path) {
+        if old_path != seg_path {
+            let _ = try {
+                std.sys.Fs.remove(old_path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+    }
+    true
+}
+
+priv fn ensure_loaded(mut state: DaemonState, index_name: str) -> bool needs { std.sys.Fs, std.os.Libc } {
     if state.indexes.contains(index_name) {
         return true
     }
-    let path = index_file_path(state.index_path, index_name)
+    let path_opt = active_segment_path(state.index_path, index_name)
+    let path = match path_opt {
+        .Some(p) => p,
+        .None => { return false }
+    }
     let loaded = load_segment_mmap(index_name, path) catch {
         StorageError.Truncated => { return false }
         StorageError.BadMagic => { return false }
@@ -173,6 +294,24 @@ priv fn ensure_loaded(mut state: DaemonState, index_name: str) -> bool needs { s
         StorageError.Malformed => { return false }
         StorageError.LimitExceeded => { return false }
         std.os.Errno { .. } => { return false }
+    }
+    // Restore generation number from manifest when available
+    let mpath = manifest_file_path(state.index_path, index_name)
+    let gen_opt: Option<u64> = try {
+        let m = load_manifest_fs(mpath)?
+        Option.Some(m.generation)
+    } catch {
+        StorageError.Truncated => Option.None
+        StorageError.BadMagic => Option.None
+        StorageError.UnsupportedVersion => Option.None
+        StorageError.LengthMismatch => Option.None
+        StorageError.ChecksumMismatch => Option.None
+        StorageError.Malformed => Option.None
+        StorageError.LimitExceeded => Option.None
+        std.sys.IoError { .. } => Option.None
+    }
+    if gen_opt is .Some(g) {
+        loaded.generation = g
     }
     state.indexes.insert(index_name.clone(), move loaded)
     true
@@ -212,7 +351,7 @@ priv fn dispatch_request(mut state: DaemonState, body: [u8]) -> std.bytes.Bytes 
             .None => {
                 let d = std.bytes.Bytes.new()
                 d.push_str("{\"index_count\":")
-                out_push_u64(mut d, state.indexes.len())
+                d.push_u64(state.indexes.len())
                 d.push_byte('}')
                 return json_ok_raw(d.view_of())
             }
@@ -258,13 +397,22 @@ priv fn dispatch_request(mut state: DaemonState, body: [u8]) -> std.bytes.Bytes 
     }
 
     if op == "drop_index" {
+        let seg_opt = active_segment_path(state.index_path, name)
         let _ = state.indexes.remove(name)
-        std.os.unlink_quiet(index_file_path(state.index_path, name))
+        std.os.unlink_quiet(manifest_file_path(state.index_path, name))
+        std.os.unlink_quiet(legacy_segment_path(state.index_path, name))
+        if seg_opt is .Some(seg_path) {
+            std.os.unlink_quiet(seg_path)
+        }
         return json_ok_raw(b"{\"dropped\":true}")
     }
 
     if op == "verify" {
-        let path = index_file_path(state.index_path, name)
+        let path_opt = active_segment_path(state.index_path, name)
+        let path = match path_opt {
+            .Some(p) => p,
+            .None => { return json_error("INDEX_NOT_FOUND", "Index file not found.") }
+        }
         let res = verify_segment_mmap(path) catch {
             StorageError.Truncated => { return json_error("CORRUPT_INDEX", "Segment file is truncated.") }
             StorageError.BadMagic => { return json_error("CORRUPT_INDEX", "Invalid segment magic header.") }
@@ -304,29 +452,15 @@ priv fn dispatch_request(mut state: DaemonState, body: [u8]) -> std.bytes.Bytes 
         if !state.indexes.contains(name) {
             return json_error("INDEX_NOT_FOUND", "Index not found.")
         }
-        let idx_opt = state.indexes.remove(name)
-        let idx = match idx_opt {
+        let idx = match state.indexes.remove(name) {
             .Some(i) => i,
             .None => { return json_error("INDEX_NOT_FOUND", "Index not found.") }
         }
         let gen = idx.commit()
-        let path = index_file_path(state.index_path, name)
-        let saved = try {
-            save_segment_atomic_fs(path, idx)?
-            true
-        } catch {
-            StorageError.Truncated => false
-            StorageError.BadMagic => false
-            StorageError.UnsupportedVersion => false
-            StorageError.LengthMismatch => false
-            StorageError.ChecksumMismatch => false
-            StorageError.Malformed => false
-            StorageError.LimitExceeded => false
-            std.sys.IoError { .. } => false
-        }
+        let saved = persist_generation(state.index_path, name, idx, gen)
         state.indexes.insert(name.clone(), move idx)
         if !saved {
-            return json_error("INTERNAL_ERROR", "Failed to persist index segment.")
+            return json_error("INTERNAL_ERROR", "Failed to persist index generation.")
         }
         let d = std.bytes.Bytes.new()
         d.push_str("{\"generation\":")
@@ -339,30 +473,16 @@ priv fn dispatch_request(mut state: DaemonState, body: [u8]) -> std.bytes.Bytes 
         if !ensure_loaded(mut state, name) {
             return json_error("INDEX_NOT_FOUND", "Index not found.")
         }
-        let idx_opt = state.indexes.remove(name)
-        let idx = match idx_opt {
+        let idx = match state.indexes.remove(name) {
             .Some(i) => i,
             .None => { return json_error("INDEX_NOT_FOUND", "Index not found.") }
         }
         idx.compact()
         let st = idx.stats()
-        let path = index_file_path(state.index_path, name)
-        let saved = try {
-            save_segment_atomic_fs(path, idx)?
-            true
-        } catch {
-            StorageError.Truncated => false
-            StorageError.BadMagic => false
-            StorageError.UnsupportedVersion => false
-            StorageError.LengthMismatch => false
-            StorageError.ChecksumMismatch => false
-            StorageError.Malformed => false
-            StorageError.LimitExceeded => false
-            std.sys.IoError { .. } => false
-        }
+        let saved = persist_generation(state.index_path, name, idx, st.generation)
         state.indexes.insert(name.clone(), move idx)
         if !saved {
-            return json_error("INTERNAL_ERROR", "Failed to persist compacted segment.")
+            return json_error("INTERNAL_ERROR", "Failed to persist compacted generation.")
         }
         let d = std.bytes.Bytes.new()
         d.push_str("{\"compacted\":true,\"active_docs\":")
@@ -384,7 +504,10 @@ priv fn dispatch_request(mut state: DaemonState, body: [u8]) -> std.bytes.Bytes 
     json_error("UNKNOWN_OP", "Unsupported engine operation.")
 }
 
-priv fn handle_index_batch(mut state: DaemonState, name: str, payload: std.json.Cursor) -> std.bytes.Bytes needs { std.os.Libc } {
+priv fn handle_index_batch(mut state: DaemonState, name: str, payload: std.json.Cursor) -> std.bytes.Bytes needs { std.sys.Fs, std.os.Libc } {
+    if !state.indexes.contains(name) && state.indexes.len() >= MAX_INDEXES {
+        return json_error("PAYLOAD_TOO_LARGE", "Maximum number of indexes reached.")
+    }
     let docs_cur = payload.field("documents") catch {
         std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Missing documents array.") }
     }
@@ -396,6 +519,10 @@ priv fn handle_index_batch(mut state: DaemonState, name: str, payload: std.json.
 
     let count: u64 = 0
     loop {
+        if count >= MAX_BATCH_DOCS {
+            state.indexes.insert(name.clone(), move idx)
+            return json_error("PAYLOAD_TOO_LARGE", "Batch exceeded maximum document count.")
+        }
         let elem_opt = docs_cur.next_elem() catch {
             std.json.Bad { .. } => {
                 state.indexes.insert(name.clone(), move idx)
@@ -422,6 +549,7 @@ priv fn handle_index_batch(mut state: DaemonState, name: str, payload: std.json.
             }
         }
         let fields_map: Map<str, str> = Map.new()
+        let field_count: u64 = 0
         if fields_opt is .Some(fc) {
             let cur = fc
             loop {
@@ -435,14 +563,23 @@ priv fn handle_index_batch(mut state: DaemonState, name: str, payload: std.json.
                     .Some(m) => m,
                     .None => { break }
                 }
+                if field_count >= MAX_FIELDS_PER_DOC {
+                    state.indexes.insert(name.clone(), move idx)
+                    return json_error("PAYLOAD_TOO_LARGE", "Document exceeded maximum field count.")
+                }
                 let k = std.text.from_utf8_slice(member.key_raw) catch {
                     std.Malformed { .. } => { continue }
                 }
                 let v = member.value.as_str() catch {
                     std.json.Bad { .. } => { continue }
                 }
+                if v.len() > MAX_FIELD_VALUE_BYTES {
+                    state.indexes.insert(name.clone(), move idx)
+                    return json_error("PAYLOAD_TOO_LARGE", "Field value exceeded maximum byte length.")
+                }
                 ensure_schema_field(mut idx, k)
                 fields_map.insert(move k, move v)
+                field_count += 1
             }
         }
         let _ = idx.upsert(ext_id, fields_map)
@@ -457,7 +594,7 @@ priv fn handle_index_batch(mut state: DaemonState, name: str, payload: std.json.
     json_ok_raw(d.view_of())
 }
 
-priv fn handle_delete_batch(mut state: DaemonState, name: str, payload: std.json.Cursor) -> std.bytes.Bytes needs { std.os.Libc } {
+priv fn handle_delete_batch(mut state: DaemonState, name: str, payload: std.json.Cursor) -> std.bytes.Bytes needs { std.sys.Fs, std.os.Libc } {
     let ids_cur = payload.field("ids") catch {
         std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Missing ids array.") }
     }
@@ -469,7 +606,12 @@ priv fn handle_delete_batch(mut state: DaemonState, name: str, payload: std.json
         .None => { return json_ok_raw(b"{\"deleted\":0}") }
     }
     let deleted: u64 = 0
+    let seen: u64 = 0
     loop {
+        if seen >= MAX_BATCH_DELETE_IDS {
+            state.indexes.insert(name.clone(), move idx)
+            return json_error("PAYLOAD_TOO_LARGE", "Delete batch exceeded maximum ID count.")
+        }
         let elem_opt = ids_cur.next_elem() catch {
             std.json.Bad { .. } => {
                 state.indexes.insert(name.clone(), move idx)
@@ -486,6 +628,7 @@ priv fn handle_delete_batch(mut state: DaemonState, name: str, payload: std.json
         if idx.delete(ext_id) {
             deleted += 1
         }
+        seen += 1
     }
     state.indexes.insert(name.clone(), move idx)
     let d = std.bytes.Bytes.new()
@@ -495,12 +638,15 @@ priv fn handle_delete_batch(mut state: DaemonState, name: str, payload: std.json
     json_ok_raw(d.view_of())
 }
 
-priv fn handle_search(mut state: DaemonState, name: str, payload: std.json.Cursor) -> std.bytes.Bytes needs { std.os.Libc } {
+priv fn handle_search(mut state: DaemonState, name: str, payload: std.json.Cursor) -> std.bytes.Bytes needs { std.sys.Fs, std.os.Libc } {
     if !ensure_loaded(mut state, name) {
         return json_error("INDEX_NOT_FOUND", "Index not found.")
     }
     let query = payload.str_or("query", "") catch {
         std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Invalid query string.") }
+    }
+    if query.len() > MAX_QUERY_BYTES {
+        return json_error("PAYLOAD_TOO_LARGE", "Query exceeded maximum length.")
     }
     let mode_str = payload.str_or("mode", "contains") catch {
         std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Invalid search mode.") }
@@ -509,8 +655,11 @@ priv fn handle_search(mut state: DaemonState, name: str, payload: std.json.Curso
         .Some(m) => m,
         .None => { return json_error("BAD_REQUEST", "Unsupported search mode.") }
     }
-    let limit = payload.u64_or("limit", 5000) catch {
+    let raw_limit = payload.u64_or("limit", 5000) catch {
         std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Invalid limit.") }
+    }
+    if raw_limit > MAX_CANDIDATE_LIMIT {
+        return json_error("CANDIDATE_LIMIT_EXCEEDED", "Requested limit exceeded maximum allowed candidates.")
     }
     let fields: Vec<str> = []
     let fields_opt = payload.opt_field("fields") catch {
@@ -529,6 +678,9 @@ priv fn handle_search(mut state: DaemonState, name: str, payload: std.json.Curso
             let fname = elem.as_str() catch {
                 std.json.Bad { .. } => { continue }
             }
+            if fields.len() >= MAX_FIELDS_PER_DOC {
+                break
+            }
             fields.push(move fname)
         }
     }
@@ -540,7 +692,7 @@ priv fn handle_search(mut state: DaemonState, name: str, payload: std.json.Curso
             query: query,
             mode: mode,
             fields: fields,
-            limit: if limit == 0 { 1 } else { limit },
+            limit: if raw_limit == 0 { 1 } else { raw_limit },
         }),
         .None => { return json_error("INDEX_NOT_FOUND", "Index not found.") }
     }
@@ -581,8 +733,4 @@ priv fn ensure_schema_field(mut idx: SearchIndex, field: str) {
         i += 1
     }
     idx.schema_fields.push(field.clone())
-}
-
-priv fn out_push_u64(mut b: std.bytes.Bytes, x: u64) {
-    b.push_u64(x)
 }

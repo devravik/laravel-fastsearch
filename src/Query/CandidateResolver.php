@@ -9,24 +9,16 @@ use DevRavik\FastSearch\Exceptions\CandidateLimitExceededException;
 use DevRavik\FastSearch\Exceptions\EngineUnavailableException;
 use DevRavik\FastSearch\Exceptions\FastSearchException;
 
-final class CandidateResolver
+final readonly class CandidateResolver
 {
-    private EngineInterface $engine;
-
-    private QueryPlanner $planner;
-
-    /** @var array<string, mixed> */
-    private array $config;
-
     /**
      * @param  array<string, mixed>  $config
      */
-    public function __construct(EngineInterface $engine, QueryPlanner $planner, array $config = [])
-    {
-        $this->engine = $engine;
-        $this->planner = $planner;
-        $this->config = $config;
-    }
+    public function __construct(
+        private EngineInterface $engine,
+        private QueryPlanner $planner,
+        private array $config = []
+    ) {}
 
     /**
      * @param  array<int, string>  $columns

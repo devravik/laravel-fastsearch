@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace DevRavik\FastSearch\Query;
 
-final class QueryPlanner
+final readonly class QueryPlanner
 {
     public const STRATEGY_NATIVE = 'native';
 
@@ -12,16 +12,12 @@ final class QueryPlanner
 
     public const SUPPORTED_MODES = ['exact', 'prefix', 'contains', 'tokens'];
 
-    /** @var array<string, mixed> */
-    private array $config;
-
     /**
      * @param  array<string, mixed>  $config
      */
-    public function __construct(array $config = [])
-    {
-        $this->config = $config;
-    }
+    public function __construct(
+        private array $config = []
+    ) {}
 
     /**
      * @param  array<int, string>  $columns

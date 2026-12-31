@@ -14,29 +14,17 @@ use Illuminate\Database\Eloquent\Model;
  * Processes pending outbox changes idempotently by re-reading authoritative
  * records from SQL before updating the native index (ADR-004, ADR-005).
  */
-final class SyncWorker
+final readonly class SyncWorker
 {
-    private ChangeRepository $changes;
-
-    private EngineInterface $engine;
-
-    private ModelRegistry $registry;
-
-    private DocumentMapper $mapper;
-
     private int $maxAttempts;
 
     public function __construct(
-        ChangeRepository $changes,
-        EngineInterface $engine,
-        ModelRegistry $registry,
-        DocumentMapper $mapper,
+        private ChangeRepository $changes,
+        private EngineInterface $engine,
+        private ModelRegistry $registry,
+        private DocumentMapper $mapper,
         int $maxAttempts = 5
     ) {
-        $this->changes = $changes;
-        $this->engine = $engine;
-        $this->registry = $registry;
-        $this->mapper = $mapper;
         $this->maxAttempts = max(1, $maxAttempts);
     }
 

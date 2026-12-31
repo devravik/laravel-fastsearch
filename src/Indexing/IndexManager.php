@@ -6,23 +6,13 @@ namespace DevRavik\FastSearch\Indexing;
 
 use DevRavik\FastSearch\Contracts\EngineInterface;
 
-final class IndexManager
+final readonly class IndexManager
 {
-    private EngineInterface $engine;
-
-    private ModelRegistry $registry;
-
-    private IndexBuilder $builder;
-
     public function __construct(
-        EngineInterface $engine,
-        ModelRegistry $registry,
-        IndexBuilder $builder
-    ) {
-        $this->engine = $engine;
-        $this->registry = $registry;
-        $this->builder = $builder;
-    }
+        private EngineInterface $engine,
+        private ModelRegistry $registry,
+        private IndexBuilder $builder
+    ) {}
 
     public function build(string $modelOrIndex, ?callable $onBatch = null): int
     {

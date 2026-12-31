@@ -7,6 +7,7 @@ namespace DevRavik\FastSearch\Tests\Integration;
 use DevRavik\FastSearch\Connections\SocketConnection;
 use DevRavik\FastSearch\Engines\SocketEngine;
 use DevRavik\FastSearch\Exceptions\CandidateLimitExceededException;
+use DevRavik\FastSearch\Exceptions\FastSearchException;
 use PHPUnit\Framework\TestCase;
 
 final class NativeDaemonTest extends TestCase
@@ -76,11 +77,27 @@ final class NativeDaemonTest extends TestCase
         $commit = $engine->commit('products');
         $this->assertSame(1, $commit['generation']);
 
+        $manifestPath = $this->indexPath.'/products.manifest.json';
+        $this->assertFileExists($manifestPath);
+        $manifest = json_decode((string) file_get_contents($manifestPath), true);
+        $this->assertSame(1, $manifest['format_version']);
+        $this->assertSame(1, $manifest['generation']);
+        $this->assertSame(4, $manifest['active_document_count']);
+        $this->assertSame('products.gen-1.fss', $manifest['segment_file']);
+        $this->assertFileExists($this->indexPath.'/products.gen-1.fss');
+
         $verified = $engine->verify('products');
         $this->assertTrue($verified['valid']);
         $this->assertSame(4, $verified['doc_count']);
 
-        // 4. Search modes + UTF-8 + trigram false-positive elimination + truncation
+        // 4. Search modes + UTF-8 + trigram false-positive elimination + truncation + query limit
+        try {
+            $engine->search('products', str_repeat('a', 1100), 'contains', ['name'], 50);
+            $this->fail('Expected exception for oversized query.');
+        } catch (FastSearchException $e) {
+            $this->assertStringContainsString('PAYLOAD_TOO_LARGE', $e->getMessage());
+        }
+
         $contains = $engine->search('products', 'iphone', 'contains', ['name', 'description', 'sku'], 50);
         $this->assertSame(['101'], $contains['ids']);
         $this->assertFalse($contains['truncated']);
@@ -107,14 +124,17 @@ final class NativeDaemonTest extends TestCase
             $this->assertStringContainsString('limit', strtolower($e->getMessage()));
         }
 
-        // 5. Delete + compact
+        // 5. Delete + compact (publishes generation 2 and removes obsolete gen-1 segment)
         $del = $engine->deleteBatch('products', ['103']);
         $this->assertSame(1, $del['deleted']);
         $compact = $engine->compact('products');
         $this->assertTrue($compact['compacted']);
         $this->assertSame(3, $compact['active_docs']);
+        $this->assertSame(2, $compact['generation']);
+        $this->assertFileExists($this->indexPath.'/products.gen-2.fss');
+        $this->assertFileDoesNotExist($this->indexPath.'/products.gen-1.fss');
 
-        // 6. Restart daemon and confirm persistence via mmap_ro
+        // 6. Restart daemon and confirm persistence via manifest.json + mmap_ro
         $this->sendShutdown();
         $this->stopDaemon();
         $this->startDaemon($binary);
@@ -123,14 +143,16 @@ final class NativeDaemonTest extends TestCase
         $stats = $reloaded->stats('products');
         $this->assertSame(3, $stats['active_docs']);
         $this->assertSame(0, $stats['tombstones']);
+        $this->assertSame(2, $stats['generation']);
 
         $afterRestart = $reloaded->search('products', 'iphone', 'contains', ['name'], 50);
         $this->assertSame(['101'], $afterRestart['ids']);
 
-        // 7. Drop index
+        // 7. Drop index removes manifest and active segment
         $dropped = $reloaded->dropIndex('products');
         $this->assertTrue($dropped['dropped']);
-        $this->assertFileDoesNotExist($this->indexPath.'/products.fss');
+        $this->assertFileDoesNotExist($this->indexPath.'/products.manifest.json');
+        $this->assertFileDoesNotExist($this->indexPath.'/products.gen-2.fss');
 
         $this->sendShutdown();
     }

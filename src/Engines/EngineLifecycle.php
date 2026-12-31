@@ -1,0 +1,200 @@
+<?php
+
+declare(strict_types=1);
+
+namespace DevRavik\FastSearch\Engines;
+
+use DevRavik\FastSearch\Connections\SocketConnection;
+use DevRavik\FastSearch\Exceptions\EngineUnavailableException;
+use DevRavik\FastSearch\Exceptions\FastSearchException;
+
+/**
+ * Manages the local FastSearch daemon process, PID file, and socket hygiene.
+ */
+final class EngineLifecycle
+{
+    private string $binaryPath;
+
+    private string $socketPath;
+
+    private string $indexPath;
+
+    private string $pidFile;
+
+    private string $logFile;
+
+    private int $timeoutMs;
+
+    public function __construct(
+        string $binaryPath,
+        string $socketPath,
+        string $indexPath,
+        ?string $pidFile = null,
+        ?string $logFile = null,
+        int $timeoutMs = 100
+    ) {
+        $this->binaryPath = $binaryPath;
+        $this->socketPath = $socketPath;
+        $this->indexPath = $indexPath;
+        $baseDir = dirname($socketPath);
+        $this->pidFile = $pidFile ?? $baseDir.'/fastsearchd.pid';
+        $this->logFile = $logFile ?? dirname($baseDir).'/logs/engine.log';
+        $this->timeoutMs = max(1, $timeoutMs);
+    }
+
+    public function getBinaryPath(): string
+    {
+        return $this->binaryPath;
+    }
+
+    public function getSocketPath(): string
+    {
+        return $this->socketPath;
+    }
+
+    public function getPidFile(): string
+    {
+        return $this->pidFile;
+    }
+
+    public function isBinaryInstalled(): bool
+    {
+        return $this->binaryPath !== '' && is_file($this->binaryPath) && is_executable($this->binaryPath);
+    }
+
+    public function isRunning(): bool
+    {
+        $engine = new SocketEngine(new SocketConnection($this->socketPath, $this->timeoutMs));
+
+        return $engine->isAvailable();
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function health(): array
+    {
+        $engine = new SocketEngine(new SocketConnection($this->socketPath, $this->timeoutMs));
+
+        try {
+            $ping = $engine->ping();
+
+            return [
+                'running' => true,
+                'socket' => $this->socketPath,
+                'binary_installed' => $this->isBinaryInstalled(),
+                'protocol_version' => $ping['protocol_version'] ?? null,
+                'engine_version' => $ping['engine_version'] ?? null,
+                'pid' => $this->readPid(),
+            ];
+        } catch (FastSearchException $e) {
+            return [
+                'running' => false,
+                'socket' => $this->socketPath,
+                'binary_installed' => $this->isBinaryInstalled(),
+                'pid' => $this->readPid(),
+                'error' => $e->getMessage(),
+            ];
+        }
+    }
+
+    public function removeStaleSocket(): bool
+    {
+        if (! file_exists($this->socketPath)) {
+            return false;
+        }
+
+        if ($this->isRunning()) {
+            return false;
+        }
+
+        return @unlink($this->socketPath);
+    }
+
+    public function ensureDirectories(): void
+    {
+        $dirs = [
+            dirname($this->socketPath),
+            $this->indexPath,
+            dirname($this->pidFile),
+            dirname($this->logFile),
+        ];
+
+        foreach ($dirs as $dir) {
+            if (! is_dir($dir)) {
+                @mkdir($dir, 0700, true);
+            }
+        }
+    }
+
+    public function start(): void
+    {
+        if ($this->isRunning()) {
+            return;
+        }
+
+        if (! $this->isBinaryInstalled()) {
+            throw new EngineUnavailableException('FastSearch native engine binary is not installed or not executable.');
+        }
+
+        $this->ensureDirectories();
+        $this->removeStaleSocket();
+
+        $command = sprintf(
+            'nohup %s --socket %s --index-path %s >> %s 2>&1 & echo $!',
+            escapeshellarg($this->binaryPath),
+            escapeshellarg($this->socketPath),
+            escapeshellarg($this->indexPath),
+            escapeshellarg($this->logFile)
+        );
+
+        $output = [];
+        $exitCode = 0;
+        exec($command, $output, $exitCode);
+
+        if ($exitCode !== 0 || $output === []) {
+            throw new EngineUnavailableException('Failed to start FastSearch native engine process.');
+        }
+
+        $pid = (int) trim((string) end($output));
+        if ($pid > 0) {
+            @file_put_contents($this->pidFile, (string) $pid, LOCK_EX);
+            @chmod($this->pidFile, 0600);
+        }
+    }
+
+    public function stop(): bool
+    {
+        $pid = $this->readPid();
+        $stopped = false;
+
+        if ($pid !== null && function_exists('posix_kill')) {
+            $stopped = @posix_kill($pid, 15);
+            if ($stopped) {
+                @unlink($this->pidFile);
+            }
+        }
+
+        if (! $this->isRunning() && file_exists($this->socketPath)) {
+            @unlink($this->socketPath);
+        }
+
+        return $stopped;
+    }
+
+    public function readPid(): ?int
+    {
+        if (! is_file($this->pidFile)) {
+            return null;
+        }
+
+        $raw = @file_get_contents($this->pidFile);
+        if (! is_string($raw)) {
+            return null;
+        }
+
+        $pid = (int) trim($raw);
+
+        return $pid > 0 ? $pid : null;
+    }
+}

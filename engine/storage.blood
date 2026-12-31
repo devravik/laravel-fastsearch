@@ -1,0 +1,348 @@
+namespace fastsearch_engine
+
+pub const SEGMENT_FORMAT_VERSION: u16 = 1
+pub const SEGMENT_HEADER_BYTES: u64 = 24
+pub const SEGMENT_TRAILER_BYTES: u64 = 4
+pub const MAX_SEGMENT_DOCS: u64 = 10000000
+pub const MAX_SEGMENT_FIELDS: u64 = 256
+pub const MAX_SEGMENT_TERMS: u64 = 5000000
+pub const MAX_SEGMENT_POSTINGS: u64 = 10000000
+
+@derive(Copy, Eq, Show)
+pub enum StorageError {
+    Truncated,
+    BadMagic,
+    UnsupportedVersion,
+    LengthMismatch,
+    ChecksumMismatch,
+    Malformed,
+    LimitExceeded,
+}
+
+pub fn encode_segment_bundle(index: SearchIndex) -> Vec<u8> fails { std.Malformed } {
+    let payload = std.bytes.Bytes.new()
+
+    // 1. Schema fields
+    payload.push_u32_le(index.schema_fields.len().to_u32())
+    let si: u64 = 0
+    while si < index.schema_fields.len() {
+        push_str_u16(mut payload, index.schema_fields[si])?
+        si += 1
+    }
+
+    // 2. Documents
+    payload.push_u32_le(index.docs.len().to_u32())
+    let di: u64 = 0
+    while di < index.docs.len() {
+        let dv = index.docs.get_view(di)
+        if dv is .Some(d) {
+            payload.push_u64_le(d.internal_id)
+            push_str_u16(mut payload, d.external_id)?
+            payload.push_byte(if d.deleted { 1 } else { 0 })
+            let fkeys = d.fields.keys_view()
+            payload.push_u16_le(fkeys.len().to_u16())
+            let fi: u64 = 0
+            while fi < fkeys.len() {
+                let fk = fkeys[fi]
+                let fidx = find_field_index(index.schema_fields, fk)?
+                payload.push_u16_le(fidx.to_u16())
+                let fv = d.fields.lookup(fk) ?? ""
+                push_str_u32(mut payload, fv)?
+                fi += 1
+            }
+        }
+        di += 1
+    }
+
+    // 3. Sorted terms dictionary + delta-varint posting lists
+    let term_keys = sorted_keys(index.terms.keys_view())
+    payload.push_u32_le(term_keys.len().to_u32())
+    let ti: u64 = 0
+    while ti < term_keys.len() {
+        let tk = term_keys[ti]
+        push_str_u16(mut payload, tk)?
+        let list = index.terms.lookup(tk) ?? []
+        let enc = std.bytes.Bytes.new()
+        encode_postings(list, mut enc)?
+        payload.push_u32_le(enc.len().to_u32())
+        payload.push_bytes(enc.view_of())
+        ti += 1
+    }
+
+    // 4. Sorted trigram dictionary + delta-varint posting lists
+    let tri_keys = sorted_keys(index.trigrams.keys_view())
+    payload.push_u32_le(tri_keys.len().to_u32())
+    let gi: u64 = 0
+    while gi < tri_keys.len() {
+        let gk = tri_keys[gi]
+        push_str_u16(mut payload, gk)?
+        let list = index.trigrams.lookup(gk) ?? []
+        let enc = std.bytes.Bytes.new()
+        encode_postings(list, mut enc)?
+        payload.push_u32_le(enc.len().to_u32())
+        payload.push_bytes(enc.view_of())
+        gi += 1
+    }
+
+    // 5. Tombstones
+    let tomb_count = index.tombstones.len()
+    payload.push_u32_le(tomb_count.to_u32())
+    if tomb_count > 0 {
+        let tomb_enc = std.bytes.Bytes.new()
+        encode_postings(index.tombstones, mut tomb_enc)?
+        payload.push_u32_le(tomb_enc.len().to_u32())
+        payload.push_bytes(tomb_enc.view_of())
+    }
+
+    // Envelope: 24B header + payload + 4B CRC32C trailer
+    let payload_len = payload.len()
+    let frame = std.bytes.Bytes.with_capacity(SEGMENT_HEADER_BYTES + payload_len + SEGMENT_TRAILER_BYTES)
+    frame.push_bytes(b"FSS1")
+    frame.push_u16_le(SEGMENT_FORMAT_VERSION)
+    frame.push_u16_le(0)
+    frame.push_u64_le(index.docs.len())
+    frame.push_u64_le(payload_len)
+    frame.push_bytes(payload.view_of())
+    let crc = std.hash.crc32c(frame.view_of())
+    frame.push_u32_le(crc)
+    std.bytes.Bytes.into_vec(move frame)
+}
+
+pub fn verify_segment_bundle(data: [u8]) -> (u64, u64) fails { StorageError } {
+    if data.len() < SEGMENT_HEADER_BYTES + SEGMENT_TRAILER_BYTES {
+        fail StorageError.Truncated
+    }
+    if data[0] != 'F' || data[1] != 'S' || data[2] != 'S' || data[3] != '1' {
+        fail StorageError.BadMagic
+    }
+    let r = std.bytes.Reader.new(data)
+    let _ = r.skip(4) ?? fail StorageError.Truncated
+    let version = r.u16_le() ?? fail StorageError.Truncated
+    if version != SEGMENT_FORMAT_VERSION {
+        fail StorageError.UnsupportedVersion
+    }
+    let _flags = r.u16_le() ?? fail StorageError.Truncated
+    let doc_count = r.u64_le() ?? fail StorageError.Truncated
+    let payload_len = r.u64_le() ?? fail StorageError.Truncated
+    if doc_count > MAX_SEGMENT_DOCS {
+        fail StorageError.LimitExceeded
+    }
+    let expected_min = SEGMENT_HEADER_BYTES + SEGMENT_TRAILER_BYTES
+    if payload_len > data.len() - expected_min {
+        fail StorageError.LengthMismatch
+    }
+    if payload_len != data.len() - expected_min {
+        fail StorageError.LengthMismatch
+    }
+    let body_end = SEGMENT_HEADER_BYTES + payload_len
+    let expected_crc = std.hash.crc32c(data[0..body_end])
+    let cr = std.bytes.Reader.new(data[body_end..data.len()])
+    let actual_crc = cr.u32_le() ?? fail StorageError.Truncated
+    if actual_crc != expected_crc {
+        fail StorageError.ChecksumMismatch
+    }
+    (doc_count, payload_len)
+}
+
+pub fn decode_segment_bundle(name: str, data: [u8]) -> SearchIndex fails { StorageError } {
+    let (header_doc_count, payload_len) = verify_segment_bundle(data)?
+    let payload = data[SEGMENT_HEADER_BYTES..SEGMENT_HEADER_BYTES + payload_len]
+    let r = std.bytes.Reader.new(payload)
+
+    // 1. Schema fields
+    let schema_count = (r.u32_le() ?? fail StorageError.Malformed).to_u64()
+    if schema_count > MAX_SEGMENT_FIELDS {
+        fail StorageError.LimitExceeded
+    }
+    let schema_fields: Vec<str> = Vec.with_capacity(schema_count)
+    let si: u64 = 0
+    while si < schema_count {
+        let field = read_str_u16(mut r)?
+        schema_fields.push(move field)
+        si += 1
+    }
+
+    // 2. Documents
+    let doc_count = (r.u32_le() ?? fail StorageError.Malformed).to_u64()
+    if doc_count != header_doc_count || doc_count > MAX_SEGMENT_DOCS {
+        fail StorageError.Malformed
+    }
+    let docs: Vec<DocumentRecord> = Vec.with_capacity(doc_count)
+    let ext_map: Map<str, u64> = Map.new()
+    let max_internal: u64 = 0
+    let prev_internal: u64 = 0
+    let di: u64 = 0
+    while di < doc_count {
+        let internal_id = r.u64_le() ?? fail StorageError.Malformed
+        if di > 0 && internal_id <= prev_internal {
+            fail StorageError.Malformed
+        }
+        prev_internal = internal_id
+        if internal_id > max_internal {
+            max_internal = internal_id
+        }
+        let external_id = read_str_u16(mut r)?
+        let del_byte = r.u8() ?? fail StorageError.Malformed
+        if del_byte > 1 {
+            fail StorageError.Malformed
+        }
+        let deleted = del_byte == 1
+        let fcount = (r.u16_le() ?? fail StorageError.Malformed).to_u64()
+        if fcount > MAX_SEGMENT_FIELDS {
+            fail StorageError.LimitExceeded
+        }
+        let fields: Map<str, str> = Map.new()
+        let fi: u64 = 0
+        while fi < fcount {
+            let fidx = (r.u16_le() ?? fail StorageError.Malformed).to_u64()
+            if fidx >= schema_fields.len() {
+                fail StorageError.Malformed
+            }
+            let fval = read_str_u32(mut r)?
+            fields.insert(schema_fields[fidx].clone(), move fval)
+            fi += 1
+        }
+        if !deleted {
+            ext_map.insert(external_id.clone(), internal_id)
+        }
+        docs.push(DocumentRecord {
+            internal_id: internal_id,
+            external_id: external_id,
+            deleted: deleted,
+            fields: fields,
+        })
+        di += 1
+    }
+
+    // 3. Terms
+    let term_count = (r.u32_le() ?? fail StorageError.Malformed).to_u64()
+    if term_count > MAX_SEGMENT_TERMS {
+        fail StorageError.LimitExceeded
+    }
+    let terms: Map<str, Vec<u64>> = Map.new()
+    let ti: u64 = 0
+    while ti < term_count {
+        let term = read_str_u16(mut r)?
+        let plen = (r.u32_le() ?? fail StorageError.Malformed).to_u64()
+        let pbytes = r.take(plen) ?? fail StorageError.Malformed
+        let ids = decode_postings(pbytes, MAX_SEGMENT_POSTINGS) catch {
+            std.Malformed { .. } => { fail StorageError.Malformed }
+        }
+        terms.insert(move term, move ids)
+        ti += 1
+    }
+
+    // 4. Trigrams
+    let tri_count = (r.u32_le() ?? fail StorageError.Malformed).to_u64()
+    if tri_count > MAX_SEGMENT_TERMS {
+        fail StorageError.LimitExceeded
+    }
+    let trigrams: Map<str, Vec<u64>> = Map.new()
+    let gi: u64 = 0
+    while gi < tri_count {
+        let tri = read_str_u16(mut r)?
+        let plen = (r.u32_le() ?? fail StorageError.Malformed).to_u64()
+        let pbytes = r.take(plen) ?? fail StorageError.Malformed
+        let ids = decode_postings(pbytes, MAX_SEGMENT_POSTINGS) catch {
+            std.Malformed { .. } => { fail StorageError.Malformed }
+        }
+        trigrams.insert(move tri, move ids)
+        gi += 1
+    }
+
+    // 5. Tombstones
+    let tomb_count = (r.u32_le() ?? fail StorageError.Malformed).to_u64()
+    let tombstones: Vec<u64> = []
+    if tomb_count > 0 {
+        let tlen = (r.u32_le() ?? fail StorageError.Malformed).to_u64()
+        let tbytes = r.take(tlen) ?? fail StorageError.Malformed
+        tombstones = decode_postings(tbytes, MAX_SEGMENT_DOCS) catch {
+            std.Malformed { .. } => { fail StorageError.Malformed }
+        }
+        if tombstones.len() != tomb_count {
+            fail StorageError.Malformed
+        }
+    }
+
+    if r.remaining() != 0 {
+        fail StorageError.Malformed
+    }
+
+    SearchIndex {
+        name: name.clone(),
+        schema_fields: schema_fields,
+        next_internal_id: max_internal + 1,
+        generation: 1,
+        docs: docs,
+        external_to_internal: ext_map,
+        tombstones: tombstones,
+        terms: terms,
+        trigrams: trigrams,
+    }
+}
+
+pub fn save_segment_fs(path: str, index: SearchIndex) needs { std.sys.Fs } fails { StorageError, std.sys.IoError } {
+    let bytes = encode_segment_bundle(index) catch {
+        std.Malformed { .. } => { fail StorageError.Malformed }
+    }
+    std.sys.Fs.write(path, bytes)?
+}
+
+pub fn load_segment_fs(name: str, path: str) -> SearchIndex needs { std.sys.Fs } fails { StorageError, std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    decode_segment_bundle(name, bytes)?
+}
+
+priv fn push_str_u16(mut out: std.bytes.Bytes, s: str) fails { std.Malformed } {
+    if s.len() > 65535 {
+        fail std.Malformed { at: s.len() }
+    }
+    out.push_u16_le(s.len().to_u16())
+    out.push_str(s)
+}
+
+priv fn push_str_u32(mut out: std.bytes.Bytes, s: str) fails { std.Malformed } {
+    if s.len() > 4294967295 {
+        fail std.Malformed { at: s.len() }
+    }
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+priv fn read_str_u16(mut r: std.bytes.Reader) -> str fails { StorageError } {
+    let len = (r.u16_le() ?? fail StorageError.Malformed).to_u64()
+    let raw = r.take(len) ?? fail StorageError.Malformed
+    std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => { fail StorageError.Malformed }
+    }
+}
+
+priv fn read_str_u32(mut r: std.bytes.Reader) -> str fails { StorageError } {
+    let len = (r.u32_le() ?? fail StorageError.Malformed).to_u64()
+    let raw = r.take(len) ?? fail StorageError.Malformed
+    std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => { fail StorageError.Malformed }
+    }
+}
+
+priv fn find_field_index(schema: [str], field: str) -> u64 fails { std.Malformed } {
+    let i: u64 = 0
+    while i < schema.len() {
+        if schema[i] == field {
+            return i
+        }
+        i += 1
+    }
+    fail std.Malformed { at: 0 }
+}
+
+priv fn sorted_keys(keys: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < keys.len() {
+        out.push(keys[i].clone())
+        i += 1
+    }
+    out.sort_by { a, b => std.text.cmp(a, b) }
+    out
+}

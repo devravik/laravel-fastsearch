@@ -1,0 +1,436 @@
+namespace fastsearch_engine
+
+test "normalize_text folds case and whitespace" {
+    assert normalize_text("  Apple   iPhone\t16\nPro  ") == "apple iphone 16 pro"
+    assert normalize_text("") == ""
+    assert normalize_text("   \t\r\n  ") == ""
+    assert normalize_text("Café") == "café"
+}
+
+test "tokenize_words splits punctuation and deduplicates" {
+    let toks = tokenize_words("Apple, iPhone-16! apple PRO_Max")
+    assert toks.len() == 5
+    assert toks[0] == "apple"
+    assert toks[1] == "iphone"
+    assert toks[2] == "16"
+    assert toks[3] == "pro"
+    assert toks[4] == "max"
+    assert tokenize_words("...").len() == 0
+}
+
+test "extract_trigrams handles ascii short strings and utf8" {
+    assert extract_trigrams("ip").len() == 0
+    assert extract_trigrams("ab").len() == 0
+    let tris = extract_trigrams("iphone")
+    assert tris.len() == 4
+    assert tris[0] == "iph"
+    assert tris[1] == "pho"
+    assert tris[2] == "hon"
+    assert tris[3] == "one"
+    let dup = extract_trigrams("aaaa")
+    assert dup.len() == 1
+    assert dup[0] == "aaa"
+    let ut = extract_trigrams("café")
+    assert ut.len() == 2
+    assert ut[0] == "caf"
+    assert ut[1] == "afé"
+}
+
+test "posting list sorted set operations" {
+    let a: Vec<u64> = []
+    posting_insert(mut a, 10)
+    posting_insert(mut a, 2)
+    posting_insert(mut a, 10)
+    posting_insert(mut a, 5)
+    assert a.len() == 3
+    assert a[0] == 2
+    assert a[1] == 5
+    assert a[2] == 10
+
+    let b: Vec<u64> = [1, 5, 10, 20]
+    let inter = intersect_sorted(a, b)
+    assert inter.len() == 2
+    assert inter[0] == 5
+    assert inter[1] == 10
+
+    let un = union_sorted(a, b)
+    assert un.len() == 5
+    assert un[0] == 1
+    assert un[4] == 20
+
+    let diff = difference_sorted(un, [5, 20])
+    assert diff.len() == 3
+    assert diff[0] == 1
+    assert diff[1] == 2
+    assert diff[2] == 10
+
+    assert posting_remove(mut a, 5) == true
+    assert posting_remove(mut a, 99) == false
+    assert a.len() == 2
+}
+
+test "postings delta varint round trip and validation" {
+    let ids: Vec<u64> = [0, 1, 15, 1024, 100000, 9999999]
+    let buf = std.bytes.Bytes.new()
+    encode_postings(ids, mut buf)?
+    let decoded = decode_postings(buf.view_of(), 1000)?
+    assert decoded.len() == ids.len()
+    let i: u64 = 0
+    while i < ids.len() {
+        assert decoded[i] == ids[i]
+        i += 1
+    }
+
+    // Empty posting list
+    let empty_buf = std.bytes.Bytes.new()
+    encode_postings([], mut empty_buf)?
+    let empty_dec = decode_postings(empty_buf.view_of(), 10)?
+    assert empty_dec.len() == 0
+
+    // Non-canonical varint (0x80 0x00) must be rejected
+    let non_canon: Vec<u8> = [0x80, 0x00]
+    let rejected = try {
+        let _ = decode_postings(non_canon, 10)?
+        false
+    } catch {
+        std.Malformed { .. } => true
+    }
+    assert rejected == true
+
+    // Truncated varint must be rejected
+    let trunc: Vec<u8> = [0x81]
+    let trunc_rej = try {
+        let _ = decode_postings(trunc, 10)?
+        false
+    } catch {
+        std.Malformed { .. } => true
+    }
+    assert trunc_rej == true
+
+    // Duplicate doc IDs (delta == 0 after first) must be rejected
+    let dup_bytes: Vec<u8> = [2, 5, 0]
+    let dup_rej = try {
+        let _ = decode_postings(dup_bytes, 10)?
+        false
+    } catch {
+        std.Malformed { .. } => true
+    }
+    assert dup_rej == true
+
+    // Trailing garbage byte must be rejected
+    let trailing: Vec<u8> = [1, 7, 99]
+    let trail_rej = try {
+        let _ = decode_postings(trailing, 10)?
+        false
+    } catch {
+        std.Malformed { .. } => true
+    }
+    assert trail_rej == true
+}
+
+priv fn make_doc(name: str, description: str, sku: str) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    m.insert("name", name.clone())
+    m.insert("description", description.clone())
+    m.insert("sku", sku.clone())
+    m
+}
+
+test "SearchIndex exact prefix contains tokens upsert delete compact" {
+    let idx = SearchIndex.new("products", ["name", "description", "sku"])
+    let _ = idx.upsert("101", make_doc("Apple iPhone 16 Pro", "Flagship smartphone", "APL-IP16"))
+    let _ = idx.upsert("102", make_doc("Samsung Galaxy S25", "Android phone", "SAM-S25"))
+    // Has trigrams "iph", "pho", "hon", "one" across separate words — tests verification step!
+    let _ = idx.upsert("103", make_doc("Triphammer", "Microphone test", "TRI-01"))
+    let _ = idx.upsert("104", make_doc("Café Latte Mug", "Ceramic mug", "MUG-01"))
+    let _ = idx.commit()
+
+    // Contains substring matches only true substring, not false trigram union
+    let r_sub = idx.search(SearchRequest {
+        query: "iphone",
+        mode: .Contains,
+        fields: [],
+        limit: 100,
+    })
+    assert r_sub.truncated == false
+    assert r_sub.total_candidates == 1
+    assert r_sub.ids[0] == "101"
+
+    // Short query (< 3 chars) still finds all matching documents
+    let r_short = idx.search(SearchRequest {
+        query: "16",
+        mode: .Contains,
+        fields: ["name"],
+        limit: 100,
+    })
+    assert r_short.truncated == false
+    assert r_short.total_candidates == 1
+    assert r_short.ids[0] == "101"
+
+    // Prefix search
+    let r_pre = idx.search(SearchRequest {
+        query: "sam gal",
+        mode: .Prefix,
+        fields: [],
+        limit: 100,
+    })
+    assert r_pre.truncated == false
+    assert r_pre.total_candidates == 1
+    assert r_pre.ids[0] == "102"
+
+    // Exact field match
+    let r_exact = idx.search(SearchRequest {
+        query: "SAM-S25",
+        mode: .Exact,
+        fields: ["sku"],
+        limit: 100,
+    })
+    assert r_exact.total_candidates == 1
+    assert r_exact.ids[0] == "102"
+
+    // Token intersection
+    let r_tok = idx.search(SearchRequest {
+        query: "pro apple",
+        mode: .Tokens,
+        fields: ["name"],
+        limit: 100,
+    })
+    assert r_tok.total_candidates == 1
+    assert r_tok.ids[0] == "101"
+
+    // UTF-8 substring search
+    let r_utf8 = idx.search(SearchRequest {
+        query: "café",
+        mode: .Contains,
+        fields: ["name"],
+        limit: 100,
+    })
+    assert r_utf8.total_candidates == 1
+    assert r_utf8.ids[0] == "104"
+
+    // Candidate limit returns truncated = true with empty ids (never silent partial set)
+    let r_lim = idx.search(SearchRequest {
+        query: "phone",
+        mode: .Contains,
+        fields: [],
+        limit: 1,
+    })
+    assert r_lim.truncated == true
+    assert r_lim.ids.len() == 0
+
+    // Upsert supersedes old values cleanly
+    let _ = idx.upsert("101", make_doc("Apple MacBook Air", "Laptop", "APL-MBA"))
+    assert idx.search(SearchRequest {
+        query: "iphone",
+        mode: .Contains,
+        fields: [],
+        limit: 100,
+    }).total_candidates == 0
+    assert idx.search(SearchRequest {
+        query: "macbook",
+        mode: .Contains,
+        fields: [],
+        limit: 100,
+    }).total_candidates == 1
+
+    // Delete + compact clears tombstones and preserves active docs
+    assert idx.delete("103") == true
+    assert idx.delete("999") == false
+    let before = idx.stats()
+    assert before.tombstones == 2
+    assert before.active_docs == 3
+
+    idx.compact()
+    let after = idx.stats()
+    assert after.tombstones == 0
+    assert after.total_docs == 3
+    assert after.active_docs == 3
+    assert idx.search(SearchRequest {
+        query: "macbook",
+        mode: .Contains,
+        fields: [],
+        limit: 100,
+    }).ids[0] == "101"
+}
+
+test "segment bundle round trip and corruption checks" {
+    let idx = SearchIndex.new("products", ["name", "description", "sku"])
+    let _ = idx.upsert("1", make_doc("Apple iPhone 16", "Phone", "IP16"))
+    let _ = idx.upsert("2", make_doc("Deleted Item", "Gone", "DEL1"))
+    let _ = idx.upsert("3", make_doc("Google Pixel 9", "Android smartphone", "PIX9"))
+    assert idx.delete("2") == true
+
+    let encoded = encode_segment_bundle(idx)?
+    let (doc_count, _) = verify_segment_bundle(encoded)?
+    assert doc_count == 3
+
+    // Round-trip decode in pure memory (VM-compatible)
+    let loaded = decode_segment_bundle("products", encoded)?
+    let st = loaded.stats()
+    assert st.total_docs == 3
+    assert st.active_docs == 2
+    assert st.tombstones == 1
+    let found = loaded.search(SearchRequest {
+        query: "pixel",
+        mode: .Contains,
+        fields: [],
+        limit: 10,
+    })
+    assert found.total_candidates == 1
+    assert found.ids[0] == "3"
+    let deleted_found = loaded.search(SearchRequest {
+        query: "deleted",
+        mode: .Contains,
+        fields: [],
+        limit: 10,
+    })
+    assert deleted_found.total_candidates == 0
+
+    // Corrupt magic
+    let bad_magic = encoded.clone()
+    bad_magic[0] = 'X'
+    let magic_err = try {
+        let _ = verify_segment_bundle(bad_magic)?
+        false
+    } catch {
+        StorageError.BadMagic => true
+        StorageError.Truncated => false
+        StorageError.UnsupportedVersion => false
+        StorageError.LengthMismatch => false
+        StorageError.ChecksumMismatch => false
+        StorageError.Malformed => false
+        StorageError.LimitExceeded => false
+    }
+    assert magic_err == true
+
+    // Unsupported format version
+    let bad_ver = encoded.clone()
+    bad_ver[4] = 9
+    let ver_err = try {
+        let _ = verify_segment_bundle(bad_ver)?
+        false
+    } catch {
+        StorageError.UnsupportedVersion => true
+        StorageError.Truncated => false
+        StorageError.BadMagic => false
+        StorageError.LengthMismatch => false
+        StorageError.ChecksumMismatch => false
+        StorageError.Malformed => false
+        StorageError.LimitExceeded => false
+    }
+    assert ver_err == true
+
+    // Bit flip in payload triggers CRC32C ChecksumMismatch
+    let bad_crc = encoded.clone()
+    let mid = bad_crc.len() / 2
+    bad_crc[mid] = bad_crc[mid] ^ 0x01
+    let crc_err = try {
+        let _ = verify_segment_bundle(bad_crc)?
+        false
+    } catch {
+        StorageError.ChecksumMismatch => true
+        StorageError.Truncated => false
+        StorageError.BadMagic => false
+        StorageError.UnsupportedVersion => false
+        StorageError.LengthMismatch => false
+        StorageError.Malformed => false
+        StorageError.LimitExceeded => false
+    }
+    assert crc_err == true
+
+    // Truncated bundle fails explicitly
+    let short_buf = encoded.slice(0, 10)
+    let trunc_err = try {
+        let _ = verify_segment_bundle(short_buf)?
+        false
+    } catch {
+        StorageError.Truncated => true
+        StorageError.BadMagic => false
+        StorageError.UnsupportedVersion => false
+        StorageError.LengthMismatch => false
+        StorageError.ChecksumMismatch => false
+        StorageError.Malformed => false
+        StorageError.LimitExceeded => false
+    }
+    assert trunc_err == true
+}
+
+@tag("native")
+test "segment bundle persists via MemFs" {
+    let idx = SearchIndex.new("products", ["name", "description", "sku"])
+    let _ = idx.upsert("1", make_doc("Apple iPhone 16", "Phone", "IP16"))
+    provide { std.sys.MemFs } {
+        save_segment_fs("/index/segment-00001.fss", idx)?
+        let loaded = load_segment_fs("products", "/index/segment-00001.fss")?
+        assert loaded.stats().active_docs == 1
+    }
+}
+
+test "protocol frame codec and index name validation" {
+    assert validate_index_name("products") == true
+    assert validate_index_name("order_items-2026") == true
+    assert validate_index_name("") == false
+    assert validate_index_name("../escape") == false
+    assert validate_index_name("Products") == false
+    assert validate_index_name("-bad") == false
+
+    let payload = std.bytes.of_str("{\"op\":\"ping\"}")
+    let frame = encode_frame(42, payload)?
+    let (hdr, decoded) = decode_frame(frame)?
+    assert hdr.version == 1
+    assert hdr.flags == 0
+    assert hdr.request_id == 42
+    assert hdr.payload_len.to_u64() == payload.len()
+    assert std.text.from_utf8_slice(decoded)? == "{\"op\":\"ping\"}"
+
+    // Bad magic rejected
+    let bad = frame.clone()
+    bad[0] = 'Z'
+    let bad_magic = try {
+        let _ = decode_frame_header(bad)?
+        false
+    } catch {
+        ProtocolError.BadMagic => true
+        ProtocolError.Truncated => false
+        ProtocolError.UnsupportedVersion => false
+        ProtocolError.PayloadTooLarge => false
+        ProtocolError.LengthMismatch => false
+        ProtocolError.InvalidIndexName => false
+    }
+    assert bad_magic == true
+
+    // Wrong version rejected
+    let badv = frame.clone()
+    badv[4] = 2
+    let bad_ver = try {
+        let _ = decode_frame_header(badv)?
+        false
+    } catch {
+        ProtocolError.UnsupportedVersion => true
+        ProtocolError.Truncated => false
+        ProtocolError.BadMagic => false
+        ProtocolError.PayloadTooLarge => false
+        ProtocolError.LengthMismatch => false
+        ProtocolError.InvalidIndexName => false
+    }
+    assert bad_ver == true
+
+    // Oversized length rejected before reading payload
+    let big = frame.clone()
+    big[8] = 0x01
+    big[9] = 0x00
+    big[10] = 0x00
+    big[11] = 0x02
+    let too_big = try {
+        let _ = decode_frame_header(big)?
+        false
+    } catch {
+        ProtocolError.PayloadTooLarge => true
+        ProtocolError.Truncated => false
+        ProtocolError.BadMagic => false
+        ProtocolError.UnsupportedVersion => false
+        ProtocolError.LengthMismatch => false
+        ProtocolError.InvalidIndexName => false
+    }
+    assert too_big == true
+}

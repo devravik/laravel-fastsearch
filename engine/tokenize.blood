@@ -1,0 +1,93 @@
+namespace fastsearch_engine
+
+pub fn is_ascii_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+pub fn is_ascii_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+pub fn normalize_text(input: str) -> str {
+    let lowered = std.text.ascii_lower_str(input)
+    let out = std.bytes.Bytes.with_capacity(lowered.len())
+    let prev_space = true
+    let i: u64 = 0
+    while i < lowered.len() {
+        let b = lowered.byte(i)
+        if is_ascii_space_byte(b) {
+            if !prev_space {
+                out.push_byte(' ')
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+        i += 1
+    }
+    let trimmed = out.to_str() catch {
+        std.Malformed { .. } => lowered.trim(),
+    }
+    trimmed.trim()
+}
+
+pub fn tokenize_words(input: str) -> Vec<str> {
+    let lowered = normalize_text(input)
+    let tokens: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let n = lowered.len()
+    let i: u64 = 0
+    while i < n {
+        let start = i
+        while i < n {
+            let b = lowered.byte(i)
+            if b < 128 && !is_ascii_word_byte(b) {
+                break
+            }
+            i += 1
+        }
+        if i > start {
+            let tok = lowered[start..i].clone()
+            if seen.insert(tok.clone()) {
+                tokens.push(move tok)
+            }
+        }
+        if i < n {
+            i += 1
+        }
+    }
+    tokens
+}
+
+pub fn extract_trigrams(input: str) -> Vec<str> {
+    let norm = normalize_text(input)
+    let starts: Vec<u64> = []
+    let pos: u64 = 0
+    while pos < norm.len() {
+        starts.push(pos)
+        let d = std.text.decode_char(norm, pos)
+        if d.len == 0 {
+            break
+        }
+        pos += d.len
+    }
+    let out: Vec<str> = []
+    let char_count = starts.len()
+    if char_count < 3 {
+        return out
+    }
+    let seen: Set<str> = Set.new()
+    let k: u64 = 0
+    let limit = char_count - 2
+    while k < limit {
+        let from = starts[k]
+        let to = if k + 3 < char_count { starts[k + 3] } else { norm.len() }
+        let tri = norm[from..to].clone()
+        if seen.insert(tri.clone()) {
+            out.push(move tri)
+        }
+        k += 1
+    }
+    out
+}

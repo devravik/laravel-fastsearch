@@ -1,0 +1,207 @@
+namespace fastsearch_engine
+
+pub fn posting_insert(mut list: Vec<u64>, doc_id: u64) {
+    let n = list.len()
+    if n == 0 || doc_id > list[n - 1] {
+        list.push(doc_id)
+        return
+    }
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let cur = list[mid]
+        if cur == doc_id {
+            return
+        }
+        if cur < doc_id {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    list.push(0)
+    let j = n
+    while j > lo {
+        list[j] = list[j - 1]
+        j -= 1
+    }
+    list[lo] = doc_id
+}
+
+pub fn posting_remove(mut list: Vec<u64>, doc_id: u64) -> bool {
+    let n = list.len()
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let cur = list[mid]
+        if cur == doc_id {
+            let j = mid
+            while j + 1 < n {
+                list[j] = list[j + 1]
+                j += 1
+            }
+            let _ = list.pop() catch { NotFound => 0 }
+            return true
+        }
+        if cur < doc_id {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+pub fn intersect_sorted(a: [u64], b: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        let av = a[i]
+        let bv = b[j]
+        if av == bv {
+            out.push(av)
+            i += 1
+            j += 1
+        } else if av < bv {
+            i += 1
+        } else {
+            j += 1
+        }
+    }
+    out
+}
+
+pub fn union_sorted(a: [u64], b: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        let av = a[i]
+        let bv = b[j]
+        if av == bv {
+            out.push(av)
+            i += 1
+            j += 1
+        } else if av < bv {
+            out.push(av)
+            i += 1
+        } else {
+            out.push(bv)
+            j += 1
+        }
+    }
+    while i < a.len() {
+        out.push(a[i])
+        i += 1
+    }
+    while j < b.len() {
+        out.push(b[j])
+        j += 1
+    }
+    out
+}
+
+pub fn difference_sorted(a: [u64], excluded: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() {
+        let av = a[i]
+        while j < excluded.len() && excluded[j] < av {
+            j += 1
+        }
+        if j < excluded.len() && excluded[j] == av {
+            j += 1
+        } else {
+            out.push(av)
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn push_canonical_varint(mut out: std.bytes.Bytes, x: u64) {
+    let v = x
+    loop {
+        let byte = (v & 0x7f).to_u8()
+        let rest = v >> 7
+        if rest == 0 {
+            out.push_byte(byte)
+            return
+        }
+        out.push_byte(byte | 0x80)
+        v = rest
+    }
+}
+
+pub fn read_canonical_varint(data: [u8], mut at: u64) -> u64 fails { std.Malformed } {
+    let start = at
+    if start >= data.len() {
+        fail std.Malformed { at: start }
+    }
+    let st = bind.read_uleb128(data, start)
+    match st {
+        .Ok { value, next } => {
+            let consumed = next - start
+            if consumed != bind.varint_len(value) {
+                fail std.Malformed { at: start }
+            }
+            at = next
+            value
+        }
+        .Truncated => { fail std.Malformed { at: start } }
+        .Overflow => { fail std.Malformed { at: start } }
+    }
+}
+
+pub fn encode_postings(ids: [u64], mut out: std.bytes.Bytes) fails { std.Malformed } {
+    push_canonical_varint(mut out, ids.len())
+    let prev: u64 = 0
+    let i: u64 = 0
+    while i < ids.len() {
+        let cur = ids[i]
+        if i == 0 {
+            push_canonical_varint(mut out, cur)
+        } else {
+            if cur <= prev {
+                fail std.Malformed { at: i }
+            }
+            push_canonical_varint(mut out, cur - prev)
+        }
+        prev = cur
+        i += 1
+    }
+}
+
+pub fn decode_postings(data: [u8], max_count: u64) -> Vec<u64> fails { std.Malformed } {
+    let at: u64 = 0
+    let count = read_canonical_varint(data, mut at)?
+    if count > max_count || count > data.len() - at {
+        fail std.Malformed { at: at }
+    }
+    let out: Vec<u64> = Vec.with_capacity(count)
+    let prev: u64 = 0
+    let i: u64 = 0
+    while i < count {
+        let delta = read_canonical_varint(data, mut at)?
+        if i == 0 {
+            out.push(delta)
+            prev = delta
+        } else {
+            if delta == 0 || delta > std.u64.MAX - prev {
+                fail std.Malformed { at: at }
+            }
+            let next_id = prev + delta
+            out.push(next_id)
+            prev = next_id
+        }
+        i += 1
+    }
+    if at != data.len() {
+        fail std.Malformed { at: at }
+    }
+    out
+}

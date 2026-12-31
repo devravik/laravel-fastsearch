@@ -5,3 +5,7 @@ parameters:
     paths:
         - src
     level: 8
+    ignoreErrors:
+        -
+            identifier: trait.unused
+            path: src/Concerns/FastSearchable.php

@@ -1,0 +1,528 @@
+namespace fastsearch_engine
+
+@derive(Copy, Eq, Show)
+pub enum SearchMode {
+    Exact,
+    Prefix,
+    Contains,
+    Tokens,
+}
+
+pub struct SearchRequest {
+    pub query: str,
+    pub mode: SearchMode,
+    pub fields: Vec<str>,
+    pub limit: u64,
+}
+
+pub struct SearchResult {
+    pub ids: Vec<str>,
+    pub total_candidates: u64,
+    pub truncated: bool,
+}
+
+pub struct DocumentRecord {
+    pub internal_id: u64,
+    pub external_id: str,
+    pub deleted: bool,
+    pub fields: Map<str, str>,
+}
+
+@derive(Copy)
+pub struct IndexStats {
+    pub total_docs: u64,
+    pub active_docs: u64,
+    pub tombstones: u64,
+    pub term_count: u64,
+    pub trigram_count: u64,
+    pub generation: u64,
+}
+
+pub struct SearchIndex {
+    pub name: str,
+    pub schema_fields: Vec<str>,
+    pub next_internal_id: u64,
+    pub generation: u64,
+    pub docs: Vec<DocumentRecord>,
+    pub external_to_internal: Map<str, u64>,
+    pub tombstones: Vec<u64>,
+    pub terms: Map<str, Vec<u64>>,
+    pub trigrams: Map<str, Vec<u64>>,
+}
+
+pub fn SearchIndex.new(name: str, schema_fields: Vec<str>) -> SearchIndex {
+    SearchIndex {
+        name: name.clone(),
+        schema_fields: schema_fields.clone(),
+        next_internal_id: 1,
+        generation: 0,
+        docs: [],
+        external_to_internal: Map.new(),
+        tombstones: [],
+        terms: Map.new(),
+        trigrams: Map.new(),
+    }
+}
+
+pub fn SearchIndex.stats(idx: SearchIndex) -> IndexStats {
+    let tomb = idx.tombstones.len()
+    let total = idx.docs.len()
+    let active = if total >= tomb { total - tomb } else { 0 }
+    IndexStats {
+        total_docs: total,
+        active_docs: active,
+        tombstones: tomb,
+        term_count: idx.terms.len(),
+        trigram_count: idx.trigrams.len(),
+        generation: idx.generation,
+    }
+}
+
+pub fn SearchIndex.upsert(mut idx: SearchIndex, external_id: str, fields: Map<str, str>) -> u64 {
+    let existing = idx.external_to_internal.lookup(external_id)
+    if existing is .Some(old_id) {
+        mark_deleted_internal(mut idx, old_id)
+    }
+    let doc_id = idx.next_internal_id
+    idx.next_internal_id += 1
+    let normalized_fields: Map<str, str> = Map.new()
+    let term_set: Set<str> = Set.new()
+    let trigram_set: Set<str> = Set.new()
+    let keys = fields.keys_view()
+    let ki: u64 = 0
+    while ki < keys.len() {
+        let k = keys[ki]
+        if is_schema_field(idx, k) {
+            let raw = fields.lookup(k) ?? ""
+            let norm = normalize_text(raw)
+            let toks = tokenize_words(norm)
+            let ti: u64 = 0
+            while ti < toks.len() {
+                let _ = term_set.insert(toks[ti].clone())
+                ti += 1
+            }
+            let tris = extract_trigrams(norm)
+            let gi: u64 = 0
+            while gi < tris.len() {
+                let _ = trigram_set.insert(tris[gi].clone())
+                gi += 1
+            }
+            normalized_fields.insert(k.clone(), move norm)
+        }
+        ki += 1
+    }
+    let term_items = term_set.items_view()
+    let ti: u64 = 0
+    while ti < term_items.len() {
+        add_posting(mut idx.terms, term_items[ti].clone(), doc_id)
+        ti += 1
+    }
+    let tri_items = trigram_set.items_view()
+    let gi: u64 = 0
+    while gi < tri_items.len() {
+        add_posting(mut idx.trigrams, tri_items[gi].clone(), doc_id)
+        gi += 1
+    }
+    idx.external_to_internal.insert(external_id.clone(), doc_id)
+    idx.docs.push(DocumentRecord {
+        internal_id: doc_id,
+        external_id: external_id.clone(),
+        deleted: false,
+        fields: normalized_fields,
+    })
+    doc_id
+}
+
+pub fn SearchIndex.delete(mut idx: SearchIndex, external_id: str) -> bool {
+    let existing = idx.external_to_internal.remove(external_id)
+    if existing is .Some(doc_id) {
+        mark_deleted_internal(mut idx, doc_id)
+        return true
+    }
+    false
+}
+
+pub fn SearchIndex.commit(mut idx: SearchIndex) -> u64 {
+    idx.generation += 1
+    idx.generation
+}
+
+pub fn SearchIndex.compact(mut idx: SearchIndex) {
+    let kept_docs: Vec<DocumentRecord> = []
+    let new_ext: Map<str, u64> = Map.new()
+    let new_terms: Map<str, Vec<u64>> = Map.new()
+    let new_trigrams: Map<str, Vec<u64>> = Map.new()
+    let next_id: u64 = 1
+    let i: u64 = 0
+    while i < idx.docs.len() {
+        let doc_view = idx.docs.get_view(i)
+        if doc_view is .Some(d) {
+            if !d.deleted {
+                let assigned = next_id
+                next_id += 1
+                let cloned_fields: Map<str, str> = Map.new()
+                let term_set: Set<str> = Set.new()
+                let tri_set: Set<str> = Set.new()
+                let fkeys = d.fields.keys_view()
+                let fi: u64 = 0
+                while fi < fkeys.len() {
+                    let fk = fkeys[fi]
+                    let fv = d.fields.lookup(fk) ?? ""
+                    let toks = tokenize_words(fv)
+                    let ti: u64 = 0
+                    while ti < toks.len() {
+                        let _ = term_set.insert(toks[ti].clone())
+                        ti += 1
+                    }
+                    let tris = extract_trigrams(fv)
+                    let gi: u64 = 0
+                    while gi < tris.len() {
+                        let _ = tri_set.insert(tris[gi].clone())
+                        gi += 1
+                    }
+                    cloned_fields.insert(fk.clone(), move fv)
+                    fi += 1
+                }
+                let t_items = term_set.items_view()
+                let ti: u64 = 0
+                while ti < t_items.len() {
+                    add_posting(mut new_terms, t_items[ti].clone(), assigned)
+                    ti += 1
+                }
+                let g_items = tri_set.items_view()
+                let gi: u64 = 0
+                while gi < g_items.len() {
+                    add_posting(mut new_trigrams, g_items[gi].clone(), assigned)
+                    gi += 1
+                }
+                new_ext.insert(d.external_id.clone(), assigned)
+                kept_docs.push(DocumentRecord {
+                    internal_id: assigned,
+                    external_id: d.external_id.clone(),
+                    deleted: false,
+                    fields: cloned_fields,
+                })
+            }
+        }
+        i += 1
+    }
+    idx.docs = kept_docs
+    idx.external_to_internal = new_ext
+    idx.tombstones = []
+    idx.terms = new_terms
+    idx.trigrams = new_trigrams
+    idx.next_internal_id = next_id
+    idx.generation += 1
+}
+
+pub fn SearchIndex.search(idx: SearchIndex, req: SearchRequest) -> SearchResult {
+    let norm_query = normalize_text(req.query)
+    if norm_query.is_empty() {
+        return SearchResult { ids: [], total_candidates: 0, truncated: false }
+    }
+    let target_fields = if req.fields.is_empty() {
+        idx.schema_fields.clone()
+    } else {
+        req.fields.clone()
+    }
+    let candidates = select_candidates(idx, norm_query, req.mode)
+    let active_candidates = difference_sorted(candidates, idx.tombstones)
+    let matches: Vec<str> = []
+    let total_matches: u64 = 0
+    let i: u64 = 0
+    while i < active_candidates.len() {
+        let doc_id = active_candidates[i]
+        let found_doc = find_doc_by_internal_id(idx, doc_id)
+        if found_doc is .Some(doc_idx) {
+            let dv = idx.docs.get_view(doc_idx)
+            if dv is .Some(d) {
+                if !d.deleted && doc_matches(d, target_fields, norm_query, req.mode) {
+                    total_matches += 1
+                    if total_matches > req.limit {
+                        return SearchResult {
+                            ids: [],
+                            total_candidates: total_matches,
+                            truncated: true,
+                        }
+                    }
+                    matches.push(d.external_id.clone())
+                }
+            }
+        }
+        i += 1
+    }
+    SearchResult {
+        ids: matches,
+        total_candidates: total_matches,
+        truncated: false,
+    }
+}
+
+priv fn is_schema_field(idx: SearchIndex, field: str) -> bool {
+    let i: u64 = 0
+    while i < idx.schema_fields.len() {
+        if idx.schema_fields[i] == field {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn mark_deleted_internal(mut idx: SearchIndex, doc_id: u64) {
+    let found = find_doc_by_internal_id(idx, doc_id)
+    if found is .Some(pos) {
+        idx.docs[pos].deleted = true
+        posting_insert(mut idx.tombstones, doc_id)
+    }
+}
+
+priv fn find_doc_by_internal_id(idx: SearchIndex, doc_id: u64) -> Option<u64> {
+    let n = idx.docs.len()
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let cur = idx.docs[mid].internal_id
+        if cur == doc_id {
+            return .Some(mid)
+        }
+        if cur < doc_id {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+priv fn select_candidates(idx: SearchIndex, norm_query: str, mode: SearchMode) -> Vec<u64> {
+    match mode {
+        .Exact => {
+            let toks = tokenize_words(norm_query)
+            if toks.is_empty() {
+                return all_doc_ids(idx)
+            }
+            intersect_term_tokens(idx, toks)
+        }
+        .Tokens => {
+            let toks = tokenize_words(norm_query)
+            if toks.is_empty() {
+                return []
+            }
+            intersect_term_tokens(idx, toks)
+        }
+        .Prefix => {
+            let toks = tokenize_words(norm_query)
+            if toks.is_empty() {
+                return []
+            }
+            let acc: Vec<u64> = []
+            let first = true
+            let ti: u64 = 0
+            while ti < toks.len() {
+                let prefix_docs = union_terms_with_prefix(idx, toks[ti])
+                if first {
+                    acc = prefix_docs
+                    first = false
+                } else {
+                    acc = intersect_sorted(acc, prefix_docs)
+                }
+                if acc.is_empty() {
+                    return []
+                }
+                ti += 1
+            }
+            acc
+        }
+        .Contains => {
+            let tris = extract_trigrams(norm_query)
+            if tris.is_empty() {
+                return all_doc_ids(idx)
+            }
+            let acc: Vec<u64> = []
+            let first = true
+            let gi: u64 = 0
+            while gi < tris.len() {
+                let list = idx.trigrams.lookup(tris[gi])
+                match list {
+                    .None => { return [] }
+                    .Some(ids) => {
+                        if first {
+                            acc = ids
+                            first = false
+                        } else {
+                            acc = intersect_sorted(acc, ids)
+                        }
+                        if acc.is_empty() {
+                            return []
+                        }
+                    }
+                }
+                gi += 1
+            }
+            acc
+        }
+    }
+}
+
+priv fn intersect_term_tokens(idx: SearchIndex, toks: [str]) -> Vec<u64> {
+    let acc: Vec<u64> = []
+    let first = true
+    let i: u64 = 0
+    while i < toks.len() {
+        let list = idx.terms.lookup(toks[i])
+        match list {
+            .None => { return [] }
+            .Some(ids) => {
+                if first {
+                    acc = ids
+                    first = false
+                } else {
+                    acc = intersect_sorted(acc, ids)
+                }
+                if acc.is_empty() {
+                    return []
+                }
+            }
+        }
+        i += 1
+    }
+    acc
+}
+
+priv fn union_terms_with_prefix(idx: SearchIndex, prefix: str) -> Vec<u64> {
+    let acc: Vec<u64> = []
+    let keys = idx.terms.keys_view()
+    let i: u64 = 0
+    while i < keys.len() {
+        let k = keys[i]
+        if k.starts_with(prefix) {
+            let list = idx.terms.lookup(k)
+            if list is .Some(ids) {
+                acc = union_sorted(acc, ids)
+            }
+        }
+        i += 1
+    }
+    acc
+}
+
+priv fn all_doc_ids(idx: SearchIndex) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(idx.docs.len())
+    let i: u64 = 0
+    while i < idx.docs.len() {
+        out.push(idx.docs[i].internal_id)
+        i += 1
+    }
+    out
+}
+
+priv fn add_posting(mut map: Map<str, Vec<u64>>, key: str, doc_id: u64) {
+    let existing = map.lookup(key)
+    match existing {
+        .Some(list) => {
+            posting_insert(mut list, doc_id)
+            map.insert(key.clone(), move list)
+        }
+        .None => {
+            let created: Vec<u64> = [doc_id]
+            map.insert(key.clone(), move created)
+        }
+    }
+}
+
+priv fn doc_matches(doc: view DocumentRecord, fields: [str], norm_query: str, mode: SearchMode) -> bool {
+    match mode {
+        .Exact => {
+            let i: u64 = 0
+            while i < fields.len() {
+                let fv = doc.fields.lookup(fields[i])
+                if fv is .Some(val) {
+                    if val == norm_query {
+                        return true
+                    }
+                }
+                i += 1
+            }
+            false
+        }
+        .Contains => {
+            let i: u64 = 0
+            while i < fields.len() {
+                let fv = doc.fields.lookup(fields[i])
+                if fv is .Some(val) {
+                    if val.contains(norm_query) {
+                        return true
+                    }
+                }
+                i += 1
+            }
+            false
+        }
+        .Prefix => {
+            let q_toks = tokenize_words(norm_query)
+            if q_toks.is_empty() {
+                return false
+            }
+            let qi: u64 = 0
+            while qi < q_toks.len() {
+                let qt = q_toks[qi]
+                let found_tok = false
+                let fi: u64 = 0
+                while fi < fields.len() && !found_tok {
+                    let fv = doc.fields.lookup(fields[fi])
+                    if fv is .Some(val) {
+                        let d_toks = tokenize_words(val)
+                        let di: u64 = 0
+                        while di < d_toks.len() {
+                            if d_toks[di].starts_with(qt) {
+                                found_tok = true
+                                break
+                            }
+                            di += 1
+                        }
+                    }
+                    fi += 1
+                }
+                if !found_tok {
+                    return false
+                }
+                qi += 1
+            }
+            true
+        }
+        .Tokens => {
+            let q_toks = tokenize_words(norm_query)
+            if q_toks.is_empty() {
+                return false
+            }
+            let qi: u64 = 0
+            while qi < q_toks.len() {
+                let qt = q_toks[qi]
+                let found_tok = false
+                let fi: u64 = 0
+                while fi < fields.len() && !found_tok {
+                    let fv = doc.fields.lookup(fields[fi])
+                    if fv is .Some(val) {
+                        let d_toks = tokenize_words(val)
+                        let di: u64 = 0
+                        while di < d_toks.len() {
+                            if d_toks[di] == qt {
+                                found_tok = true
+                                break
+                            }
+                            di += 1
+                        }
+                    }
+                    fi += 1
+                }
+                if !found_tok {
+                    return false
+                }
+                qi += 1
+            }
+            true
+        }
+    }
+}

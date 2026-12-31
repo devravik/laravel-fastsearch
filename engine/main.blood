@@ -4,10 +4,30 @@ pub fn greet() -> str {
     "hello from fastsearch_engine\n"
 }
 
+pub fn smoke_report() -> str {
+    let idx = SearchIndex.new("smoke", ["name"])
+    let fields: Map<str, str> = Map.new()
+    fields.insert("name", "FastSearch Engine")
+    let _ = idx.upsert("1", fields)
+    let _ = idx.commit()
+    let found = idx.search(SearchRequest {
+        query: "fast",
+        mode: .Prefix,
+        fields: [],
+        limit: 10,
+    })
+    let st = idx.stats()
+    "fastsearch_engine ${ENGINE_VERSION} protocol=${PROTOCOL_VERSION} docs=${st.active_docs} hits=${found.total_candidates}\n"
+}
+
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(greet())?
 }
 
 test "greets" {
     assert greet() == "hello from fastsearch_engine\n"
+}
+
+test "smoke_report runs core search pipeline" {
+    assert smoke_report() == "fastsearch_engine 0.1.0 protocol=1 docs=1 hits=1\n"
 }

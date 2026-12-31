@@ -1,0 +1,101 @@
+namespace fastsearch_engine
+
+pub const PROTOCOL_VERSION: u16 = 1
+pub const ENGINE_VERSION: str = "0.1.0"
+pub const FRAME_HEADER_BYTES: u64 = 16
+pub const MAX_FRAME_BYTES: u64 = 16777216
+pub const MAX_INDEX_NAME_BYTES: u64 = 64
+
+@derive(Copy, Eq, Show)
+pub enum ProtocolError {
+    Truncated,
+    BadMagic,
+    UnsupportedVersion,
+    PayloadTooLarge,
+    LengthMismatch,
+    InvalidIndexName,
+}
+
+@derive(Copy, Eq, Show)
+pub struct FrameHeader {
+    pub version: u16,
+    pub flags: u16,
+    pub payload_len: u32,
+    pub request_id: u32,
+}
+
+pub fn validate_index_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0 || n > MAX_INDEX_NAME_BYTES {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = name.byte(i)
+        let is_lower = b >= 'a' && b <= 'z'
+        let is_digit = b >= '0' && b <= '9'
+        if i == 0 {
+            if !is_lower && !is_digit {
+                return false
+            }
+        } else {
+            let is_sep = b == '_' || b == '-'
+            if !is_lower && !is_digit && !is_sep {
+                return false
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn encode_frame(request_id: u32, payload: [u8]) -> Vec<u8> fails { ProtocolError } {
+    if payload.len() == 0 || payload.len() > MAX_FRAME_BYTES {
+        fail ProtocolError.PayloadTooLarge
+    }
+    let out = std.bytes.Bytes.with_capacity(FRAME_HEADER_BYTES + payload.len())
+    out.push_bytes(b"FSCH")
+    out.push_u16_le(PROTOCOL_VERSION)
+    out.push_u16_le(0)
+    out.push_u32_le(payload.len().to_u32())
+    out.push_u32_le(request_id)
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_frame_header(header: [u8]) -> FrameHeader fails { ProtocolError } {
+    if header.len() < FRAME_HEADER_BYTES {
+        fail ProtocolError.Truncated
+    }
+    if header[0] != 'F' || header[1] != 'S' || header[2] != 'C' || header[3] != 'H' {
+        fail ProtocolError.BadMagic
+    }
+    let r = std.bytes.Reader.new(header)
+    let _ = r.skip(4) ?? fail ProtocolError.Truncated
+    let version = r.u16_le() ?? fail ProtocolError.Truncated
+    if version != PROTOCOL_VERSION {
+        fail ProtocolError.UnsupportedVersion
+    }
+    let flags = r.u16_le() ?? fail ProtocolError.Truncated
+    let payload_len = r.u32_le() ?? fail ProtocolError.Truncated
+    if payload_len == 0 || payload_len.to_u64() > MAX_FRAME_BYTES {
+        fail ProtocolError.PayloadTooLarge
+    }
+    let request_id = r.u32_le() ?? fail ProtocolError.Truncated
+    FrameHeader {
+        version: version,
+        flags: flags,
+        payload_len: payload_len,
+        request_id: request_id,
+    }
+}
+
+pub fn decode_frame(frame: [u8]) -> (FrameHeader, Vec<u8>) fails { ProtocolError } {
+    let hdr = decode_frame_header(frame)?
+    let expected = FRAME_HEADER_BYTES + hdr.payload_len.to_u64()
+    if frame.len() != expected {
+        fail ProtocolError.LengthMismatch
+    }
+    let payload = frame[FRAME_HEADER_BYTES..expected].to_vec()
+    (hdr, payload)
+}

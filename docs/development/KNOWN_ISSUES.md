@@ -15,5 +15,5 @@ Only verified issues and open discrepancies belong here.
    - `unwired_export` is disabled in `engine/blood-lint.json` for library/test-exercised exports; `empty_catch_swallow` warnings were eliminated via `close_map_quiet()`. `blood lint` now exits `0` (`ok: 0 lint findings`).
 5. **Single-threaded sequential daemon accept loop**:
    - `fastsearchd` (`engine/daemon.blood`) now enforces peer-UID verification, bounded resource limits, atomic `manifest.json` generation swaps, and `mmap_ro` reload on restart, but still serves one client connection at a time sequentially (`FS-033`).
-6. **MySQL `8.0`/`8.4` integration tests & 10-combination CI matrix**:
-   - Local MySQL requires credentials (`Access denied for user 'ravi'@'localhost' (using password: NO)`), so Laravel feature tests currently execute on `PHP 8.5.4` + `laravel/framework v13.50.0` + SQLite `:memory:`. Real MySQL `8.0`/`8.4` tests and the finalized 10-combination matrix (`PHP 8.2`–`8.5` × `Laravel 11`–`13`) remain pending verification.
+6. **Oracle MySQL `8.0`/`8.4` integration tests & 10-combination CI matrix**:
+   - The local database server is `11.8.6-MariaDB-5ubuntu0.1` (now verified end-to-end with live `fastsearchd` via `tests/Integration/MySqlIntegrationTest.php`, configured via env vars with no hardcoded credentials). Oracle MySQL `8.0`/`8.4` integration tests remain pending a dedicated MySQL `8.0`/`8.4` instance or CI service.

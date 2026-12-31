@@ -70,7 +70,9 @@ final class SearchBuilder
 
     public static function escapeLike(string $value): string
     {
-        return addcslashes($value, '\\%_');
+        // Use '!' instead of '\' so ESCAPE works identically on MySQL, MariaDB,
+        // PostgreSQL, and SQLite regardless of NO_BACKSLASH_ESCAPES SQL mode.
+        return str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $value);
     }
 
     /**
@@ -164,7 +166,7 @@ final class SearchBuilder
         $wrapped = $baseQuery->getGrammar()->wrap($qualifiedColumn);
         // Column identifier is strictly validated against COLUMN_IDENTIFIER_PATTERN and grammar-wrapped.
         /** @phpstan-ignore argument.type */
-        $baseQuery->whereRaw($wrapped.' LIKE ? ESCAPE \'\\\'', [$pattern], $boolean);
+        $baseQuery->whereRaw($wrapped.' LIKE ? ESCAPE \'!\'', [$pattern], $boolean);
     }
 
     /**

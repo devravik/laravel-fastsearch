@@ -49,6 +49,7 @@ final class QueryPlannerTest extends TestCase
 
     public function test_escapes_sql_like_wildcards(): void
     {
-        $this->assertSame('50\\% off\\_now \\\\ deal', SearchBuilder::escapeLike('50% off_now \\ deal'));
+        $this->assertSame('50!% off!_now !! deal', SearchBuilder::escapeLike('50% off_now ! deal'));
+        $this->assertSame('a\\b', SearchBuilder::escapeLike('a\\b'));
     }
 }

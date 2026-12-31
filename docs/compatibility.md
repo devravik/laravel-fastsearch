@@ -9,8 +9,8 @@
 | PHP | `8.2+` (`8.2`–`8.5`) | PHP `8.2` is a legacy compatibility target as of January 2027. Verified locally on `8.5.4`. |
 | Laravel | `11.x`, `12.x`, `13.x` | Laravel `11.x` is a legacy compatibility target as of January 2027. Verified locally on `v13.50.0` via `orchestra/testbench 11.5.1`. |
 | Blood Compiler | Pinned `0.0.28` | Verified natively via local Android NDK 29 LLVM (`clang 20.0.0`, `lld 20.0.0`): `blood check` ok, `blood lint` 0 findings, `blood test --engine native --all-reaching` 12/12 passed, `blood build` (`431K` `fastsearchd`), `mmap_ro`, `0600` Unix socket daemon, live PHP IPC test passed (29 assertions). |
-| Primary Database | MySQL `8.0`, `8.4` LTS | Pending MySQL integration tests. Feature tests currently verified on SQLite `:memory:` only. |
-| Future Databases | PostgreSQL (Phase 2), MariaDB (Phase 2) | SQLite `:memory:` used for unit/feature tests only (not a substitute for MySQL collations/transactions). |
+| Primary Database | MySQL `8.0`, `8.4` LTS | Verified end-to-end against local `11.8.6-MariaDB-5ubuntu0.1` (`utf8mb4`) + live `fastsearchd`. Oracle MySQL `8.0`/`8.4` CI run pending. |
+| Future Databases | PostgreSQL (Phase 2), MariaDB (Phase 2) | `11.8.6-MariaDB` verified via `tests/Integration/MySqlIntegrationTest.php`; SQLite `:memory:` used for unit/feature tests. |
 | Platforms | Linux `x86-64`, `ARM64` | Verified on Linux `x86-64` (Ubuntu 26.04.1 LTS dev host). |
 | Integrations | Laravel Scout (compatible versions), Laravel Octane, PHP-FPM | Pending tests. |
 
@@ -27,7 +27,7 @@ Laravel versions below `11.x` and PHP versions below `8.2` are out of scope. Ups
 ## Compatibility Notes Observed During Testing
 
 - **Laravel 13.x `HasEvents::observe()` during trait boot**: Calling `static::observe(...)` inside `FastSearchable::bootFastSearchable()` triggers `LogicException: bootIfNotBooted may not be called while booting` in `laravel/framework v13.50.0` because `registerObserver()` instantiates `new static`. `FastSearchable` instead registers `static::created()`, `static::updated()`, `static::deleted()`, `static::restored()`, and `static::forceDeleted()` closures directly, which works across Laravel `11.x`–`13.x` without instantiating the model during boot.
-- **Testbench `6.x`–`11.x` console output**: `SynchronizationAndCommandsTest` uses `$this->withoutMockingConsoleOutput()` and an explicit `BufferedOutput` with `Artisan::call()`.
+- **Portable `LIKE ... ESCAPE '!'`**: `SearchBuilder` uses `!` (escaping `!`, `%`, `_`) instead of `\`, because MySQL/MariaDB treat `'\'` in `ESCAPE '\'` as an unterminated string literal unless `NO_BACKSLASH_ESCAPES` is enabled. Verified on both SQLite `:memory:` and `11.8.6-MariaDB`.
 
 ## Shared PHP 8.2 Syntax Policy
 

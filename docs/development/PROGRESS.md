@@ -18,7 +18,7 @@
 ## Remaining / Next
 
 - `FS-033` - Concurrent multi-client handling in `fastsearchd` (currently sequential accept loop)
-- MySQL `8.0`/`8.4` integration tests (local MySQL requires credentials) and full CI matrix verification (`G05`, `G06`)
+- Oracle MySQL `8.0`/`8.4` integration tests (local server is `11.8.6-MariaDB`, now verified via `tests/Integration/MySqlIntegrationTest.php`) and full 10-combination CI matrix verification (`G05`, `G06`)
 - `M07` (`FS-054`–`FS-060`) - Native bitmap filters, numeric range filters, BM25 relevance ranking, typo tolerance, autocomplete, Laravel Scout adapter
 - `FS-004.8` (`laravel/boost`) when setting up a Laravel dev/test fixture app
 - Resolve `LICENSE` Apache-2.0 vs MIT mismatch (see [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md))
@@ -34,7 +34,7 @@
 - PHP (`PHP 8.5.4`, `laravel/framework v13.50.0`, `orchestra/testbench 11.5.1`):
   - `vendor/bin/pint --test`: `passed`
   - `vendor/bin/phpstan analyse --memory-limit=512M` (level 8): `[OK] No errors`
-  - `FASTSEARCH_BINARY=/tmp/fastsearchd vendor/bin/phpunit`: `OK (28 tests, 154 assertions)`
+  - `FASTSEARCH_BINARY=/tmp/fastsearchd vendor/bin/phpunit` (with `FASTSEARCH_MYSQL_*` against local `11.8.6-MariaDB`): `OK (29 tests, 178 assertions)`
 - `M01` Benchmark (`benchmarks/results/m01_latest.json`, `10,000` docs, `100` iterations, `parity_ok: true`):
   - Indexing: `6,982.8 docs/sec` (`1,432.09 ms`), `FSS1` segment `2,493,987` bytes, daemon `VmRSS` `33,428 kB`
   - Query `'iphone'`: SQLite `LIKE` p50 `1.363 ms` / p95 `1.572 ms` vs `fastsearchd` IPC p50 `0.011 ms` / p95 `0.014 ms` (`123.91×` faster at p50)

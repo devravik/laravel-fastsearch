@@ -1,0 +1,178 @@
+namespace fastsearch_engine
+
+pub struct BitSet {
+    pub words: Vec<u64>,
+    pub bit_len: u64,
+}
+
+pub fn BitSet.new(bit_len: u64) -> BitSet {
+    let word_count = (bit_len + 63) / 64
+    BitSet {
+        words: Vec.filled<u64>(word_count, 0),
+        bit_len: bit_len,
+    }
+}
+
+pub fn BitSet.set(mut bs: BitSet, bit: u64) {
+    if bit >= bs.bit_len {
+        return
+    }
+    let wi = bit / 64
+    let mask = 1u64 << (bit % 64)
+    bs.words[wi] = bs.words[wi] | mask
+}
+
+pub fn BitSet.test(bs: BitSet, bit: u64) -> bool {
+    if bit >= bs.bit_len {
+        return false
+    }
+    let wi = bit / 64
+    let mask = 1u64 << (bit % 64)
+    (bs.words[wi] & mask) != 0
+}
+
+pub fn BitSet.and_with(mut bs: BitSet, other: BitSet) {
+    let n = if bs.words.len() < other.words.len() { bs.words.len() } else { other.words.len() }
+    let i: u64 = 0
+    while i < n {
+        bs.words[i] = bs.words[i] & other.words[i]
+        i += 1
+    }
+    while i < bs.words.len() {
+        bs.words[i] = 0
+        i += 1
+    }
+}
+
+pub fn BitSet.or_with(mut bs: BitSet, other: BitSet) {
+    let n = if bs.words.len() < other.words.len() { bs.words.len() } else { other.words.len() }
+    let i: u64 = 0
+    while i < n {
+        bs.words[i] = bs.words[i] | other.words[i]
+        i += 1
+    }
+}
+
+pub fn BitSet.to_sorted_ids(bs: BitSet) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let wi: u64 = 0
+    while wi < bs.words.len() {
+        let w = bs.words[wi]
+        if w != 0 {
+            let bi: u64 = 0
+            while bi < 64 {
+                let id = wi * 64 + bi
+                if id >= bs.bit_len {
+                    break
+                }
+                if (w & (1u64 << bi)) != 0 {
+                    out.push(id)
+                }
+                bi += 1
+            }
+        }
+        wi += 1
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub struct NumericEntry {
+    pub value: i64,
+    pub doc_id: u64,
+}
+
+pub struct FilterIndex {
+    pub exact: Map<str, Map<str, Vec<u64>>>,
+    pub numeric: Map<str, Vec<NumericEntry>>,
+}
+
+pub fn FilterIndex.new() -> FilterIndex {
+    FilterIndex {
+        exact: Map.new(),
+        numeric: Map.new(),
+    }
+}
+
+pub fn FilterIndex.add_exact(mut fi: FilterIndex, field: str, value: str, doc_id: u64) {
+    let inner = match fi.exact.remove(field) {
+        .Some(m) => m,
+        .None => Map.new(),
+    }
+    add_posting_filter(mut inner, value, doc_id)
+    fi.exact.insert(field.clone(), move inner)
+}
+
+pub fn FilterIndex.add_numeric(mut fi: FilterIndex, field: str, value: i64, doc_id: u64) {
+    let entries = match fi.numeric.remove(field) {
+        .Some(e) => e,
+        .None => [],
+    }
+    entries.push(NumericEntry { value: value, doc_id: doc_id })
+    fi.numeric.insert(field.clone(), move entries)
+}
+
+pub fn FilterIndex.filter_eq(fi: FilterIndex, field: str, value: str) -> Vec<u64> {
+    if fi.exact.get_view_str(field) is .Some(inner) {
+        if inner.get_view_str(value) is .Some(ids) {
+            return ids.view_of().to_vec()
+        }
+    }
+    []
+}
+
+pub fn FilterIndex.filter_in(fi: FilterIndex, field: str, values: [str]) -> Vec<u64> {
+    let acc: Vec<u64> = []
+    if fi.exact.get_view_str(field) is .Some(inner) {
+        let i: u64 = 0
+        while i < values.len() {
+            if inner.get_view_str(values[i]) is .Some(ids) {
+                acc = union_sorted(acc, ids.view_of())
+            }
+            i += 1
+        }
+    }
+    acc
+}
+
+pub fn FilterIndex.filter_range(
+    fi: FilterIndex,
+    field: str,
+    min_val: Option<i64>,
+    max_val: Option<i64>,
+) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if fi.numeric.get_view_str(field) is .Some(entries) {
+        let view_slice = entries.view_of()
+        let i: u64 = 0
+        while i < view_slice.len() {
+            let e = view_slice[i]
+            let above_min = match min_val {
+                .Some(lo) => e.value >= lo,
+                .None => true,
+            }
+            let below_max = match max_val {
+                .Some(hi) => e.value <= hi,
+                .None => true,
+            }
+            if above_min && below_max {
+                posting_insert(mut out, e.doc_id)
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn add_posting_filter(mut map: Map<str, Vec<u64>>, key: str, doc_id: u64) {
+    match map.remove(key) {
+        .Some(list) => {
+            posting_insert(mut list, doc_id)
+            map.insert(key.clone(), move list)
+        }
+        .None => {
+            let created: Vec<u64> = [doc_id]
+            map.insert(key.clone(), move created)
+        }
+    }
+}

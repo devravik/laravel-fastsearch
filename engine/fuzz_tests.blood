@@ -184,3 +184,43 @@ test "M07 autocomplete typo tolerance and relevance ranking" {
     assert ranked.ids[1] == "2"
     assert ranked.scores[0] > ranked.scores[1]
 }
+
+test "M07 bitmap exact IN and numeric range filters" {
+    let a = BitSet.new(128)
+    let b = BitSet.new(128)
+    a.set(1)
+    a.set(5)
+    a.set(70)
+    b.set(5)
+    b.set(70)
+    b.set(99)
+    a.and_with(b)
+    let inter = a.to_sorted_ids()
+    assert inter.len() == 2
+    assert inter[0] == 5
+    assert inter[1] == 70
+    assert a.test(1) == false
+    assert a.test(70) == true
+
+    let fi = FilterIndex.new()
+    fi.add_exact("status", "active", 1)
+    fi.add_exact("status", "active", 3)
+    fi.add_exact("status", "draft", 2)
+    fi.add_exact("status", "archived", 4)
+    fi.add_numeric("price", 100, 1)
+    fi.add_numeric("price", 500, 2)
+    fi.add_numeric("price", 900, 3)
+    fi.add_numeric("price", 1500, 4)
+
+    let active = fi.filter_eq("status", "active")
+    assert active.len() == 2
+    let in_ids = fi.filter_in("status", ["active", "draft"])
+    assert in_ids.len() == 3
+    let ranged = fi.filter_range("price", .Some(200), .Some(1000))
+    assert ranged.len() == 2
+    assert ranged[0] == 2
+    assert ranged[1] == 3
+    let combined = intersect_sorted(active, ranged)
+    assert combined.len() == 1
+    assert combined[0] == 3
+}

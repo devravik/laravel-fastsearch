@@ -344,15 +344,14 @@ priv fn select_candidates(idx: SearchIndex, norm_query: str, mode: SearchMode) -
             let first = true
             let gi: u64 = 0
             while gi < tris.len() {
-                let list = idx.trigrams.lookup(tris[gi])
-                match list {
+                match idx.trigrams.get_view_str(tris[gi]) {
                     .None => { return [] }
                     .Some(ids) => {
                         if first {
-                            acc = ids
+                            acc = ids.view_of().to_vec()
                             first = false
                         } else {
-                            acc = intersect_sorted(acc, ids)
+                            acc = intersect_sorted(acc, ids.view_of())
                         }
                         if acc.is_empty() {
                             return []
@@ -371,15 +370,14 @@ priv fn intersect_term_tokens(idx: SearchIndex, toks: [str]) -> Vec<u64> {
     let first = true
     let i: u64 = 0
     while i < toks.len() {
-        let list = idx.terms.lookup(toks[i])
-        match list {
+        match idx.terms.get_view_str(toks[i]) {
             .None => { return [] }
             .Some(ids) => {
                 if first {
-                    acc = ids
+                    acc = ids.view_of().to_vec()
                     first = false
                 } else {
-                    acc = intersect_sorted(acc, ids)
+                    acc = intersect_sorted(acc, ids.view_of())
                 }
                 if acc.is_empty() {
                     return []
@@ -398,9 +396,8 @@ priv fn union_terms_with_prefix(idx: SearchIndex, prefix: str) -> Vec<u64> {
     while i < keys.len() {
         let k = keys[i]
         if k.starts_with(prefix) {
-            let list = idx.terms.lookup(k)
-            if list is .Some(ids) {
-                acc = union_sorted(acc, ids)
+            if idx.terms.get_view_str(k) is .Some(ids) {
+                acc = union_sorted(acc, ids.view_of())
             }
         }
         i += 1
@@ -419,8 +416,8 @@ priv fn all_doc_ids(idx: SearchIndex) -> Vec<u64> {
 }
 
 priv fn add_posting(mut map: Map<str, Vec<u64>>, key: str, doc_id: u64) {
-    let existing = map.lookup(key)
-    match existing {
+    // Move existing posting list out via remove() to avoid O(N) deep-clone on every insert.
+    match map.remove(key) {
         .Some(list) => {
             posting_insert(mut list, doc_id)
             map.insert(key.clone(), move list)
@@ -437,8 +434,7 @@ priv fn doc_matches(doc: view DocumentRecord, fields: [str], norm_query: str, mo
         .Exact => {
             let i: u64 = 0
             while i < fields.len() {
-                let fv = doc.fields.lookup(fields[i])
-                if fv is .Some(val) {
+                if doc.fields.get_view_str(fields[i]) is .Some(val) {
                     if val == norm_query {
                         return true
                     }
@@ -450,8 +446,7 @@ priv fn doc_matches(doc: view DocumentRecord, fields: [str], norm_query: str, mo
         .Contains => {
             let i: u64 = 0
             while i < fields.len() {
-                let fv = doc.fields.lookup(fields[i])
-                if fv is .Some(val) {
+                if doc.fields.get_view_str(fields[i]) is .Some(val) {
                     if val.contains(norm_query) {
                         return true
                     }

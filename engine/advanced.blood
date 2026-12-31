@@ -30,8 +30,8 @@ pub fn SearchIndex.suggest(idx: SearchIndex, prefix: str, limit: u64) -> Vec<str
     while i < keys.len() {
         let term = keys[i]
         if term.starts_with(norm) {
-            if idx.terms.lookup(term) is .Some(ids) {
-                let active = difference_sorted(ids, idx.tombstones)
+            if idx.terms.get_view_str(term) is .Some(ids) {
+                let active = difference_sorted(ids.view_of(), idx.tombstones)
                 if !active.is_empty() {
                     items.push(TermSuggestion {
                         term: term.clone(),
@@ -89,8 +89,8 @@ pub fn SearchIndex.search_fuzzy(
             let term = term_keys[ti]
             let dist_opt = std.text.damerau_levenshtein(term, qt, cap)
             if dist_opt is .Some(d) {
-                if idx.terms.lookup(term) is .Some(ids) {
-                    let active = difference_sorted(ids, idx.tombstones)
+                if idx.terms.get_view_str(term) is .Some(ids) {
+                    let active = difference_sorted(ids.view_of(), idx.tombstones)
                     let ai: u64 = 0
                     while ai < active.len() {
                         let doc_id = active[ai]

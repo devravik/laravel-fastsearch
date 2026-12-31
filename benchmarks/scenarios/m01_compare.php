@@ -79,7 +79,16 @@ foreach (array_chunk($docs, 1000) as $chunk) {
 $engine->commit('products');
 $indexMs = (hrtime(true) - $tIndex0) / 1e6;
 
-$segmentBytes = is_file($indexPath.'/products.fss') ? (int) filesize($indexPath.'/products.fss') : 0;
+$segmentBytes = 0;
+$manifestFile = $indexPath.'/products.manifest.json';
+if (is_file($manifestFile)) {
+    $manifest = json_decode((string) file_get_contents($manifestFile), true);
+    if (is_array($manifest) && is_int($manifest['segment_bytes'] ?? null)) {
+        $segmentBytes = $manifest['segment_bytes'];
+    }
+} elseif (is_file($indexPath.'/products.fss')) {
+    $segmentBytes = (int) filesize($indexPath.'/products.fss');
+}
 
 $rssKb = null;
 $procStatus = @file_get_contents("/proc/{$pid}/status");

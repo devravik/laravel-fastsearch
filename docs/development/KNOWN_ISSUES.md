@@ -13,7 +13,9 @@ Only verified issues and open discrepancies belong here.
    - `blood 0.0.28` is installed at `/home/ravi/.blood/bin/blood`, which may not be in the default `PATH` for non-interactive agent commands unless `$HOME/.blood/bin` is exported.
 4. **Blood lint configuration (`engine/blood-lint.json`)**:
    - `unwired_export` is disabled in `engine/blood-lint.json` for library/test-exercised exports; `empty_catch_swallow` warnings were eliminated via `close_map_quiet()`. `blood lint` now exits `0` (`ok: 0 lint findings`).
-5. **Single-threaded sequential daemon accept loop**:
-   - `fastsearchd` (`engine/daemon.blood`) now enforces peer-UID verification, bounded resource limits, atomic `manifest.json` generation swaps, and `mmap_ro` reload on restart, but still serves one client connection at a time sequentially (`FS-033`).
+5. **Single-threaded sequential daemon accept loop & idle keep-alive blocking (`FS-033`)**:
+   - `fastsearchd` (`engine/daemon.blood`) enforces peer-UID verification, bounded resource limits, atomic `manifest.json` generation swaps, and `mmap_ro` reload on restart, but serves one client connection at a time sequentially. A client holding an idle keep-alive socket open blocks queued connections in the listen backlog until it disconnects.
 6. **Oracle MySQL `8.0`/`8.4` integration tests & 10-combination CI matrix**:
-   - The local database server is `11.8.6-MariaDB-5ubuntu0.1` (now verified end-to-end with live `fastsearchd` via `tests/Integration/MySqlIntegrationTest.php`, configured via env vars with no hardcoded credentials). Oracle MySQL `8.0`/`8.4` integration tests remain pending a dedicated MySQL `8.0`/`8.4` instance or CI service.
+   - The local database server is `11.8.6-MariaDB-5ubuntu0.1` (verified end-to-end with live `fastsearchd` via `tests/Integration/MySqlIntegrationTest.php`, no hardcoded credentials). A CI job for Oracle MySQL `8.0` and `8.4` has been added to `.github/workflows/ci.yml` and awaits its first remote run.
+7. **Observed 25k-doc indexing throughput & RSS (`M09`)**:
+   - In `benchmarks/results/m01_latest.json` (`25,000` docs), `fastsearchd` hit `2,959.3 docs/sec` and `85,344 kB` `VmRSS` (down from `6,982.8 docs/sec` / `33,428 kB` at 10k docs), while query p50 stayed flat at `0.011 ms` (`311.82×` faster than SQLite `LIKE`). Also note `m01_compare.php` previously reported `segment_bytes: 0` when reading the legacy `.fss` path instead of `manifest.json` (fixed).

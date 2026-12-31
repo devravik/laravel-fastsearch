@@ -52,7 +52,8 @@ final class NativeDaemonTest extends TestCase
     public function test_end_to_end_php_to_blood_unix_socket_and_mmap_restart_persistence(): void
     {
         $binary = (string) getenv('FASTSEARCH_BINARY');
-        $engine = new SocketEngine(new SocketConnection($this->socketPath, 1000));
+        $conn = new SocketConnection($this->socketPath, 1000);
+        $engine = new SocketEngine($conn);
 
         // 1. Ping & protocol version negotiation
         $this->assertTrue($engine->isAvailable());
@@ -116,6 +117,41 @@ final class NativeDaemonTest extends TestCase
 
         $utf8 = $engine->search('products', 'café', 'contains', ['name'], 50);
         $this->assertSame(['104'], $utf8['ids']);
+
+        // M07 autocomplete & typo-tolerant fuzzy search over Unix socket
+        $suggestions = $engine->suggest('products', 'ip', 5);
+        $this->assertSame(['ip16', 'iphone'], $suggestions);
+
+        $fuzzy = $engine->fuzzy('products', 'iphoen', ['name'], 1, 10);
+        $this->assertSame(['101'], $fuzzy['ids']);
+        $this->assertFalse($fuzzy['truncated']);
+        $this->assertNotEmpty($fuzzy['scores']);
+
+        // Multi-client burst check: release idle keep-alive socket before concurrent forked clients
+        // connect against sequential fastsearchd (backlog queuing verified).
+        $conn->disconnect();
+        if (function_exists('pcntl_fork')) {
+            $pids = [];
+            for ($c = 0; $c < 4; $c++) {
+                $pid = pcntl_fork();
+                if ($pid === 0) {
+                    try {
+                        $ce = new SocketEngine(new SocketConnection($this->socketPath, 2000));
+                        $res = $ce->search('products', 'iphone', 'contains', ['name'], 10);
+                        exit($res['ids'] === ['101'] ? 0 : 1);
+                    } catch (\Throwable $e) {
+                        exit(2);
+                    }
+                }
+                if ($pid > 0) {
+                    $pids[] = $pid;
+                }
+            }
+            foreach ($pids as $pid) {
+                pcntl_waitpid($pid, $status);
+                $this->assertSame(0, pcntl_wexitstatus($status));
+            }
+        }
 
         try {
             $engine->search('products', 'phone', 'contains', ['name', 'description'], 1);

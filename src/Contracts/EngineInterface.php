@@ -68,4 +68,25 @@ interface EngineInterface
      * @return array<string, mixed>
      */
     public function verify(string $index): array;
+
+    /**
+     * Return prefix autocomplete suggestions ordered by frequency then term.
+     *
+     * @return array<int, string>
+     */
+    public function suggest(string $index, string $prefix, int $limit = 10): array;
+
+    /**
+     * Execute typo-tolerant Damerau-Levenshtein search (max distance capped at 2).
+     *
+     * @param  array<int, string>  $fields
+     * @return array{ids: array<int, string>, scores: array<int, int>, total_candidates: int, truncated: bool}
+     */
+    public function fuzzy(
+        string $index,
+        string $query,
+        array $fields = [],
+        int $maxDistance = 1,
+        int $limit = 50
+    ): array;
 }

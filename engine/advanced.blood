@@ -1,0 +1,304 @@
+namespace fastsearch_engine
+
+pub struct RankedSearchResult {
+    pub ids: Vec<str>,
+    pub scores: Vec<u64>,
+    pub total_candidates: u64,
+    pub truncated: bool,
+}
+
+@derive(Copy)
+pub struct ScoredDoc {
+    pub internal_id: u64,
+    pub score: u64,
+}
+
+pub struct TermSuggestion {
+    pub term: str,
+    pub doc_count: u64,
+}
+
+pub fn SearchIndex.suggest(idx: SearchIndex, prefix: str, limit: u64) -> Vec<str> {
+    let norm = normalize_text(prefix)
+    if norm.is_empty() || limit == 0 {
+        return []
+    }
+    let capped = if limit > 100 { 100 } else { limit }
+    let items: Vec<TermSuggestion> = []
+    let keys = idx.terms.keys_view()
+    let i: u64 = 0
+    while i < keys.len() {
+        let term = keys[i]
+        if term.starts_with(norm) {
+            if idx.terms.lookup(term) is .Some(ids) {
+                let active = difference_sorted(ids, idx.tombstones)
+                if !active.is_empty() {
+                    items.push(TermSuggestion {
+                        term: term.clone(),
+                        doc_count: active.len(),
+                    })
+                }
+            }
+        }
+        i += 1
+    }
+    items.sort_by { a, b =>
+        if a.doc_count > b.doc_count {
+            Ordering.Less
+        } else if a.doc_count < b.doc_count {
+            Ordering.Greater
+        } else {
+            std.text.cmp(a.term, b.term)
+        }
+    }
+    let out: Vec<str> = []
+    let j: u64 = 0
+    while j < items.len() && j < capped {
+        out.push(items[j].term.clone())
+        j += 1
+    }
+    out
+}
+
+pub fn SearchIndex.search_fuzzy(
+    idx: SearchIndex,
+    query: str,
+    fields: Vec<str>,
+    max_distance: u64,
+    limit: u64,
+) -> RankedSearchResult {
+    let norm = normalize_text(query)
+    let q_toks = tokenize_words(norm)
+    if q_toks.is_empty() || limit == 0 {
+        return RankedSearchResult { ids: [], scores: [], total_candidates: 0, truncated: false }
+    }
+    let cap = if max_distance > 2 { 2 } else { max_distance }
+    let target_fields = if fields.is_empty() { idx.schema_fields.clone() } else { fields.clone() }
+
+    // Map internal_id -> cumulative edit distance across matched query tokens
+    let acc_ids: Vec<u64> = []
+    let acc_dist: Map<u64, u64> = Map.new()
+    let term_keys = idx.terms.keys_view()
+    let qi: u64 = 0
+    while qi < q_toks.len() {
+        let qt = q_toks[qi]
+        let tok_best: Map<u64, u64> = Map.new()
+        let tok_ids: Vec<u64> = []
+        let ti: u64 = 0
+        while ti < term_keys.len() {
+            let term = term_keys[ti]
+            let dist_opt = std.text.damerau_levenshtein(term, qt, cap)
+            if dist_opt is .Some(d) {
+                if idx.terms.lookup(term) is .Some(ids) {
+                    let active = difference_sorted(ids, idx.tombstones)
+                    let ai: u64 = 0
+                    while ai < active.len() {
+                        let doc_id = active[ai]
+                        let prev_opt = tok_best.lookup(doc_id)
+                        match prev_opt {
+                            .None => {
+                                tok_best.insert(doc_id, d)
+                                posting_insert(mut tok_ids, doc_id)
+                            }
+                            .Some(prev_d) => {
+                                if d < prev_d {
+                                    tok_best.insert(doc_id, d)
+                                }
+                            }
+                        }
+                        ai += 1
+                    }
+                }
+            }
+            ti += 1
+        }
+        if tok_ids.is_empty() {
+            return RankedSearchResult { ids: [], scores: [], total_candidates: 0, truncated: false }
+        }
+        if qi == 0 {
+            acc_ids = tok_ids
+            let bi: u64 = 0
+            while bi < acc_ids.len() {
+                let id = acc_ids[bi]
+                acc_dist.insert(id, tok_best.lookup(id) ?? cap)
+                bi += 1
+            }
+        } else {
+            acc_ids = intersect_sorted(acc_ids, tok_ids)
+            if acc_ids.is_empty() {
+                return RankedSearchResult { ids: [], scores: [], total_candidates: 0, truncated: false }
+            }
+            let bi: u64 = 0
+            while bi < acc_ids.len() {
+                let id = acc_ids[bi]
+                let prev = acc_dist.lookup(id) ?? 0
+                acc_dist.insert(id, prev + (tok_best.lookup(id) ?? cap))
+                bi += 1
+            }
+        }
+        qi += 1
+    }
+
+    let scored: Vec<ScoredDoc> = []
+    let max_possible = q_toks.len() * (cap + 1)
+    let i: u64 = 0
+    while i < acc_ids.len() {
+        let doc_id = acc_ids[i]
+        if find_doc_by_internal_id_pub(idx, doc_id) is .Some(pos) {
+            if idx.docs.get_view(pos) is .Some(d) {
+                if !d.deleted && doc_has_any_field(d, target_fields) {
+                    let dist = acc_dist.lookup(doc_id) ?? max_possible
+                    let score = if max_possible > dist { max_possible - dist } else { 1 }
+                    scored.push(ScoredDoc { internal_id: doc_id, score: score })
+                }
+            }
+        }
+        i += 1
+    }
+
+    let total = scored.len()
+    if total > limit {
+        return RankedSearchResult {
+            ids: [],
+            scores: [],
+            total_candidates: total,
+            truncated: true,
+        }
+    }
+
+    sort_scored_docs(mut scored)
+    materialize_ranked(idx, scored, total)
+}
+
+pub fn SearchIndex.search_ranked(
+    idx: SearchIndex,
+    query: str,
+    fields: Vec<str>,
+    weights: Map<str, u64>,
+    limit: u64,
+) -> RankedSearchResult {
+    let norm = normalize_text(query)
+    if norm.is_empty() || limit == 0 {
+        return RankedSearchResult { ids: [], scores: [], total_candidates: 0, truncated: false }
+    }
+    let target_fields = if fields.is_empty() { idx.schema_fields.clone() } else { fields.clone() }
+    let base = idx.search(SearchRequest {
+        query: norm.clone(),
+        mode: .Contains,
+        fields: target_fields.clone(),
+        limit: limit,
+    })
+    if base.truncated {
+        return RankedSearchResult {
+            ids: [],
+            scores: [],
+            total_candidates: base.total_candidates,
+            truncated: true,
+        }
+    }
+
+    let scored: Vec<ScoredDoc> = []
+    let bi: u64 = 0
+    while bi < base.ids.len() {
+        let ext_id = base.ids[bi]
+        if idx.external_to_internal.lookup(ext_id) is .Some(internal_id) {
+            if find_doc_by_internal_id_pub(idx, internal_id) is .Some(pos) {
+                if idx.docs.get_view(pos) is .Some(d) {
+                    let score = compute_doc_score(d, target_fields, weights, norm)
+                    scored.push(ScoredDoc { internal_id: internal_id, score: score })
+                }
+            }
+        }
+        bi += 1
+    }
+    sort_scored_docs(mut scored)
+    materialize_ranked(idx, scored, base.total_candidates)
+}
+
+priv fn compute_doc_score(doc: view DocumentRecord, fields: [str], weights: Map<str, u64>, norm_query: str) -> u64 {
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < fields.len() {
+        let f = fields[i]
+        let w = weights.lookup(f) ?? 1
+        if doc.fields.lookup(f) is .Some(val) {
+            if val == norm_query {
+                total += 10 * w
+            } else if val.starts_with(norm_query) {
+                total += 4 * w
+            } else if val.contains(norm_query) {
+                total += w
+            }
+        }
+        i += 1
+    }
+    total
+}
+
+priv fn doc_has_any_field(doc: view DocumentRecord, fields: [str]) -> bool {
+    let i: u64 = 0
+    while i < fields.len() {
+        if doc.fields.contains(fields[i]) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn find_doc_by_internal_id_pub(idx: SearchIndex, doc_id: u64) -> Option<u64> {
+    let n = idx.docs.len()
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let cur = idx.docs[mid].internal_id
+        if cur == doc_id {
+            return .Some(mid)
+        }
+        if cur < doc_id {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+priv fn sort_scored_docs(mut scored: Vec<ScoredDoc>) {
+    scored.sort_by { a, b =>
+        if a.score > b.score {
+            Ordering.Less
+        } else if a.score < b.score {
+            Ordering.Greater
+        } else if a.internal_id < b.internal_id {
+            Ordering.Less
+        } else if a.internal_id > b.internal_id {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+}
+
+priv fn materialize_ranked(idx: SearchIndex, scored: [ScoredDoc], total: u64) -> RankedSearchResult {
+    let ids: Vec<str> = []
+    let scores: Vec<u64> = []
+    let i: u64 = 0
+    while i < scored.len() {
+        let s = scored[i]
+        if find_doc_by_internal_id_pub(idx, s.internal_id) is .Some(pos) {
+            if idx.docs.get_view(pos) is .Some(d) {
+                ids.push(d.external_id.clone())
+                scores.push(s.score)
+            }
+        }
+        i += 1
+    }
+    RankedSearchResult {
+        ids: ids,
+        scores: scores,
+        total_candidates: total,
+        truncated: false,
+    }
+}

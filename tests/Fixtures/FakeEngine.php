@@ -249,4 +249,70 @@ final class FakeEngine implements EngineInterface
 
         return ['valid' => true];
     }
+
+    /**
+     * @return array<int, string>
+     */
+    public function suggest(string $index, string $prefix, int $limit = 10): array
+    {
+        $needle = mb_strtolower(trim($prefix), 'UTF-8');
+        if ($needle === '') {
+            return [];
+        }
+
+        $counts = [];
+        foreach ($this->indexes[$index] ?? [] as $docFields) {
+            $seen = [];
+            foreach ($docFields as $value) {
+                foreach (preg_split('/[^a-z0-9]+/i', mb_strtolower($value, 'UTF-8')) ?: [] as $tok) {
+                    if ($tok !== '' && str_starts_with($tok, $needle) && ! isset($seen[$tok])) {
+                        $seen[$tok] = true;
+                        $counts[$tok] = ($counts[$tok] ?? 0) + 1;
+                    }
+                }
+            }
+        }
+
+        uksort($counts, static function (string $a, string $b) use ($counts): int {
+            return ($counts[$b] <=> $counts[$a]) ?: strcmp($a, $b);
+        });
+
+        return array_slice(array_keys($counts), 0, max(1, $limit));
+    }
+
+    /**
+     * @param  array<int, string>  $fields
+     * @return array{ids: array<int, string>, scores: array<int, int>, total_candidates: int, truncated: bool}
+     */
+    public function fuzzy(
+        string $index,
+        string $query,
+        array $fields = [],
+        int $maxDistance = 1,
+        int $limit = 50
+    ): array {
+        $needle = mb_strtolower(trim($query), 'UTF-8');
+        $ids = [];
+        $scores = [];
+
+        foreach ($this->indexes[$index] ?? [] as $id => $docFields) {
+            $targetFields = $fields !== [] ? $fields : array_keys($docFields);
+            foreach ($targetFields as $field) {
+                foreach (preg_split('/[^a-z0-9]+/i', mb_strtolower($docFields[$field] ?? '', 'UTF-8')) ?: [] as $tok) {
+                    if ($tok !== '' && levenshtein($tok, $needle) <= $maxDistance) {
+                        $ids[] = (string) $id;
+                        $scores[] = max(1, ($maxDistance + 1) - levenshtein($tok, $needle));
+                        break 2;
+                    }
+                }
+            }
+        }
+
+        return [
+            'ids' => $ids,
+            'scores' => $scores,
+            'total_candidates' => count($ids),
+            'truncated' => false,
+        ];
+    }
 }

@@ -152,3 +152,35 @@ test "segment decoder rejects bit flips across valid header and payload" {
     }
     assert rejected == n
 }
+
+test "M07 autocomplete typo tolerance and relevance ranking" {
+    let idx = SearchIndex.new("products", ["name", "description", "sku"])
+    let _ = idx.upsert("1", make_doc("iPhone 16 Pro", "Apple flagship smartphone", "APL-IP16"))
+    let _ = idx.upsert("2", make_doc("Case for iPhone 16", "Protective silicone cover", "CASE-16"))
+    let _ = idx.upsert("3", make_doc("iPad Air", "Apple tablet", "APL-IPAD"))
+    let _ = idx.upsert("4", make_doc("Deleted iPhone", "Removed", "DEL-IP"))
+    assert idx.delete("4") == true
+
+    // Autocomplete ignores tombstones and orders by frequency then lexicographically
+    let sug = idx.suggest("ip", 5)
+    assert sug.len() == 3
+    assert sug[0] == "iphone"
+    assert sug[1] == "ip16"
+    assert sug[2] == "ipad"
+
+    // Typo tolerance: transposition "iphoen" -> matches "iphone" (active docs 1 and 2 only)
+    let fuz = idx.search_fuzzy("iphoen", ["name"], 1, 10)
+    assert fuz.truncated == false
+    assert fuz.total_candidates == 2
+
+    // Relevance ranking: exact/prefix name weight beats substring description match
+    let weights: Map<str, u64> = Map.new()
+    weights.insert("name", 10)
+    weights.insert("description", 2)
+    let ranked = idx.search_ranked("iphone", ["name", "description"], weights, 10)
+    assert ranked.truncated == false
+    assert ranked.total_candidates == 2
+    assert ranked.ids[0] == "1"
+    assert ranked.ids[1] == "2"
+    assert ranked.scores[0] > ranked.scores[1]
+}

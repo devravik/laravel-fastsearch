@@ -196,6 +196,88 @@ final readonly class SocketEngine implements EngineInterface
     }
 
     /**
+     * @return array<int, string>
+     */
+    public function suggest(string $index, string $prefix, int $limit = 10): array
+    {
+        ProtocolFrame::validateIndexName($index);
+
+        $data = $this->extractData($this->request('suggest', $index, [
+            'prefix' => $prefix,
+            'limit' => max(1, min(100, $limit)),
+        ]));
+
+        $rawTerms = $data['terms'] ?? null;
+        if (! is_array($rawTerms)) {
+            throw new ProtocolException('FastSearch suggest response missing terms array.');
+        }
+
+        $terms = [];
+        foreach ($rawTerms as $term) {
+            if (! is_string($term)) {
+                throw new ProtocolException('FastSearch suggest response contained invalid term.');
+            }
+            $terms[] = $term;
+        }
+
+        return $terms;
+    }
+
+    /**
+     * @param  array<int, string>  $fields
+     * @return array{ids: array<int, string>, scores: array<int, int>, total_candidates: int, truncated: bool}
+     */
+    public function fuzzy(
+        string $index,
+        string $query,
+        array $fields = [],
+        int $maxDistance = 1,
+        int $limit = 50
+    ): array {
+        ProtocolFrame::validateIndexName($index);
+
+        $data = $this->extractData($this->request('fuzzy', $index, [
+            'query' => $query,
+            'fields' => array_values($fields),
+            'max_distance' => max(0, min(2, $maxDistance)),
+            'limit' => max(1, $limit),
+        ]));
+
+        if (($data['truncated'] ?? false) === true) {
+            throw new CandidateLimitExceededException('FastSearch fuzzy candidate set exceeded configured limit.');
+        }
+
+        $rawIds = $data['ids'] ?? null;
+        $rawScores = $data['scores'] ?? [];
+        if (! is_array($rawIds) || ! is_array($rawScores)) {
+            throw new ProtocolException('FastSearch fuzzy response missing ids or scores array.');
+        }
+
+        $ids = [];
+        foreach ($rawIds as $id) {
+            if (! is_string($id) && ! is_int($id)) {
+                throw new ProtocolException('FastSearch fuzzy response contained invalid document ID.');
+            }
+            $ids[] = (string) $id;
+        }
+
+        $scores = [];
+        foreach ($rawScores as $score) {
+            if (! is_int($score)) {
+                throw new ProtocolException('FastSearch fuzzy response contained invalid score.');
+            }
+            $scores[] = $score;
+        }
+
+        return [
+            'ids' => $ids,
+            'scores' => $scores,
+            'total_candidates' => is_int($data['total_candidates'] ?? null) ? $data['total_candidates'] : count($ids),
+            'truncated' => false,
+        ];
+    }
+
+    /**
      * @param  array<string, mixed>  $payload
      * @return array<string, mixed>
      */

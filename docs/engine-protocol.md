@@ -62,6 +62,8 @@ Every request and response uses a fixed **16-byte little-endian header** followe
 | `drop_index` | Yes | `{}` | Delete an index and its segments |
 | `compact` | Yes | `{}` | Merge smaller segments and drop superseded tombstones |
 | `verify` | Yes | `{}` | Verify segment headers, lengths, and CRC32C checksums |
+| `suggest` | Yes | `prefix`, `limit` (`1..=100`) | Return prefix autocomplete terms ordered by active document count then term |
+| `fuzzy` | Yes | `query`, `fields` (optional array), `max_distance` (`0..=2`), `limit` | Damerau-Levenshtein typo-tolerant search returning `ids`, `scores`, `total_candidates`, `truncated` |
 | `shutdown` | No | `{}` | Request graceful daemon shutdown |
 
 ## Response Envelope

@@ -501,6 +501,22 @@ priv fn dispatch_request(mut state: DaemonState, body: [u8]) -> std.bytes.Bytes 
         return handle_search(mut state, name, p)
     }
 
+    if op == "suggest" {
+        let p = match payload_opt {
+            .Some(c) => c,
+            .None => { return json_error("BAD_REQUEST", "Missing payload.") }
+        }
+        return handle_suggest(mut state, name, p)
+    }
+
+    if op == "fuzzy" {
+        let p = match payload_opt {
+            .Some(c) => c,
+            .None => { return json_error("BAD_REQUEST", "Missing payload.") }
+        }
+        return handle_fuzzy(mut state, name, p)
+    }
+
     json_error("UNKNOWN_OP", "Unsupported engine operation.")
 }
 
@@ -711,6 +727,130 @@ priv fn handle_search(mut state: DaemonState, name: str, payload: std.json.Curso
         }
         std.json.push_str(mut d, result.ids[i])
         i += 1
+    }
+    d.push_str("],\"total_candidates\":")
+    d.push_u64(result.total_candidates)
+    d.push_str(",\"truncated\":")
+    d.push_str(if result.truncated { "true" } else { "false" })
+    d.push_str(",\"generation\":")
+    d.push_u64(gen)
+    d.push_str(",\"latency_us\":")
+    d.push_u64(elapsed_us)
+    d.push_byte('}')
+    json_ok_raw(d.view_of())
+}
+
+priv fn handle_suggest(mut state: DaemonState, name: str, payload: std.json.Cursor) -> std.bytes.Bytes needs { std.sys.Fs, std.os.Libc } {
+    if !ensure_loaded(mut state, name) {
+        return json_error("INDEX_NOT_FOUND", "Index not found.")
+    }
+    let prefix = payload.str_or("prefix", "") catch {
+        std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Invalid prefix string.") }
+    }
+    if prefix.len() > MAX_QUERY_BYTES {
+        return json_error("PAYLOAD_TOO_LARGE", "Prefix exceeded maximum length.")
+    }
+    let limit = payload.u64_or("limit", 10) catch {
+        std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Invalid limit.") }
+    }
+    let t0 = std.perf.now_ns()
+    let terms = match state.indexes.get_view(name) {
+        .Some(idx) => idx.suggest(prefix, limit),
+        .None => { return json_error("INDEX_NOT_FOUND", "Index not found.") }
+    }
+    let elapsed_us = (std.perf.now_ns() - t0) / 1000
+    let gen = match state.indexes.get_view(name) {
+        .Some(idx) => idx.generation,
+        .None => 0,
+    }
+    let d = std.bytes.Bytes.new()
+    d.push_str("{\"terms\":[")
+    let i: u64 = 0
+    while i < terms.len() {
+        if i > 0 {
+            d.push_byte(',')
+        }
+        std.json.push_str(mut d, terms[i])
+        i += 1
+    }
+    d.push_str("],\"generation\":")
+    d.push_u64(gen)
+    d.push_str(",\"latency_us\":")
+    d.push_u64(elapsed_us)
+    d.push_byte('}')
+    json_ok_raw(d.view_of())
+}
+
+priv fn handle_fuzzy(mut state: DaemonState, name: str, payload: std.json.Cursor) -> std.bytes.Bytes needs { std.sys.Fs, std.os.Libc } {
+    if !ensure_loaded(mut state, name) {
+        return json_error("INDEX_NOT_FOUND", "Index not found.")
+    }
+    let query = payload.str_or("query", "") catch {
+        std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Invalid query string.") }
+    }
+    if query.len() > MAX_QUERY_BYTES {
+        return json_error("PAYLOAD_TOO_LARGE", "Query exceeded maximum length.")
+    }
+    let max_distance = payload.u64_or("max_distance", 1) catch {
+        std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Invalid max_distance.") }
+    }
+    let raw_limit = payload.u64_or("limit", 50) catch {
+        std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Invalid limit.") }
+    }
+    if raw_limit > MAX_CANDIDATE_LIMIT {
+        return json_error("CANDIDATE_LIMIT_EXCEEDED", "Requested limit exceeded maximum allowed candidates.")
+    }
+    let fields: Vec<str> = []
+    let fields_opt = payload.opt_field("fields") catch {
+        std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Invalid fields array.") }
+    }
+    if fields_opt is .Some(fc) {
+        let cur = fc
+        loop {
+            let elem_opt = cur.next_elem() catch {
+                std.json.Bad { .. } => { break }
+            }
+            let elem = match elem_opt {
+                .Some(e) => e,
+                .None => { break }
+            }
+            let fname = elem.as_str() catch {
+                std.json.Bad { .. } => { continue }
+            }
+            if fields.len() >= MAX_FIELDS_PER_DOC {
+                break
+            }
+            fields.push(move fname)
+        }
+    }
+    let t0 = std.perf.now_ns()
+    let result = match state.indexes.get_view(name) {
+        .Some(idx) => idx.search_fuzzy(query, fields, max_distance, if raw_limit == 0 { 1 } else { raw_limit }),
+        .None => { return json_error("INDEX_NOT_FOUND", "Index not found.") }
+    }
+    let elapsed_us = (std.perf.now_ns() - t0) / 1000
+    let gen = match state.indexes.get_view(name) {
+        .Some(idx) => idx.generation,
+        .None => 0,
+    }
+    let d = std.bytes.Bytes.new()
+    d.push_str("{\"ids\":[")
+    let i: u64 = 0
+    while i < result.ids.len() {
+        if i > 0 {
+            d.push_byte(',')
+        }
+        std.json.push_str(mut d, result.ids[i])
+        i += 1
+    }
+    d.push_str("],\"scores\":[")
+    let j: u64 = 0
+    while j < result.scores.len() {
+        if j > 0 {
+            d.push_byte(',')
+        }
+        d.push_u64(result.scores[j])
+        j += 1
     }
     d.push_str("],\"total_candidates\":")
     d.push_u64(result.total_candidates)

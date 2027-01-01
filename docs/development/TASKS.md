@@ -195,6 +195,6 @@
 - `FS-110` - Package upgrade and rollback tests (DONE: `tests/Feature/UpgradeCompatibilityTest.php` — atomic binary upgrade failure preserves prior binary, idempotent `fastsearch:install --force`)
 - `FS-111` - Synchronization stress tests (DONE: `tests/Integration/SyncAndRecoveryStressTest.php` — 400-record burst + 100 updates + 50 deletes + duplicate outbox events, plus transient engine outage retry/recovery)
 - `FS-112` - Online rebuilding and recovery verification (DONE: `tests/Integration/SyncAndRecoveryStressTest.php` — interrupted uncommitted build `.tmp` cleanup, restart generation continuity, `IndexBuilder::build()` + `compact()`)
-- `FS-113` - Extended reliability testing
+- `FS-113` - Extended reliability testing (DONE: `benchmarks/scenarios/fs113_soak.php` & `benchmarks/results/fs113_soak.json` — 20-cycle upsert/delete/compact/restart soak test, `18,000` final active docs, `0` stale `.tmp`, `all_assertions_passed: true`)
 - `FS-114` - Real-world Laravel project validation
 - `FS-115` - Public beta release

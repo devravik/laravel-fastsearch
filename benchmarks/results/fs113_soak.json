@@ -1,0 +1,133 @@
+{
+    "benchmark": "FS-113 Extended Reliability Soak Test",
+    "timestamp": "2027-01-01T11:28:12+00:00",
+    "cycles": 20,
+    "docs_per_cycle": 1000,
+    "elapsed_sec": 5.9,
+    "final_active_docs": 18000,
+    "final_vm_rss_kb": 9564,
+    "final_rss_anon_kb": 732,
+    "all_assertions_passed": true,
+    "samples": [
+        {
+            "cycle": 1,
+            "active_docs": 900,
+            "vm_rss_kb": 6336,
+            "rss_anon_kb": 3144
+        },
+        {
+            "cycle": 2,
+            "active_docs": 1800,
+            "vm_rss_kb": 9512,
+            "rss_anon_kb": 5960
+        },
+        {
+            "cycle": 3,
+            "active_docs": 2700,
+            "vm_rss_kb": 12140,
+            "rss_anon_kb": 8292
+        },
+        {
+            "cycle": 4,
+            "active_docs": 3600,
+            "vm_rss_kb": 11420,
+            "rss_anon_kb": 7276
+        },
+        {
+            "cycle": 5,
+            "active_docs": 4500,
+            "vm_rss_kb": 33612,
+            "rss_anon_kb": 29172
+        },
+        {
+            "cycle": 6,
+            "active_docs": 5400,
+            "vm_rss_kb": 34724,
+            "rss_anon_kb": 29988
+        },
+        {
+            "cycle": 7,
+            "active_docs": 6300,
+            "vm_rss_kb": 35060,
+            "rss_anon_kb": 30028
+        },
+        {
+            "cycle": 8,
+            "active_docs": 7200,
+            "vm_rss_kb": 35544,
+            "rss_anon_kb": 30216
+        },
+        {
+            "cycle": 9,
+            "active_docs": 8100,
+            "vm_rss_kb": 35884,
+            "rss_anon_kb": 30260
+        },
+        {
+            "cycle": 10,
+            "active_docs": 9000,
+            "vm_rss_kb": 6584,
+            "rss_anon_kb": 724
+        },
+        {
+            "cycle": 11,
+            "active_docs": 9900,
+            "vm_rss_kb": 16556,
+            "rss_anon_kb": 10396
+        },
+        {
+            "cycle": 12,
+            "active_docs": 10800,
+            "vm_rss_kb": 25864,
+            "rss_anon_kb": 19344
+        },
+        {
+            "cycle": 13,
+            "active_docs": 11700,
+            "vm_rss_kb": 27060,
+            "rss_anon_kb": 20244
+        },
+        {
+            "cycle": 14,
+            "active_docs": 12600,
+            "vm_rss_kb": 27520,
+            "rss_anon_kb": 20408
+        },
+        {
+            "cycle": 15,
+            "active_docs": 13500,
+            "vm_rss_kb": 77788,
+            "rss_anon_kb": 70376
+        },
+        {
+            "cycle": 16,
+            "active_docs": 14400,
+            "vm_rss_kb": 78516,
+            "rss_anon_kb": 70808
+        },
+        {
+            "cycle": 17,
+            "active_docs": 15300,
+            "vm_rss_kb": 78952,
+            "rss_anon_kb": 70948
+        },
+        {
+            "cycle": 18,
+            "active_docs": 16200,
+            "vm_rss_kb": 49488,
+            "rss_anon_kb": 41188
+        },
+        {
+            "cycle": 19,
+            "active_docs": 17100,
+            "vm_rss_kb": 49912,
+            "rss_anon_kb": 41316
+        },
+        {
+            "cycle": 20,
+            "active_docs": 18000,
+            "vm_rss_kb": 9564,
+            "rss_anon_kb": 732
+        }
+    ]
+}

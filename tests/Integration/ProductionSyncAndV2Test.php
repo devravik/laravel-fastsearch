@@ -18,6 +18,7 @@ use DevRavik\FastSearch\Scout\TenantContext;
 use DevRavik\FastSearch\Synchronization\ChangeRepository;
 use DevRavik\FastSearch\Synchronization\IndexReconciler;
 use DevRavik\FastSearch\Synchronization\SyncCoordinator;
+use DevRavik\FastSearch\Synchronization\SyncWorker;
 use DevRavik\FastSearch\Synchronization\TriggerManager;
 use DevRavik\FastSearch\Tests\Fixtures\Product;
 use DevRavik\FastSearch\Tests\TestCase;
@@ -471,6 +472,159 @@ final class ProductionSyncAndV2Test extends TestCase
 
         $committed = $engine->search('products', 'Committed', 'contains', [], 10);
         $this->assertCount(1, $committed['ids']);
+    }
+
+    public function test_scout_non_default_connection_nested_transactions_and_post_commit_failure_recovery(): void
+    {
+        $binary = getenv('FASTSEARCH_BINARY');
+        if (! is_string($binary) || $binary === '' || ! is_file($binary)) {
+            $this->markTestSkipped('Set FASTSEARCH_BINARY to run multi-connection transaction test.');
+        }
+
+        // Configure a separate non-default SQLite connection
+        config()->set('database.connections.sqlite_tenant', [
+            'driver' => 'sqlite',
+            'database' => ':memory:',
+            'prefix' => '',
+        ]);
+        DB::purge('sqlite_tenant');
+
+        Schema::connection('sqlite_tenant')->create('products', function ($t): void {
+            $t->id();
+            $t->unsignedBigInteger('tenant_id')->default(1);
+            $t->string('name');
+            $t->string('sku')->nullable();
+            $t->softDeletes();
+            $t->timestamps();
+        });
+
+        $socketPath = $this->tempDir.'/sockets/tenant_txn.sock';
+        $this->lifecycle = new EngineLifecycle($binary, $socketPath, $this->tempDir.'/indexes');
+        $this->lifecycle->start();
+        $this->waitForDaemon($this->lifecycle);
+
+        $engine = new SocketEngine(new SocketConnection($socketPath, 500, 16_777_216, 1000), [
+            'search_ms' => 500,
+            'write_ms' => 10000,
+            'maintenance_ms' => 30000,
+        ]);
+
+        $settings = new ScoutIndexSettings([
+            'products' => [
+                'searchable' => ['name', 'sku'],
+            ],
+        ]);
+        $scoutEngine = new FastSearchScoutEngine(
+            $engine,
+            $settings,
+            new ScoutModelMapper($settings),
+            new ScoutQueryMapper($settings),
+        );
+
+        // 1. Non-default connection rollback must not index
+        try {
+            DB::connection('sqlite_tenant')->transaction(function () use ($scoutEngine): void {
+                $p = new Product(['tenant_id' => 1, 'name' => 'Tenant Rollback', 'sku' => 'TR-1']);
+                $p->setConnection('sqlite_tenant');
+                $p->save();
+                $scoutEngine->update(new EloquentCollection([$p]));
+                throw new \RuntimeException('Rollback tenant');
+            });
+        } catch (\RuntimeException) {
+            // Expected
+        }
+        $this->assertSame(0, Product::on('sqlite_tenant')->count());
+
+        // 2. Nested transaction + multiple changes to same model within one transaction
+        DB::connection('sqlite_tenant')->transaction(function () use ($scoutEngine): void {
+            $p = new Product(['tenant_id' => 1, 'name' => 'Initial Draft', 'sku' => 'MT-1']);
+            $p->setConnection('sqlite_tenant');
+            $p->save();
+            $scoutEngine->update(new EloquentCollection([$p]));
+
+            // Inner savepoint rollback should not leak
+            try {
+                DB::connection('sqlite_tenant')->transaction(function () use ($scoutEngine): void {
+                    $inner = new Product(['tenant_id' => 1, 'name' => 'Inner Rolled Back', 'sku' => 'IRB-1']);
+                    $inner->setConnection('sqlite_tenant');
+                    $inner->save();
+                    $scoutEngine->update(new EloquentCollection([$inner]));
+                    throw new \RuntimeException('Inner rollback');
+                });
+            } catch (\RuntimeException) {
+                // Expected inner rollback
+            }
+
+            // Second update to same model in the outer transaction
+            $p->name = 'Final Committed Name';
+            $p->save();
+            $scoutEngine->update(new EloquentCollection([$p]));
+        });
+
+        $finalRes = $engine->search('products', 'Final Committed Name', 'contains', [], 10);
+        $this->assertCount(1, $finalRes['ids']);
+
+        // 3. Failed native indexing after DB commit preserves SQL record & durable outbox retries safely
+        $this->lifecycle->stop();
+        usleep(100_000);
+
+        $syncFailed = false;
+        try {
+            DB::connection('sqlite_tenant')->transaction(function () use ($scoutEngine): void {
+                $p3 = new Product(['tenant_id' => 1, 'name' => 'Post Commit Failure', 'sku' => 'PCF-1']);
+                $p3->setConnection('sqlite_tenant');
+                $p3->save();
+                $scoutEngine->update(new EloquentCollection([$p3]));
+            });
+        } catch (FastSearchException) {
+            $syncFailed = true;
+        }
+        $this->assertTrue($syncFailed);
+        // SQL commit is preserved despite native engine failure
+        $this->assertSame(1, Product::on('sqlite_tenant')->where('sku', 'PCF-1')->count());
+
+        // Durable outbox mode retains failed change and recovers when daemon restarts
+        $changes = new ChangeRepository(DB::connection('sqlite_tenant'));
+        Schema::connection('sqlite_tenant')->create(ChangeRepository::TABLE, function ($t): void {
+            $t->id();
+            $t->string('index_name');
+            $t->string('record_id');
+            $t->string('operation', 16);
+            $t->unsignedInteger('attempts')->default(0);
+            $t->text('last_error')->nullable();
+            $t->timestamp('available_at')->nullable();
+            $t->timestamp('created_at')->nullable();
+            $t->timestamp('updated_at')->nullable();
+        });
+        $p3 = Product::on('sqlite_tenant')->where('sku', 'PCF-1')->firstOrFail();
+        $changes->record('products', (string) $p3->id, ChangeRepository::OP_UPSERT);
+
+        $registry = new ModelRegistry([Product::class]);
+        $worker = new SyncWorker(
+            $changes,
+            $engine,
+            $registry,
+            new DocumentMapper($registry),
+            100,
+            60,
+        );
+        // Fails safely while daemon is down
+        $failedBatch = $worker->process();
+        $this->assertSame(0, $failedBatch['processed']);
+        $this->assertSame(1, $failedBatch['failed']);
+        $this->assertSame(1, $changes->pendingCount('products'));
+
+        // Restart daemon and force immediate retry availability
+        $this->lifecycle->start();
+        $this->waitForDaemon($this->lifecycle);
+        DB::connection('sqlite_tenant')->table(ChangeRepository::TABLE)->update(['available_at' => now()->subSecond()]);
+
+        config()->set('database.default', 'sqlite_tenant');
+        $this->assertSame(1, $worker->process()['processed']);
+        $this->assertSame(0, $changes->pendingCount('products'));
+        $recovered = $engine->search('products', 'Post Commit Failure', 'contains', [], 10);
+        $this->assertSame([(string) $p3->id], $recovered['ids']);
+        config()->set('database.default', 'testing');
     }
 
     private function waitForDaemon(EngineLifecycle $lifecycle): void

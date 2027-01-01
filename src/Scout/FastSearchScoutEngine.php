@@ -12,7 +12,6 @@ use DevRavik\FastSearch\Synchronization\SyncCoordinator;
 use Illuminate\Database\Eloquent\Collection as EloquentCollection;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Collection;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Support\LazyCollection;
 use Laravel\Scout\Builder;
 use Laravel\Scout\Engines\Engine;
@@ -66,22 +65,14 @@ final class FastSearchScoutEngine extends Engine
         $filterSchema = $this->mapper->inferBatchFilterSchema($first, $indexName, $documents);
         $sortSchema = $schema['sort_schema'];
 
-        $apply = function () use ($indexName, $documents, $filterSchema, $sortSchema): void {
+        $this->runAfterModelCommit($first, function () use ($indexName, $documents, $filterSchema, $sortSchema): void {
             $this->engine->indexBatch($indexName, $documents, $filterSchema, $sortSchema);
             if ($this->engine instanceof SocketEngine) {
                 $this->engine->commitAndConfirm($indexName);
             } else {
                 $this->engine->commit($indexName);
             }
-        };
-
-        if (DB::transactionLevel() > 0) {
-            DB::afterCommit($apply);
-
-            return;
-        }
-
-        $apply();
+        });
     }
 
     /**
@@ -114,17 +105,9 @@ final class FastSearchScoutEngine extends Engine
         }
 
         if ($ids !== []) {
-            $apply = function () use ($indexName, $ids): void {
+            $this->runAfterModelCommit($first, function () use ($indexName, $ids): void {
                 $this->engine->deleteBatch($indexName, $ids);
-            };
-
-            if (DB::transactionLevel() > 0) {
-                DB::afterCommit($apply);
-
-                return;
-            }
-
-            $apply();
+            });
         }
     }
 
@@ -319,5 +302,17 @@ final class FastSearchScoutEngine extends Engine
             'op' => 'and',
             'clauses' => [$tenantClause, $filters],
         ];
+    }
+
+    private function runAfterModelCommit(Model $model, callable $callback): void
+    {
+        $connection = $model->getConnection();
+        if ($connection->transactionLevel() > 0) {
+            $connection->afterCommit($callback);
+
+            return;
+        }
+
+        $callback();
     }
 }

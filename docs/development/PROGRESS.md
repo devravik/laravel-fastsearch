@@ -2,7 +2,7 @@
 
 ## Current milestone
 
-**`M15` (`G15`) Complete** (except `FS-058` fuzzy integration test expansion carried as `P1`) — **`M15` Stages A–G (`FS-120`, `FS-054`–`FS-057`, `FS-060`, `FS-116`–`FS-125`)**, `M13.1` (`FS-126`, `FS-128`, `FS-132`), and `M14` (`G14`) verified. Next: `M13.1` (`FS-129`–`FS-131`), `M11` (`FS-092`), and `M16`/`M17`. See [`docs/streaming-indexing.md`](../streaming-indexing.md) and [`RELEASE_GATES.md`](RELEASE_GATES.md).
+**`M21` (`G21`) Complete** — Production synchronization, `FSS1` v2 compaction metadata preservation, separated timeouts, confirmed async publication, MySQL triggers (`watch`/`unwatch`), `IndexReconciler`, mandatory tenant context, `DB::afterCommit()` multi-connection transaction safety, `m21_mixed_rw.php` 1M mixed read/write benchmark, and `docs/deployment-topology.md` verified (`79/79` PHPUnit + `29/29` Blood native = `108/108` passing tests, `0` skips with Docker `mysql:8.4.4` and FFI). Remaining before beta release: `FS-092` (remote CI re-run), `FS-108` (ARM64 CI build), and optional `M19` performance work (`FS-131`, `FS-144`, `FS-145`, `FS-149`). See [`RELEASE_GATES.md`](RELEASE_GATES.md) and [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md).
 
 Gates `G00`–`G04`, `G08` (alpha), and `G09` (100k native/IPC scope) are passed. `FS-091` (`Apache-2.0` alignment), `FS-093` documentation audit, and `FS-094`–`FS-096` streaming external-merge indexing (`100k` verified) are complete. `FS-092` awaits remote GitHub Actions execution; `M13` covers `1M`–`10M` scale validation and throughput tuning.
 

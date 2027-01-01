@@ -193,8 +193,8 @@
 - `FS-108` - Linux ARM64 release builds
 - `FS-109` - Fresh Laravel 11, 12, and 13 installation tests
 - `FS-110` - Package upgrade and rollback tests
-- `FS-111` - Synchronization stress tests
-- `FS-112` - Online rebuilding and recovery verification
+- `FS-111` - Synchronization stress tests (DONE: `tests/Integration/SyncAndRecoveryStressTest.php` — 400-record burst + 100 updates + 50 deletes + duplicate outbox events, plus transient engine outage retry/recovery)
+- `FS-112` - Online rebuilding and recovery verification (DONE: `tests/Integration/SyncAndRecoveryStressTest.php` — interrupted uncommitted build `.tmp` cleanup, restart generation continuity, `IndexBuilder::build()` + `compact()`)
 - `FS-113` - Extended reliability testing
 - `FS-114` - Real-world Laravel project validation
 - `FS-115` - Public beta release

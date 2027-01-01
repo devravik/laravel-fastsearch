@@ -76,7 +76,7 @@ jobs:
       - name: Install pinned Blood toolchain
         run: |
           ver="${BLOOD_VERSION}"
-          archive="blood-${ver}-linux-aarch64.tar.gz"
+          archive="blood-${ver}-linux-arm64.tar.gz"
           base="https://github.com/anomalyco/blood/releases/download/v${ver}"
           tmp="$(mktemp -d)"
           curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"

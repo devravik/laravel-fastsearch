@@ -2704,16 +2704,25 @@ priv fn mmap_doc_ext_bytes(data: [u8], doc_off: u64) -> [u8] {
 }
 
 pub fn MappedSegment.contains_ext_id(seg: MappedSegment, ext_id: str) -> bool {
+    seg.find_internal_id_by_ext_id(ext_id).is_some()
+}
+
+pub fn MappedSegment.read_stored_json_by_ext_id(seg: MappedSegment, ext_id: str) -> Option<str> {
+    let internal_id = seg.find_internal_id_by_ext_id(ext_id)?
+    seg.read_stored_json(internal_id)
+}
+
+priv fn MappedSegment.find_internal_id_by_ext_id(seg: MappedSegment, ext_id: str) -> Option<u64> {
     let blocks = seg.doc_blocks.view_of()
     if blocks.is_empty() || ext_id.is_empty() {
-        return false
+        return .None
     }
     let data = seg.map.view_of()
     let target_vec = std.bytes.of_str(ext_id)
     let target = target_vec.view_of()
     let first_ext = mmap_doc_ext_bytes(data, blocks[0].offset)
     if cmp_byte_slices(target, first_ext) == Ordering.Less {
-        return false
+        return .None
     }
     let lo: u64 = 0
     let hi = blocks.len()
@@ -2730,26 +2739,26 @@ pub fn MappedSegment.contains_ext_id(seg: MappedSegment, ext_id: str) -> bool {
     let r = std.bytes.Reader.new(data[blk.offset..seg.docs_end])
     let i: u64 = 0
     while i < blk.count {
-        let _ = r.u64_le() ?? return false
-        let ext_len = (r.u16_le() ?? return false).to_u64()
-        let cur_ext = r.take(ext_len) ?? return false
+        let cur_id = r.u64_le() ?? return .None
+        let ext_len = (r.u16_le() ?? return .None).to_u64()
+        let cur_ext = r.take(ext_len) ?? return .None
         let ord = cmp_byte_slices(cur_ext, target)
         if ord == Ordering.Equal {
-            return true
+            return .Some(cur_id)
         }
         if ord == Ordering.Greater {
-            return false
+            return .None
         }
-        let _ = r.u8() ?? return false
-        let fcount = (r.u16_le() ?? return false).to_u64()
+        let _ = r.u8() ?? return .None
+        let fcount = (r.u16_le() ?? return .None).to_u64()
         let fi: u64 = 0
         while fi < fcount {
-            let _ = r.u16_le() ?? return false
-            let vlen = (r.u32_le() ?? return false).to_u64()
-            let _ = r.skip(vlen) ?? return false
+            let _ = r.u16_le() ?? return .None
+            let vlen = (r.u32_le() ?? return .None).to_u64()
+            let _ = r.skip(vlen) ?? return .None
             fi += 1
         }
         i += 1
     }
-    false
+    .None
 }

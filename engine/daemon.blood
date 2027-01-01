@@ -3637,10 +3637,24 @@ priv fn handle_search_snapshot(
             di += 1
         }
         let all_ids: Vec<str> = []
-        let all_stored: Vec<str> = []
         let all_scores: Vec<u64> = []
         let facet_acc: Map<str, Map<str, u64>> = Map.new()
         let any_truncated = false
+
+        let can_early_stop = sort_specs.is_empty() && facet_fields.is_empty()
+        let multi_target: u64 = if can_early_stop {
+            if count_mode == COUNT_MODE_NONE {
+                offset + eff_limit + 1
+            } else if count_mode == COUNT_MODE_BOUNDED && count_limit > 0 {
+                let page_need = offset + eff_limit + 1
+                let bound_need = count_limit + 1
+                if bound_need > page_need { bound_need } else { page_need }
+            } else {
+                0
+            }
+        } else {
+            0
+        }
 
         let rev = segs.len()
         while rev > 0 {
@@ -3649,14 +3663,14 @@ priv fn handle_search_snapshot(
                 query: query.clone(),
                 mode: mode,
                 fields: fields.clone(),
-                limit: MAX_CANDIDATE_LIMIT,
+                limit: if multi_target > 0 { multi_target } else { MAX_CANDIDATE_LIMIT },
             }
             let seg_opts = SearchOptions {
-                paginate: false,
-                include_stored: include_stored,
+                paginate: multi_target > 0,
+                include_stored: false,
                 rank: rank,
-                count_mode: COUNT_MODE_EXACT,
-                count_limit: MAX_CANDIDATE_LIMIT,
+                count_mode: if can_early_stop { count_mode } else { COUNT_MODE_EXACT },
+                count_limit: if can_early_stop { count_limit } else { MAX_CANDIDATE_LIMIT },
             }
             let seg_res = std.sync.Shared.with_mutex(segs[rev], |mut seg| seg.search_native(seg_req, filter_opt.clone(), sort_specs.view_of(), 0, seg_opts, facet_fields.view_of()))
             if seg_res.truncated {
@@ -3672,8 +3686,8 @@ priv fn handle_search_snapshot(
                         if ri < seg_res.scores.len() {
                             all_scores.push(seg_res.scores[ri])
                         }
-                        if ri < seg_res.stored.len() {
-                            all_stored.push(seg_res.stored[ri].clone())
+                        if multi_target > 0 && all_ids.len() >= multi_target {
+                            break
                         }
                     }
                 }
@@ -3698,8 +3712,10 @@ priv fn handle_search_snapshot(
                 }
                 fgi += 1
             }
+            if multi_target > 0 && all_ids.len() >= multi_target {
+                break
+            }
         }
-        release_snapshot_list(move segs)
 
         let total_matches = all_ids.len()
         let out_ids: Vec<str> = []
@@ -3709,15 +3725,26 @@ priv fn handle_search_snapshot(
         let end = if start + eff_limit < total_matches { start + eff_limit } else { total_matches }
         let oi = start
         while oi < end {
-            out_ids.push(all_ids[oi].clone())
+            let oid = all_ids[oi].clone()
+            out_ids.push(oid.clone())
             if oi < all_scores.len() {
                 out_scores.push(all_scores[oi])
             }
-            if oi < all_stored.len() {
-                out_stored.push(all_stored[oi].clone())
+            if include_stored {
+                let sjson = ""
+                let srev = segs.len()
+                while srev > 0 {
+                    srev -= 1
+                    if std.sync.Shared.with_mutex(segs[srev], |mut s| s.read_stored_json_by_ext_id(oid.clone())) is .Some(sj) {
+                        sjson = sj
+                        break
+                    }
+                }
+                out_stored.push(move sjson)
             }
             oi += 1
         }
+        release_snapshot_list(move segs)
         let out_facets: Vec<FacetGroup> = []
         let fki: u64 = 0
         while fki < facet_fields.len() {

@@ -129,6 +129,7 @@ final class FastSearchManager
 
         $this->lastResolution = [
             'index' => $indexName,
+            'policy' => $resolution['policy'],
             'strategy' => $resolution['strategy'],
             'reason' => $resolution['reason'],
             'candidate_count' => count($resolution['ids']),

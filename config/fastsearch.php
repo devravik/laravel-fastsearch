@@ -42,13 +42,21 @@ return [
         'max_attempts' => 5,
     ],
 
+    'search' => [
+        'policy' => env('FASTSEARCH_POLICY', 'native'),
+        'fallback_on_unavailable' => env('FASTSEARCH_FALLBACK_ON_UNAVAILABLE'),
+        'fallback_on_stale_index' => env('FASTSEARCH_FALLBACK_ON_STALE_INDEX'),
+        'fallback_on_candidate_limit' => env('FASTSEARCH_FALLBACK_ON_CANDIDATE_LIMIT'),
+        'fallback_on_active_transaction' => env('FASTSEARCH_FALLBACK_ON_ACTIVE_TRANSACTION'),
+    ],
+
     'fallback' => [
-        'enabled' => true,
-        'on_timeout' => true,
-        'on_unavailable' => true,
-        'on_stale_index' => true,
-        'on_candidate_limit' => true,
-        'on_active_transaction' => true,
+        'enabled' => (bool) env('FASTSEARCH_SQL_FALLBACK', false),
+        'on_timeout' => false,
+        'on_unavailable' => false,
+        'on_stale_index' => false,
+        'on_candidate_limit' => false,
+        'on_active_transaction' => false,
     ],
 
     'profiling' => [

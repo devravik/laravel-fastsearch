@@ -22,7 +22,7 @@ final readonly class CandidateResolver
 
     /**
      * @param  array<int, string>  $columns
-     * @return array{strategy: string, ids: array<int, string>, reason: ?string}
+     * @return array{strategy: string, policy: string, verify_sql: bool, ids: array<int, string>, reason: ?string}
      */
     public function resolve(
         string $index,
@@ -39,22 +39,28 @@ final readonly class CandidateResolver
         if ($decision['strategy'] !== QueryPlanner::STRATEGY_NATIVE) {
             return [
                 'strategy' => QueryPlanner::STRATEGY_SQL_FALLBACK,
+                'policy' => $decision['policy'],
+                'verify_sql' => $decision['verify_sql'],
                 'ids' => [],
                 'reason' => $decision['reason'],
             ];
         }
 
-        $fallbackCfg = is_array($this->config['fallback'] ?? null) ? $this->config['fallback'] : [];
-        $fallbackEnabled = (bool) ($fallbackCfg['enabled'] ?? true);
+        if ($decision['reason'] === 'engine_unavailable') {
+            throw new EngineUnavailableException('FastSearch engine is unavailable and SQL fallback is disabled.');
+        }
+
         $limit = max(1, (int) ($this->config['max_candidate_ids'] ?? 5000));
 
         try {
             $result = $this->engine->search($index, $query, $mode, $columns, $limit);
 
             if ($result['truncated']) {
-                if ($fallbackEnabled && (bool) ($fallbackCfg['on_candidate_limit'] ?? true)) {
+                if ($this->planner->allowsFallbackFor('candidate_limit')) {
                     return [
                         'strategy' => QueryPlanner::STRATEGY_SQL_FALLBACK,
+                        'policy' => $decision['policy'],
+                        'verify_sql' => $decision['verify_sql'],
                         'ids' => [],
                         'reason' => 'candidate_limit_exceeded',
                     ];
@@ -64,31 +70,39 @@ final readonly class CandidateResolver
 
             return [
                 'strategy' => QueryPlanner::STRATEGY_NATIVE,
+                'policy' => $decision['policy'],
+                'verify_sql' => $decision['verify_sql'],
                 'ids' => $result['ids'],
                 'reason' => null,
             ];
         } catch (CandidateLimitExceededException $e) {
-            if ($fallbackEnabled && (bool) ($fallbackCfg['on_candidate_limit'] ?? true)) {
+            if ($this->planner->allowsFallbackFor('candidate_limit')) {
                 return [
                     'strategy' => QueryPlanner::STRATEGY_SQL_FALLBACK,
+                    'policy' => $decision['policy'],
+                    'verify_sql' => $decision['verify_sql'],
                     'ids' => [],
                     'reason' => 'candidate_limit_exceeded',
                 ];
             }
             throw $e;
         } catch (EngineUnavailableException $e) {
-            if ($fallbackEnabled && (bool) ($fallbackCfg['on_unavailable'] ?? true)) {
+            if ($this->planner->allowsFallbackFor('unavailable')) {
                 return [
                     'strategy' => QueryPlanner::STRATEGY_SQL_FALLBACK,
+                    'policy' => $decision['policy'],
+                    'verify_sql' => $decision['verify_sql'],
                     'ids' => [],
                     'reason' => 'engine_unavailable',
                 ];
             }
             throw $e;
         } catch (FastSearchException $e) {
-            if ($fallbackEnabled && (bool) ($fallbackCfg['on_unavailable'] ?? true)) {
+            if ($this->planner->allowsFallbackFor('unavailable')) {
                 return [
                     'strategy' => QueryPlanner::STRATEGY_SQL_FALLBACK,
+                    'policy' => $decision['policy'],
+                    'verify_sql' => $decision['verify_sql'],
                     'ids' => [],
                     'reason' => 'engine_error',
                 ];

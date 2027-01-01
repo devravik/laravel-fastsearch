@@ -17,8 +17,9 @@ A milestone is complete only when its corresponding gate passes with recorded ev
 | `G10` | `M10` | Stable distribution and upgrade process (`v1.0.0`: cross-platform binaries, verified install, docs, CI matrix) | Pending (`M17` remote installer, ARM64, L11–13 fresh installs, release publishing) |
 | `G11` | `M11` | Alpha release blockers closed (license aligned, remote CI green incl. Oracle MySQL `8.0`/`8.4`, docs audited) | In Progress (`FS-091` Apache-2.0 & `FS-093` audit done; `FS-092` awaiting remote CI execution) |
 | `G12` | `M12` | Memory-bounded streaming indexing (internal budget `128 MiB` configurable, 1M/10M parity, temp cleanup, crash recovery) | In Progress (`FS-094`–`FS-096` verified at `100k`: `27/27` native tests, `109.0 MiB` `VmHWM` at `128 MiB` budget / `45.6 MiB` at `8 MiB`; `1M`–`10M` & `50K/sec` tuning remain) |
-| `G13` | `M13` | Million-record scalability verified (100K/1M/5M/10M datasets, constrained VPS 512 MB–4 GB) | Pending |
-| `G14` | `M14` | Non-blocking concurrent search during indexing/compaction/rebuild with bounded tail latency | Pending |
+| `G13` | `M13` | Million-record scalability verified (100K/1M/5M/10M datasets, constrained VPS 512 MB–4 GB) | In Progress (`100K`–`5M` parity/latency verified; `10M` benchmark, `50K docs/sec` target, and constrained-memory deployment verification outstanding) |
+| `G13.1` | `M13.1` | Large index residency optimization (`RssAnon`/`RssFile`/`PSS` profiled, lazy/bounded segment init, cgroup validation, 2/4/8 concurrent same-index readers, 10M benchmark) | Pending |
+| `G14` | `M14` | Non-blocking concurrent search during indexing/compaction/rebuild with bounded tail latency | Passed (`ConcurrentDaemonTest` + `m14_concurrency.php`: `0.142 ms` p99 during 200K index+commit, `0.210 ms` p99 during 200K compact; same-index reader scaling tracked in `FS-132`) |
 | `G15` | `M15` | First-class Scout driver, Direct Search, persisted native bitmap/numeric filters, stored docs, native sorting/pagination, configurable SQL policies (`native`/`verified`/`fallback`), and direct-search authorization | Pending |
 | `G16` | `M16` | Reproducible end-to-end Eloquent benchmarks vs FULLTEXT, Scout, FTS5, Meilisearch, Typesense | Pending |
 | `G17` | `M17` | Production deployment & public beta (remote verified installer, ARM64, fresh L11–13 installs, extended reliability) | Pending |

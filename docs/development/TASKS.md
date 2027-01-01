@@ -1,6 +1,6 @@
 # Task Index
 
-> Authoritative individual task state should live in GitHub Issues (`.github/ISSUE_TEMPLATE/development-task.md`). This file provides the master task breakdown (`FS-001`–`FS-125`).
+> Authoritative individual task state should live in GitHub Issues (`.github/ISSUE_TEMPLATE/development-task.md`). This file provides the master task breakdown (`FS-001`–`FS-132`).
 
 ## M00 - Project Foundation (`P0`)
 
@@ -139,15 +139,25 @@
 
 ## M13 - Million-Record Scalability (`P0`)
 
-- `FS-097` - Large benchmark datasets (100K, 1M, 5M, 10M realistic names, emails, SKUs, descriptions)
-- `FS-098` - Index scalability measurements (size, build time, peak memory, cold/warm latency, CPU, update/compaction overhead)
-- `FS-099` - Constrained server validation (512 MB/1 vCPU, 1 GB/1 vCPU, 2 GB/2 vCPU, 4 GB/4 vCPU with MySQL + PHP-FPM + FastSearch)
+- `FS-097` - Large benchmark datasets (DONE: `benchmarks/generators/DatasetGenerator.php` streaming generator with deterministic parity needles)
+- `FS-098` - Index scalability measurements (IN PROGRESS: `100K`, `1M`, `5M` measured via `benchmarks/scenarios/m13_scale.php`; `10M` and `50K docs/sec` target tracked in `M13.1`)
+- `FS-099` - Constrained server validation (IN PROGRESS: `32`/`128`/`256 MiB` streaming budgets verified at `1M` docs; cgroup constrained-memory deployment validation tracked in `FS-129`)
+
+## M13.1 - Large Index Residency Optimization (`P0`)
+
+- `FS-126` - Profile mapped segment memory composition (DONE: `benchmarks/scenarios/m13_1_profile.php`, `fs126_100k.json`, `fs126_1m.json` — at `1M` docs: `3,040 KB` idle before search; on `MappedSegment.open_path`, `126,152 KB` `RssAnon` + `369,124 KB` `RssShmem` tmpfs mmap = `496,972 KB` `VmRSS`)
+- `FS-127` - Optimize eager segment initialization and validation (`P0`)
+- `FS-128` - Evaluate lazy dictionary and posting-list access (`P0`)
+- `FS-129` - Validate under constrained system memory (`P0`, cgroup `memory.current`/`memory.peak`)
+- `FS-130` - Complete 10M-record scalability benchmark (`P0`)
+- `FS-131` - Recover indexing throughput towards 50K docs/sec (`P1`)
+- `FS-132` - Verify concurrent same-index readers and generation lifecycle (`P0`, 2/4/8 concurrent readers, mutex contention)
 
 ## M14 - Non-Blocking Search and Indexing (`P0`)
 
-- `FS-100` - Separate execution paths (reads vs writes, bounded indexing queue, immutable reader snapshots, prioritization)
-- `FS-101` - Concurrent reader handling (Blood concurrency primitives, bounded simultaneous requests, snapshot lifetime, graceful shutdown)
-- `FS-102` - Online maintenance benchmarks (search during indexing, compaction, rebuilding, sync; p95/p99 tail latency)
+- `FS-100` - Separate execution paths (DONE: dedicated writer worker, bounded `write_ch = 32` / `accept_ch = 64`, per-index `Shared<Mutex<MappedSegment>>` snapshots, atomic swap)
+- `FS-101` - Concurrent reader handling (DONE: `std.tasks.PoolTasks` with `MAX_READ_WORKERS = 8`, graceful `shutdown` + `.tmp/` cleanup, `ConcurrentDaemonTest.php`)
+- `FS-102` - Online maintenance benchmarks (DONE: `benchmarks/scenarios/m14_concurrency.php` + `benchmarks/results/m14_concurrency.json`: `0.142 ms` p99 during 200K index+commit, `0.210 ms` p99 during 200K compact)
 
 ## M15 - First-Class Scout, Direct Search & Native Filter Integration (`P0`)
 
@@ -163,7 +173,7 @@
 - `FS-117` - Direct native search builder (`P0`, `src/Search/DirectSearchBuilder.php`, `SearchResult.php`, `SearchHit.php`, `src/Facades/FastSearch.php`)
 - `FS-118` - Native sorting (`P0`)
 - `FS-119` - Native pagination and result counts (`P0`)
-- `FS-120` - Configurable SQL search policies (`P0`, `native` default / `verified` / `fallback`)
+- `FS-120` - Configurable SQL search policies (DONE: `native` default / `verified` / `fallback` in `config/fastsearch.php`, `QueryPlanner`, `CandidateResolver`, `SearchBuilder`; verified zero SQL `LIKE` in `native` mode via `EloquentSearchTest` & `QueryPlannerTest`)
 - `FS-121` - Scout migration compatibility tests (`P0`)
 - `FS-122` - Faceted search and aggregation (`P1`)
 - `FS-123` - Direct search authorization (`P0`, pre-pagination tenant restrictions, no unauthorized stored docs/counts/facets)

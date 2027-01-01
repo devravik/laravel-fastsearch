@@ -22,7 +22,7 @@ final class SearchBuilder
      *
      * @param  Builder<TModel>  $builder
      * @param  array<int, string>  $columns
-     * @param  array{strategy: string, ids: array<int, string>, reason: ?string}  $resolution
+     * @param  array{strategy: string, policy?: string, verify_sql?: bool, ids: array<int, string>, reason: ?string}  $resolution
      * @return Builder<TModel>
      */
     public function apply(
@@ -54,6 +54,11 @@ final class SearchBuilder
             }
 
             $qualifiedKey = $model->getQualifiedKeyName();
+            $verifySql = (bool) ($resolution['verify_sql'] ?? false);
+
+            if (! $verifySql) {
+                return $builder->whereIn($qualifiedKey, $ids);
+            }
 
             return $builder->where(function (Builder $group) use ($qualifiedKey, $ids, $qualifiedColumns, $trimmed, $mode): void {
                 $group->whereIn($qualifiedKey, $ids);

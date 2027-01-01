@@ -25,6 +25,7 @@
 | `M11` | Close alpha release blockers | `P0` | `G11` | License decision, remote CI matrix + Oracle MySQL `8.0`/`8.4`, docs audit |
 | `M12` | Memory-bounded indexing | `P0` | `G12` | Streaming runs (`FSR1`), external k-way merge, `128 MiB` configurable budget |
 | `M13` | Million-record scalability | `P0` | `G13` | 100K/1M/5M/10M datasets and constrained VPS validation |
+| `M13.1` | Large index residency optimization | `P0` | `G13.1` | Profile `RssAnon`/`RssFile`/`PSS`, lazy segment init, cgroups, 10M scale, `FS-126`–`FS-132` |
 | `M14` | Non-blocking search and indexing | `P0` | `G14` | Separated read/write paths, concurrent readers, online maintenance tail latency |
 | `M15` | First-class Scout, Direct Search & native filters | `P0` | `G15` | Complete `M07` (`FS-054`–`FS-058`, `FS-060`) + Direct Search, stored docs, native sorting/pagination, SQL policies, Scout migration (`FS-116`–`FS-125`) |
 | `M16` | Competitive application benchmarks | `P1` | `G16` | End-to-end Eloquent vs FULLTEXT/Scout/FTS5/Meilisearch/Typesense |
@@ -35,4 +36,4 @@
 1. `M00` (Foundation) → `M01` (Feasibility Gate `G01`).
 2. `M02` (Core Search), `M03` (Persistent Storage), `M04` (Daemon & Protocol), `M05` (Laravel Integration).
 3. `M06`–`M10` initial implementation complete at functional alpha level.
-4. Production path: `M11` (Alpha Blockers) → `M12` (Memory-Bounded Indexing) → `M13` (1M–10M Scalability) → `M14` (Non-Blocking Concurrency) → `M15` (Native Filters) → `M16` (End-to-End Competitive Benchmarks) → `M17` (Production Beta).
+4. Production path: `M11` (Alpha Blockers) → `M12` (Memory-Bounded Indexing) → `M13` (Scalability) → `M13.1` (Large Index Residency Optimization) & `M14` (Non-Blocking Concurrency) → `M15` (Stages A–G: Native-first policies, extensible storage, persistent filters, stored docs, Direct Search, Scout driver, facets) → `M16` (End-to-End Competitive Benchmarks) → `M17` (Production Beta).

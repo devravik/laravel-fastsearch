@@ -5,8 +5,11 @@ declare(strict_types=1);
 namespace DevRavik\FastSearch\Tests\Feature;
 
 use DevRavik\FastSearch\Contracts\EngineInterface;
+use DevRavik\FastSearch\Exceptions\CandidateLimitExceededException;
+use DevRavik\FastSearch\Exceptions\EngineUnavailableException;
 use DevRavik\FastSearch\Exceptions\FastSearchException;
 use DevRavik\FastSearch\FastSearchManager;
+use DevRavik\FastSearch\Query\CandidateResolver;
 use DevRavik\FastSearch\Query\QueryPlanner;
 use DevRavik\FastSearch\Synchronization\ChangeRepository;
 use DevRavik\FastSearch\Tests\Fixtures\FakeEngine;
@@ -126,10 +129,14 @@ final class EloquentSearchTest extends TestCase
         $this->assertSame(1, $this->fakeEngine->commitCount);
     }
 
-    public function test_native_acceleration_preserves_tenant_isolation_soft_deletes_and_pagination(): void
+    public function test_native_policy_never_executes_sql_like_and_preserves_tenant_soft_deletes_and_pagination(): void
     {
-        // Even if the native engine returns cross-tenant and soft-deleted IDs, SQL enforces authority.
-        $this->fakeEngine->forcedSearchIds = ['1', '2', '3', '4'];
+        // Native mode trusts Blood candidate IDs for text matching without executing SQL LIKE,
+        // while SQL still enforces tenant isolation, soft deletes, and exact pagination.
+        $this->fakeEngine->forcedSearchIds = ['1', '3', '4'];
+
+        DB::flushQueryLog();
+        DB::enableQueryLog();
 
         $page = Product::query()
             ->where('tenant_id', 1)
@@ -137,16 +144,57 @@ final class EloquentSearchTest extends TestCase
             ->orderBy('id')
             ->paginate(1);
 
+        $queries = DB::getQueryLog();
+        DB::disableQueryLog();
+
+        foreach ($queries as $q) {
+            $this->assertStringNotContainsStringIgnoringCase('like', $q['query'], 'Native mode must not execute SQL LIKE text matching.');
+        }
+
         $manager = $this->app->make(FastSearchManager::class);
         $resolution = $manager->lastResolution();
 
+        $this->assertSame(QueryPlanner::POLICY_NATIVE, $resolution['policy'] ?? null);
         $this->assertSame(QueryPlanner::STRATEGY_NATIVE, $resolution['strategy'] ?? null);
         $this->assertSame(1, $page->total());
         $this->assertSame(['Apple iPhone 16 Pro'], $page->pluck('name')->all());
     }
 
-    public function test_native_false_positives_and_empty_ids_are_handled_exactly(): void
+    public function test_native_policy_throws_explicit_errors_instead_of_silent_fallback(): void
     {
+        $this->fakeEngine->available = false;
+        try {
+            Product::query()->where('tenant_id', 1)->fastSearch('iphone')->get();
+            $this->fail('Expected EngineUnavailableException in native mode.');
+        } catch (EngineUnavailableException) {
+            $this->addToAssertionCount(1);
+        }
+
+        $this->fakeEngine->available = true;
+        $this->fakeEngine->simulateTruncated = true;
+        try {
+            Product::query()->where('tenant_id', 1)->fastSearch('iphone')->get();
+            $this->fail('Expected CandidateLimitExceededException in native mode.');
+        } catch (CandidateLimitExceededException) {
+            $this->addToAssertionCount(1);
+        }
+        $this->fakeEngine->simulateTruncated = false;
+
+        try {
+            Product::query()->fastSearch('iphone', ['name'], 'fuzzy')->get();
+            $this->fail('Expected FastSearchException for unsupported mode in native mode.');
+        } catch (FastSearchException) {
+            $this->addToAssertionCount(1);
+        }
+    }
+
+    public function test_verified_policy_verifies_candidates_and_empty_ids_in_sql(): void
+    {
+        $this->app['config']->set('fastsearch.search.policy', QueryPlanner::POLICY_VERIFIED);
+        $this->app->forgetInstance(QueryPlanner::class);
+        $this->app->forgetInstance(CandidateResolver::class);
+        $this->app->forgetInstance(FastSearchManager::class);
+
         $this->fakeEngine->forcedSearchIds = ['1', '2', '5'];
         $hits = Product::query()->fastSearch('samsung')->pluck('sku')->all();
         $this->assertSame(['SAM-S25'], $hits);
@@ -170,8 +218,13 @@ final class EloquentSearchTest extends TestCase
         $this->assertSame(['MUG-01'], Product::query()->fastSearch('Café', ['name'])->pluck('sku')->all());
     }
 
-    public function test_falls_back_to_sql_when_engine_unavailable_or_truncated_or_in_transaction(): void
+    public function test_falls_back_to_sql_when_fallback_policy_enabled_on_unavailable_truncated_or_transaction(): void
     {
+        $this->app['config']->set('fastsearch.search.policy', QueryPlanner::POLICY_FALLBACK);
+        $this->app->forgetInstance(QueryPlanner::class);
+        $this->app->forgetInstance(CandidateResolver::class);
+        $this->app->forgetInstance(FastSearchManager::class);
+
         $manager = $this->app->make(FastSearchManager::class);
 
         // 1. Engine unavailable
@@ -199,10 +252,13 @@ final class EloquentSearchTest extends TestCase
         });
     }
 
-    public function test_falls_back_when_outbox_index_lag_exceeds_threshold(): void
+    public function test_falls_back_when_outbox_index_lag_exceeds_threshold_under_fallback_policy(): void
     {
         $this->app['config']->set('fastsearch.sync.driver', 'outbox');
-        // Rebuild manager singleton so it picks up updated config
+        $this->app['config']->set('fastsearch.search.policy', QueryPlanner::POLICY_FALLBACK);
+        // Rebuild manager singletons so they pick up updated config
+        $this->app->forgetInstance(QueryPlanner::class);
+        $this->app->forgetInstance(CandidateResolver::class);
         $this->app->forgetInstance(FastSearchManager::class);
 
         DB::table(ChangeRepository::TABLE)->insert([

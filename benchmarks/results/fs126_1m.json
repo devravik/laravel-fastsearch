@@ -1,0 +1,87 @@
+{
+    "timestamp_utc": "2027-01-01T09:49:49Z",
+    "dataset_docs": 1000000,
+    "memory_budget_mb": 128,
+    "segment_bytes": 377006845,
+    "cold_search_ms": 237.184,
+    "stages": {
+        "idle": {
+            "vm_rss_kb": 2972,
+            "vm_hwm_kb": 2972,
+            "rss_anon_kb": 444,
+            "rss_file_kb": 1632,
+            "rss_shmem_kb": 896,
+            "pss_kb": 899,
+            "private_dirty_kb": 444,
+            "private_clean_kb": 0,
+            "shared_clean_kb": 1632,
+            "minflt": 168,
+            "majflt": 0
+        },
+        "after_index_batch": {
+            "vm_rss_kb": 48028,
+            "vm_hwm_kb": 69680,
+            "rss_anon_kb": 45308,
+            "rss_file_kb": 1760,
+            "rss_shmem_kb": 960,
+            "pss_kb": 46276,
+            "private_dirty_kb": 46268,
+            "private_clean_kb": 0,
+            "shared_clean_kb": 1760,
+            "minflt": 216466,
+            "majflt": 0
+        },
+        "after_commit": {
+            "vm_rss_kb": 542664,
+            "vm_hwm_kb": 542664,
+            "rss_anon_kb": 171772,
+            "rss_file_kb": 1760,
+            "rss_shmem_kb": 369132,
+            "pss_kb": 540912,
+            "private_dirty_kb": 540904,
+            "private_clean_kb": 0,
+            "shared_clean_kb": 1760,
+            "minflt": 286001,
+            "majflt": 0
+        },
+        "cold_before_search": {
+            "vm_rss_kb": 3040,
+            "vm_hwm_kb": 3040,
+            "rss_anon_kb": 456,
+            "rss_file_kb": 1632,
+            "rss_shmem_kb": 952,
+            "pss_kb": 1415,
+            "private_dirty_kb": 1408,
+            "private_clean_kb": 0,
+            "shared_clean_kb": 1632,
+            "minflt": 170,
+            "majflt": 0
+        },
+        "cold_after_search": {
+            "vm_rss_kb": 496972,
+            "vm_hwm_kb": 496972,
+            "rss_anon_kb": 126152,
+            "rss_file_kb": 1696,
+            "rss_shmem_kb": 369124,
+            "pss_kb": 495284,
+            "private_dirty_kb": 495276,
+            "private_clean_kb": 0,
+            "shared_clean_kb": 1696,
+            "minflt": 41425,
+            "majflt": 0
+        },
+        "after_warm_searches": {
+            "vm_rss_kb": 498940,
+            "vm_hwm_kb": 498940,
+            "rss_anon_kb": 128056,
+            "rss_file_kb": 1760,
+            "rss_shmem_kb": 369124,
+            "pss_kb": 497188,
+            "private_dirty_kb": 497180,
+            "private_clean_kb": 0,
+            "shared_clean_kb": 1760,
+            "minflt": 41916,
+            "majflt": 0
+        }
+    }
+}

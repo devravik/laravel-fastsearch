@@ -373,13 +373,16 @@ Run `fastsearchd` in your app image or sidecar sharing a socket volume (`/run/fa
 
 ## Contributing
 
-See [docs/development/TASKS.md](docs/development/TASKS.md) and [AGENTS.md](AGENTS.md) for contributor guidelines, Blood toolchain setup (`0.0.28`), and test suites (`phpunit`, `phpstan`, `pint`, `blood test`).
+Contributions are welcome via forks and pull requests! Please read [CONTRIBUTING.md](CONTRIBUTING.md), our [Code of Conduct](CODE_OF_CONDUCT.md), and [AGENTS.md](AGENTS.md) before opening a PR.
+
+- **Local checks**: Run `composer validate --strict`, `composer lint`, `composer analyse`, `composer test`, and `cd engine && blood check && blood lint && blood test --engine native --all-reaching`.
+- **Pull requests**: Target `main` using the PR template; all `CI Gate` checks must pass before merge.
 
 ---
 
 ## Security
 
-Report security vulnerabilities privately per [docs/security.md](docs/security.md).
+Do **not** open public issues for security vulnerabilities. Report vulnerabilities privately via [GitHub Security Advisories](https://github.com/devravik/laravel-fastsearch/security/advisories/new) as described in [SECURITY.md](SECURITY.md).
 
 ---
 

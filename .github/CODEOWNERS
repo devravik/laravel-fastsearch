@@ -1,0 +1,21 @@
+# Default repository ownership
+*                       @devravik
+
+# Native search engine
+/engine/                @devravik
+
+# Laravel package
+/src/                   @devravik
+/config/                @devravik
+
+# Database and synchronization
+/database/              @devravik
+
+# Build and release infrastructure
+/.github/               @devravik
+/composer.json          @devravik
+/AGENTS.md              @devravik
+
+# Security and licensing
+/LICENSE                @devravik
+/SECURITY.md            @devravik

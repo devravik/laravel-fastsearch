@@ -1,0 +1,26 @@
+name: Performance Issue
+description: Report a latency, throughput, or memory regression
+title: "[Perf]: "
+labels: ["performance"]
+body:
+  - type: textarea
+    id: workload
+    attributes:
+      label: Workload & Dataset
+      description: Dataset size, query mode (Scout / Direct / Eloquent), filters, sorting, and count mode.
+    validations:
+      required: true
+  - type: textarea
+    id: measurements
+    attributes:
+      label: Measurements
+      description: Observed p50/p95/p99 latency, QPS, or RSS memory usage.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Package version, CPU, RAM, disk type, PHP version, and `fastsearch:doctor` status.
+    validations:
+      required: true

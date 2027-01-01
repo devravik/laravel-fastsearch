@@ -1,0 +1,179 @@
+{
+    "benchmark": "M16 Competitive Application Workload Matrix (FS-103, FS-104, FS-105)",
+    "timestamp": "2027-01-01T11:26:32+00:00",
+    "environment": {
+        "cpu": "12th Gen Intel(R) Core(TM) i5-12400",
+        "cores": 12,
+        "php_version": "8.5.4",
+        "laravel_version": "13.50.0",
+        "blood_version": "blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)",
+        "sqlite_version": "3.46.1",
+        "docs": 50000,
+        "warmup": 5,
+        "iterations": 50,
+        "seed_elapsed_ms": 2329.1,
+        "native_index_bytes": 25116754,
+        "daemon_vm_rss_kb": 117024,
+        "daemon_rss_anon_kb": 89580,
+        "not_installed_external_engines": [
+            "meilisearch",
+            "typesense",
+            "oracle_mysql_8"
+        ]
+    },
+    "matrix": [
+        {
+            "workload": "exact",
+            "engine": "sqlite_like",
+            "p50_ms": 7.818,
+            "p95_ms": 8.366,
+            "p99_ms": 8.399,
+            "total_hits": 1,
+            "sql_queries_per_search": 2
+        },
+        {
+            "workload": "exact",
+            "engine": "mode_a_eloquent_fastsearch",
+            "p50_ms": 0.182,
+            "p95_ms": 0.192,
+            "p99_ms": 0.231,
+            "total_hits": 1,
+            "sql_queries_per_search": 2
+        },
+        {
+            "workload": "exact",
+            "engine": "mode_c_direct_native",
+            "p50_ms": 0.027,
+            "p95_ms": 0.029,
+            "p99_ms": 0.03,
+            "total_hits": 1,
+            "sql_queries_per_search": 0
+        },
+        {
+            "workload": "prefix",
+            "engine": "sqlite_like",
+            "p50_ms": 3.525,
+            "p95_ms": 3.82,
+            "p99_ms": 3.857,
+            "total_hits": 4978,
+            "sql_queries_per_search": 2
+        },
+        {
+            "workload": "prefix",
+            "engine": "mode_a_eloquent_fastsearch",
+            "p50_ms": 19.492,
+            "p95_ms": 22.76,
+            "p99_ms": 23.26,
+            "total_hits": 4978,
+            "sql_queries_per_search": 2
+        },
+        {
+            "workload": "prefix",
+            "engine": "mode_c_direct_native",
+            "p50_ms": 17.255,
+            "p95_ms": 17.661,
+            "p99_ms": 17.682,
+            "total_hits": 4978,
+            "sql_queries_per_search": 0
+        },
+        {
+            "workload": "contains",
+            "engine": "sqlite_like",
+            "p50_ms": 8.163,
+            "p95_ms": 8.412,
+            "p99_ms": 8.442,
+            "total_hits": 4978,
+            "sql_queries_per_search": 2
+        },
+        {
+            "workload": "contains",
+            "engine": "sqlite_fts5",
+            "p50_ms": 2.076,
+            "p95_ms": 2.316,
+            "p99_ms": 2.378,
+            "total_hits": 4978,
+            "sql_queries_per_search": 2
+        },
+        {
+            "workload": "contains",
+            "engine": "mode_a_eloquent_fastsearch",
+            "p50_ms": 12.278,
+            "p95_ms": 12.645,
+            "p99_ms": 12.851,
+            "total_hits": 4978,
+            "sql_queries_per_search": 2
+        },
+        {
+            "workload": "contains",
+            "engine": "mode_b_laravel_scout",
+            "p50_ms": 11.163,
+            "p95_ms": 11.712,
+            "p99_ms": 11.768,
+            "total_hits": 4978,
+            "sql_queries_per_search": 1
+        },
+        {
+            "workload": "contains",
+            "engine": "mode_c_direct_native",
+            "p50_ms": 11.038,
+            "p95_ms": 11.36,
+            "p99_ms": 11.437,
+            "total_hits": 4978,
+            "sql_queries_per_search": 0
+        },
+        {
+            "workload": "fuzzy_d1",
+            "engine": "native_fuzzy",
+            "p50_ms": 0.993,
+            "p95_ms": 1.051,
+            "p99_ms": 1.064,
+            "total_hits": 3,
+            "sql_queries_per_search": 0
+        },
+        {
+            "workload": "filtered_sorted_paginated",
+            "engine": "sqlite_like",
+            "p50_ms": 12.256,
+            "p95_ms": 12.895,
+            "p99_ms": 13.082,
+            "total_hits": 250,
+            "sql_queries_per_search": 2
+        },
+        {
+            "workload": "filtered_sorted_paginated",
+            "engine": "mode_a_eloquent_fastsearch",
+            "p50_ms": 17.367,
+            "p95_ms": 17.839,
+            "p99_ms": 17.966,
+            "total_hits": 250,
+            "sql_queries_per_search": 2
+        },
+        {
+            "workload": "filtered_sorted_paginated",
+            "engine": "mode_b_laravel_scout",
+            "p50_ms": 0.717,
+            "p95_ms": 0.804,
+            "p99_ms": 0.842,
+            "total_hits": 250,
+            "sql_queries_per_search": 1
+        },
+        {
+            "workload": "filtered_sorted_paginated",
+            "engine": "mode_c_direct_native",
+            "p50_ms": 0.489,
+            "p95_ms": 0.705,
+            "p99_ms": 0.726,
+            "total_hits": 250,
+            "sql_queries_per_search": 0
+        },
+        {
+            "workload": "faceted_search",
+            "engine": "mode_c_direct_native",
+            "p50_ms": 0.936,
+            "p95_ms": 0.988,
+            "p99_ms": 1.021,
+            "total_hits": 250,
+            "sql_queries_per_search": 0
+        }
+    ]
+}

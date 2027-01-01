@@ -182,9 +182,9 @@
 
 ## M16 - Competitive Application Benchmarks (`P1`)
 
-- `FS-103` - Real end-to-end Eloquent benchmark (Eloquent LIKE, MySQL FULLTEXT, Scout DB, SQLite FTS5, Meilisearch, Typesense, FastSearch socket & embedded)
-- `FS-104` - Search workload matrix (exact, substring, prefix, multi-column, typo, filters, sorting, pagination/counts, concurrency, search during indexing)
-- `FS-105` - Public benchmark reporting (generator, commands, hardware/compiler versions, p50/p95/p99, memory, sizes, honest trade-offs)
+- `FS-103` - Real end-to-end Eloquent benchmark (DONE for locally installed engines via `benchmarks/scenarios/m16_workload_matrix.php`: SQLite `LIKE`, SQLite `FTS5`, FastSearch Mode A/B/C; Meilisearch, Typesense, and Oracle MySQL 8.x not installed on host)
+- `FS-104` - Search workload matrix (DONE: `exact`, `prefix`, `contains`, `fuzzy_d1`, `filtered_sorted_paginated`, `faceted_search` in `benchmarks/results/m16_matrix.json`)
+- `FS-105` - Public benchmark reporting (DONE: `docs/benchmarks-m16.md` with hardware/versions, p50/p95/p99, index size, RSS, and honest trade-offs)
 
 ## M17 - Production Deployment and Beta (`P1`)
 

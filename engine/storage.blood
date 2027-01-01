@@ -452,7 +452,8 @@ pub fn load_segment_mmap(name: str, path: str) -> SearchIndex needs { std.os.Lib
 pub fn verify_segment_mmap(path: str) -> (u64, u64) needs { std.os.Libc } fails { StorageError, std.os.Errno } {
     let mapped = std.os.mmap_ro(path)?
     let res = try {
-        verify_segment_bundle(mapped.view_of())?
+        let (dc, pl, _ver) = verify_segment_bundle_any(mapped.view_of())?
+        (dc, pl)
     } catch {
         StorageError.Truncated => {
             let _ = close_map_quiet(move mapped)

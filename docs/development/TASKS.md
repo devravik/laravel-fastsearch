@@ -198,3 +198,16 @@
 - `FS-113` - Extended reliability testing (DONE: `benchmarks/scenarios/fs113_soak.php` & `benchmarks/results/fs113_soak.json` — 20-cycle upsert/delete/compact/restart soak test, `18,000` final active docs, `0` stale `.tmp`, `all_assertions_passed: true`)
 - `FS-114` - Real-world Laravel project validation
 - `FS-115` - Public beta release
+
+## M18 - Competitive Query Performance (`P0`)
+
+- `FS-133` - Profile broad prefix and substring query bottlenecks (`> 1,000` hits)
+- `FS-134` - Optimize broad prefix dictionary range scanning (`SparseTermBlock` + bounded candidate collection)
+- `FS-135` - Optimize broad substring trigram intersection (`mmap` posting-list intersection without full candidate materialization)
+- `FS-136` - Bounded top-K ranking & early-exit scoring (`rank` + `limit`/`offset`)
+- `FS-137` - Native pagination & exact result counting fast-path (avoid decoding/hydrating non-page hits)
+- `FS-138` - Optimize Eloquent `Mode A` candidate execution (avoid oversized SQL `WHERE IN` bottlenecks when native filters/pagination apply)
+- `FS-139` - Reproducible Docker competitor suite (`mysql:8.4.4`, `meilisearch:v1.12.8`, `typesense:27.1`)
+- `FS-140` - Head-to-head workload matrix vs MySQL `FULLTEXT`, Meilisearch, and Typesense (p50/p95/p99, QPS, indexing throughput, memory, index size, parity)
+- `FS-141` - Production reliability & fault-injection suite (process crashes, interrupted merges, concurrent generation replacement, disk limits, sync lag, authorization)
+- `FS-142` - Pre-beta release-gate reconciliation & documentation audit

@@ -1,0 +1,115 @@
+<?php
+
+declare(strict_types=1);
+
+namespace DevRavik\FastSearch\Search;
+
+use ArrayIterator;
+use Countable;
+use Illuminate\Pagination\LengthAwarePaginator;
+use IteratorAggregate;
+use Traversable;
+
+/**
+ * @implements IteratorAggregate<int, SearchHit>
+ */
+final readonly class SearchResult implements Countable, IteratorAggregate
+{
+    /**
+     * @param  array<int, SearchHit>  $hits
+     */
+    public function __construct(
+        private array $hits,
+        private int $total,
+        private int $perPage,
+        private int $currentPage,
+        private int $latencyUs = 0,
+        private ?int $generation = null,
+    ) {}
+
+    /**
+     * @return array<int, SearchHit>
+     */
+    public function hits(): array
+    {
+        return $this->hits;
+    }
+
+    /**
+     * @return array<int, string>
+     */
+    public function ids(): array
+    {
+        $ids = [];
+        foreach ($this->hits as $hit) {
+            $ids[] = $hit->id();
+        }
+
+        return $ids;
+    }
+
+    public function total(): int
+    {
+        return $this->total;
+    }
+
+    public function perPage(): int
+    {
+        return $this->perPage;
+    }
+
+    public function currentPage(): int
+    {
+        return $this->currentPage;
+    }
+
+    public function lastPage(): int
+    {
+        if ($this->total <= 0) {
+            return 1;
+        }
+
+        return max(1, (int) ceil($this->total / max(1, $this->perPage)));
+    }
+
+    public function latencyUs(): int
+    {
+        return $this->latencyUs;
+    }
+
+    public function generation(): ?int
+    {
+        return $this->generation;
+    }
+
+    public function count(): int
+    {
+        return count($this->hits);
+    }
+
+    public function isEmpty(): bool
+    {
+        return $this->hits === [];
+    }
+
+    /**
+     * @return Traversable<int, SearchHit>
+     */
+    public function getIterator(): Traversable
+    {
+        return new ArrayIterator($this->hits);
+    }
+
+    /**
+     * @return LengthAwarePaginator<int, SearchHit>
+     */
+    public function toPaginator(): LengthAwarePaginator
+    {
+        return new LengthAwarePaginator(
+            $this->hits,
+            $this->total,
+            $this->perPage,
+            $this->currentPage,
+        );
+    }
+}

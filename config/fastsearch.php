@@ -50,6 +50,11 @@ return [
         'fallback_on_active_transaction' => env('FASTSEARCH_FALLBACK_ON_ACTIVE_TRANSACTION'),
     ],
 
+    'direct_search' => [
+        'require_tenant' => (bool) env('FASTSEARCH_DIRECT_REQUIRE_TENANT', false),
+        'tenant_column' => env('FASTSEARCH_TENANT_COLUMN', 'tenant_id'),
+    ],
+
     'fallback' => [
         'enabled' => (bool) env('FASTSEARCH_SQL_FALLBACK', false),
         'on_timeout' => false,

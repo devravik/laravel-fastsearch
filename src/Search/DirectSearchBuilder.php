@@ -1,0 +1,344 @@
+<?php
+
+declare(strict_types=1);
+
+namespace DevRavik\FastSearch\Search;
+
+use DateTimeInterface;
+use DevRavik\FastSearch\Contracts\EngineInterface;
+use DevRavik\FastSearch\Exceptions\FastSearchException;
+use DevRavik\FastSearch\Query\QueryPlanner;
+
+/**
+ * Mode C — Direct Index Search builder executing search, filtering, ranking,
+ * sorting, and pagination directly in Blood with zero SQL queries (ADR-006).
+ */
+final class DirectSearchBuilder
+{
+    private string $query = '';
+
+    private string $mode = 'contains';
+
+    /** @var array<int, string> */
+    private array $fields = [];
+
+    /** @var array<int, array<string, mixed>> */
+    private array $filters = [];
+
+    /** @var array<int, array{field: string, direction: string}> */
+    private array $sorts = [];
+
+    private bool $includeStored = true;
+
+    private bool $rank = false;
+
+    /** @var array<string, mixed>|null */
+    private ?array $tenantFilter = null;
+
+    /** @var (callable(string): (array<string, mixed>|null))|null */
+    private $authorizer;
+
+    /**
+     * @param  array<string, mixed>  $config
+     * @param  (callable(string): (array<string, mixed>|null))|null  $authorizer
+     */
+    public function __construct(
+        private readonly EngineInterface $engine,
+        private readonly string $index,
+        private readonly array $config = [],
+        ?callable $authorizer = null,
+    ) {
+        $this->authorizer = $authorizer;
+    }
+
+    /**
+     * @param  array<int, string>|null  $fields
+     */
+    public function search(string $query, ?array $fields = null, string $mode = 'contains'): self
+    {
+        if (! in_array($mode, QueryPlanner::SUPPORTED_MODES, true)) {
+            throw new FastSearchException("Unsupported search mode '{$mode}'.");
+        }
+
+        $this->query = $query;
+        $this->mode = $mode;
+        if ($fields !== null) {
+            $this->fields = array_values($fields);
+        }
+
+        return $this;
+    }
+
+    /**
+     * @param  array<int, string>  $fields
+     */
+    public function inFields(array $fields): self
+    {
+        $this->fields = array_values($fields);
+
+        return $this;
+    }
+
+    public function forTenant(int|string $tenantId, ?string $column = null): self
+    {
+        $directCfg = is_array($this->config['direct_search'] ?? null) ? $this->config['direct_search'] : [];
+        $col = $column ?? (is_string($directCfg['tenant_column'] ?? null) ? $directCfg['tenant_column'] : 'tenant_id');
+
+        $this->tenantFilter = [
+            'field' => $col,
+            'op' => 'eq',
+            'value' => $tenantId,
+        ];
+
+        return $this;
+    }
+
+    public function where(string $field, mixed $operatorOrValue, mixed $value = null): self
+    {
+        if (func_num_args() === 2) {
+            $op = '=';
+            $val = $operatorOrValue;
+        } else {
+            $op = (string) $operatorOrValue;
+            $val = $value;
+        }
+
+        if ($op === '=' || $op === 'eq') {
+            if ($val === null) {
+                $this->filters[] = ['field' => $field, 'op' => 'is_null'];
+            } else {
+                $this->filters[] = ['field' => $field, 'op' => 'eq', 'value' => $this->normalizeValue($val)];
+            }
+
+            return $this;
+        }
+
+        if ($op === '>=' || $op === 'gte') {
+            $this->filters[] = ['field' => $field, 'op' => 'range', 'min' => $this->normalizeNumeric($val), 'max' => null];
+
+            return $this;
+        }
+
+        if ($op === '<=' || $op === 'lte') {
+            $this->filters[] = ['field' => $field, 'op' => 'range', 'min' => null, 'max' => $this->normalizeNumeric($val)];
+
+            return $this;
+        }
+
+        if ($op === '>' && is_int($val)) {
+            $this->filters[] = ['field' => $field, 'op' => 'range', 'min' => $val + 1, 'max' => null];
+
+            return $this;
+        }
+
+        if ($op === '<' && is_int($val)) {
+            $this->filters[] = ['field' => $field, 'op' => 'range', 'min' => null, 'max' => $val - 1];
+
+            return $this;
+        }
+
+        throw new FastSearchException("Unsupported filter operator '{$op}' in DirectSearchBuilder.");
+    }
+
+    /**
+     * @param  array<int, mixed>  $values
+     */
+    public function whereIn(string $field, array $values): self
+    {
+        $normalized = [];
+        foreach ($values as $v) {
+            $normalized[] = $this->normalizeValue($v);
+        }
+        $this->filters[] = ['field' => $field, 'op' => 'in', 'values' => $normalized];
+
+        return $this;
+    }
+
+    /**
+     * @param  array{0: mixed, 1: mixed}  $range
+     */
+    public function whereBetween(string $field, array $range): self
+    {
+        $this->filters[] = [
+            'field' => $field,
+            'op' => 'range',
+            'min' => $this->normalizeNumeric($range[0]),
+            'max' => $this->normalizeNumeric($range[1]),
+        ];
+
+        return $this;
+    }
+
+    public function whereNull(string $field): self
+    {
+        $this->filters[] = ['field' => $field, 'op' => 'is_null'];
+
+        return $this;
+    }
+
+    public function whereNotNull(string $field): self
+    {
+        $this->filters[] = ['field' => $field, 'op' => 'is_not_null'];
+
+        return $this;
+    }
+
+    public function orderBy(string $field, string $direction = 'asc'): self
+    {
+        $dir = strtolower($direction) === 'desc' ? 'desc' : 'asc';
+        $this->sorts[] = ['field' => $field, 'direction' => $dir];
+
+        return $this;
+    }
+
+    public function rank(bool $enabled = true): self
+    {
+        $this->rank = $enabled;
+
+        return $this;
+    }
+
+    public function includeStored(bool $enabled = true): self
+    {
+        $this->includeStored = $enabled;
+
+        return $this;
+    }
+
+    public function get(int $limit = 5000): SearchResult
+    {
+        return $this->execute($limit, 0, 1, false);
+    }
+
+    public function paginate(int $perPage = 20, int $page = 1): SearchResult
+    {
+        $perPage = max(1, $perPage);
+        $page = max(1, $page);
+        $offset = ($page - 1) * $perPage;
+
+        return $this->execute($perPage, $offset, $page, true);
+    }
+
+    private function execute(int $limit, int $offset, int $page, bool $paginate): SearchResult
+    {
+        $filterAst = $this->buildAuthorizedFilterAst();
+        $useRank = $this->rank || $this->sorts === [];
+
+        $res = $this->engine->search(
+            $this->index,
+            $this->query,
+            $this->mode,
+            $this->fields,
+            $limit,
+            $filterAst,
+            $this->includeStored,
+            $this->sorts,
+            $offset,
+            $paginate,
+            $useRank,
+        );
+
+        $scores = $res['scores'] ?? [];
+        $hits = [];
+        if ($this->includeStored && is_array($res['hits'] ?? null)) {
+            foreach ($res['hits'] as $i => $hit) {
+                $hits[] = new SearchHit(
+                    $hit['id'],
+                    $hit['document'] ?? [],
+                    $scores[$i] ?? null,
+                );
+            }
+        } else {
+            foreach ($res['ids'] as $i => $id) {
+                $hits[] = new SearchHit(
+                    $id,
+                    [],
+                    $scores[$i] ?? null,
+                );
+            }
+        }
+
+        return new SearchResult(
+            $hits,
+            $res['total_candidates'],
+            $limit,
+            $page,
+            $res['latency_us'] ?? 0,
+            $res['generation'] ?? null,
+        );
+    }
+
+    /**
+     * Enforces FS-123 pre-pagination authorization and tenant isolation.
+     *
+     * @return array<string, mixed>
+     */
+    private function buildAuthorizedFilterAst(): array
+    {
+        $clauses = $this->filters;
+
+        if ($this->authorizer !== null) {
+            $authClause = ($this->authorizer)($this->index);
+            if ($authClause === null || $authClause === []) {
+                throw new FastSearchException("Direct search authorization denied for index '{$this->index}'.");
+            }
+            array_unshift($clauses, $authClause);
+        }
+
+        if ($this->tenantFilter !== null) {
+            array_unshift($clauses, $this->tenantFilter);
+        } else {
+            $directCfg = is_array($this->config['direct_search'] ?? null) ? $this->config['direct_search'] : [];
+            $requireTenant = (bool) ($directCfg['require_tenant'] ?? false);
+            if ($requireTenant && $this->authorizer === null) {
+                throw new FastSearchException("Direct search on index '{$this->index}' requires an active tenant or authorization scope.");
+            }
+        }
+
+        if ($clauses === []) {
+            return [];
+        }
+
+        if (count($clauses) === 1) {
+            return $clauses[0];
+        }
+
+        return [
+            'op' => 'and',
+            'clauses' => $clauses,
+        ];
+    }
+
+    private function normalizeValue(mixed $val): int|float|bool|string
+    {
+        if ($val instanceof DateTimeInterface) {
+            return $val->getTimestamp();
+        }
+        if (is_int($val) || is_float($val) || is_bool($val)) {
+            return $val;
+        }
+        if (is_scalar($val) || (is_object($val) && method_exists($val, '__toString'))) {
+            return (string) $val;
+        }
+
+        throw new FastSearchException('Invalid filter value type in DirectSearchBuilder.');
+    }
+
+    private function normalizeNumeric(mixed $val): int|float|null
+    {
+        if ($val === null) {
+            return null;
+        }
+        if ($val instanceof DateTimeInterface) {
+            return $val->getTimestamp();
+        }
+        if (is_int($val) || is_float($val)) {
+            return $val;
+        }
+        if (is_numeric($val)) {
+            return str_contains((string) $val, '.') ? (float) $val : (int) $val;
+        }
+
+        throw new FastSearchException('Invalid numeric range bound in DirectSearchBuilder.');
+    }
+}

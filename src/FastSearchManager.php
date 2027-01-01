@@ -12,6 +12,7 @@ use DevRavik\FastSearch\Indexing\ModelRegistry;
 use DevRavik\FastSearch\Query\CandidateResolver;
 use DevRavik\FastSearch\Query\FilterPushdown;
 use DevRavik\FastSearch\Query\SearchBuilder;
+use DevRavik\FastSearch\Search\DirectSearchBuilder;
 use DevRavik\FastSearch\Synchronization\ChangeRepository;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
@@ -35,6 +36,9 @@ final class FastSearchManager
 
     /** @var array<string, mixed>|null */
     private ?array $lastResolution = null;
+
+    /** @var array<string, callable(string): (array<string, mixed>|null)> */
+    private array $authorizers = [];
 
     /**
      * @param  array<string, mixed>  $config
@@ -80,6 +84,31 @@ final class FastSearchManager
     public function lifecycle(): EngineLifecycle
     {
         return $this->lifecycle;
+    }
+
+    public function index(string $index): DirectSearchBuilder
+    {
+        return new DirectSearchBuilder(
+            $this->engine,
+            $index,
+            $this->config,
+            $this->authorizers[$index] ?? ($this->authorizers['*'] ?? null),
+        );
+    }
+
+    /**
+     * Register an authorization/tenant-scoping callback for Direct Index Search (FS-123).
+     *
+     * @param  callable(string): (array<string, mixed>|null)  $resolver
+     */
+    public function authorizeIndex(string $index, callable $resolver): void
+    {
+        $this->authorizers[$index] = $resolver;
+    }
+
+    public function clearAuthorizers(): void
+    {
+        $this->authorizers = [];
     }
 
     /**

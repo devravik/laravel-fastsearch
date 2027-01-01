@@ -8,6 +8,7 @@ use DevRavik\FastSearch\Connections\SocketConnection;
 use DevRavik\FastSearch\Engines\SocketEngine;
 use DevRavik\FastSearch\Exceptions\CandidateLimitExceededException;
 use DevRavik\FastSearch\Exceptions\FastSearchException;
+use DevRavik\FastSearch\Search\DirectSearchBuilder;
 use PHPUnit\Framework\TestCase;
 
 final class NativeDaemonTest extends TestCase
@@ -338,6 +339,59 @@ final class NativeDaemonTest extends TestCase
             true
         );
         $this->assertSame(['2', '3', '1'], $descName['ids']);
+
+        $this->sendShutdown();
+    }
+
+    public function test_direct_search_builder_with_live_daemon_enforces_tenant_isolation_before_pagination(): void
+    {
+        $engine = new SocketEngine(new SocketConnection($this->socketPath, 5000));
+
+        $filterSchema = ['tenant_id' => 'integer', 'category_id' => 'integer'];
+        $sortSchema = ['price' => 'integer'];
+
+        $engine->indexBatch('direct_products', [
+            [
+                'id' => '1',
+                'fields' => ['name' => 'Apple iPhone 16 Pro'],
+                'filters' => ['tenant_id' => 1, 'category_id' => 10],
+                'sorts' => ['price' => 1000],
+                'stored' => ['id' => 1, 'name' => 'Apple iPhone 16 Pro', 'price' => 1000, 'tenant_id' => 1],
+            ],
+            [
+                'id' => '2',
+                'fields' => ['name' => 'Apple iPhone 16 Secret Tenant 2'],
+                'filters' => ['tenant_id' => 2, 'category_id' => 10],
+                'sorts' => ['price' => 500],
+                'stored' => ['id' => 2, 'name' => 'Apple iPhone 16 Secret Tenant 2', 'price' => 500, 'tenant_id' => 2],
+            ],
+            [
+                'id' => '3',
+                'fields' => ['name' => 'Apple iPhone 15'],
+                'filters' => ['tenant_id' => 1, 'category_id' => 10],
+                'sorts' => ['price' => 700],
+                'stored' => ['id' => 3, 'name' => 'Apple iPhone 15', 'price' => 700, 'tenant_id' => 1],
+            ],
+        ], $filterSchema, $sortSchema);
+        $engine->commit('direct_products');
+
+        $builder = new DirectSearchBuilder($engine, 'direct_products', [
+            'direct_search' => ['require_tenant' => true, 'tenant_column' => 'tenant_id'],
+        ]);
+
+        $page1 = $builder
+            ->forTenant(1)
+            ->search('iphone')
+            ->where('category_id', 10)
+            ->orderBy('price', 'asc')
+            ->paginate(1, 1);
+
+        // Tenant 2's record is excluded before pagination and total count!
+        $this->assertSame(2, $page1->total());
+        $this->assertSame(2, $page1->lastPage());
+        $this->assertSame(['3'], $page1->ids());
+        $this->assertSame('Apple iPhone 15', $page1->hits()[0]->get('name'));
+        $this->assertSame(700, $page1->hits()[0]->get('price'));
 
         $this->sendShutdown();
     }

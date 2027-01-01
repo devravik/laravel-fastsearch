@@ -757,6 +757,18 @@ final class ProductionSyncAndV2Test extends TestCase
 
         $res = $engine->search('multi_reuse', 'Segment Doc', 'contains', [], 20);
         $this->assertSame(9, $res['total_candidates']);
+
+        // Multi-segment bounded search must cap total_candidates at count_limit
+        $engine->indexBatch('multi_reuse', [
+            ['id' => '10', 'fields' => ['name' => 'Segment Doc 10']],
+        ]);
+        $engine->commitAndConfirm('multi_reuse');
+        $boundedMulti = $engine->search('multi_reuse', 'Segment Doc', 'contains', [], 3, [], false, [], 0, true, false, [], 'bounded', 5);
+        $this->assertCount(3, $boundedMulti['ids']);
+        $this->assertSame(5, $boundedMulti['total_candidates']);
+        $this->assertSame('bounded', $boundedMulti['count_mode']);
+        $this->assertFalse($boundedMulti['total_is_exact']);
+        $this->assertTrue($boundedMulti['has_more']);
     }
 
     public function test_bounded_search_max_total_hits_and_scout_pagination_differential_parity(): void

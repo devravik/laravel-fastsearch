@@ -3735,14 +3735,19 @@ priv fn handle_search_snapshot(
             }
             fki += 1
         }
-        let count_is_exact = count_mode == COUNT_MODE_EXACT && !any_truncated
+        let reported_total = if count_mode == COUNT_MODE_BOUNDED && count_limit > 0 && total_matches > count_limit {
+            count_limit
+        } else {
+            total_matches
+        }
+        let count_is_exact = !any_truncated && (count_mode == COUNT_MODE_EXACT || (count_mode == COUNT_MODE_BOUNDED && (count_limit == 0 || total_matches <= count_limit)))
         let has_more = end < total_matches
         NativeSearchResult {
             ids: out_ids,
             stored: out_stored,
             scores: out_scores,
             facets: out_facets,
-            total_candidates: total_matches,
+            total_candidates: reported_total,
             truncated: any_truncated,
             count_is_exact: count_is_exact,
             has_more: has_more,

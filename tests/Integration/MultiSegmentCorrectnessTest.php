@@ -1,0 +1,269 @@
+<?php
+
+declare(strict_types=1);
+
+namespace DevRavik\FastSearch\Tests\Integration;
+
+use DevRavik\FastSearch\Connections\SocketConnection;
+use DevRavik\FastSearch\Engines\SocketEngine;
+use PHPUnit\Framework\TestCase;
+
+final class MultiSegmentCorrectnessTest extends TestCase
+{
+    private string $tempDir = '';
+
+    private string $socketPath = '';
+
+    private string $indexPath = '';
+
+    /** @var resource|null */
+    private $proc = null;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        $binary = getenv('FASTSEARCH_BINARY');
+        if (! is_string($binary) || $binary === '' || ! is_file($binary) || ! is_executable($binary)) {
+            $this->markTestSkipped('Set FASTSEARCH_BINARY to a built fastsearchd binary to run multi-segment integration tests.');
+        }
+
+        $this->tempDir = sys_get_temp_dir().'/fastsearch-multiseg-'.bin2hex(random_bytes(6));
+        $this->socketPath = $this->tempDir.'/engine.sock';
+        $this->indexPath = $this->tempDir.'/indexes';
+        mkdir($this->indexPath, 0700, true);
+
+        $this->startDaemon($binary);
+    }
+
+    protected function tearDown(): void
+    {
+        $this->stopDaemon();
+
+        if ($this->tempDir !== '' && is_dir($this->tempDir)) {
+            $this->removeDir($this->tempDir);
+        }
+
+        parent::tearDown();
+    }
+
+    public function test_multi_segment_global_ranking_sorting_and_pagination(): void
+    {
+        $engine = new SocketEngine(new SocketConnection($this->socketPath, 2000));
+        $schema = ['category' => 'string', 'price' => 'integer'];
+        $sortSchema = ['price' => 'integer'];
+
+        // Segment 0 (older): exact / high relevance matches for "iphone"
+        $engine->indexBatch('products', [
+            ['id' => 1, 'fields' => ['title' => 'iphone'], 'filters' => ['category' => 'phone', 'price' => 100], 'sorts' => ['price' => 100], 'stored' => ['title' => 'iphone', 'price' => 100]],
+            ['id' => 2, 'fields' => ['title' => 'iphone mini'], 'filters' => ['category' => 'phone', 'price' => 50], 'sorts' => ['price' => 50], 'stored' => ['title' => 'iphone mini', 'price' => 50]],
+        ], $schema, $sortSchema);
+        $engine->commit('products');
+
+        // Segment 1 (newer): lower relevance match (substring), higher price
+        $engine->indexBatch('products', [
+            ['id' => 3, 'fields' => ['title' => 'myiphonecase protective cover'], 'filters' => ['category' => 'case', 'price' => 200], 'sorts' => ['price' => 200], 'stored' => ['title' => 'case', 'price' => 200]],
+            ['id' => 4, 'fields' => ['title' => 'charger cable'], 'filters' => ['category' => 'cable', 'price' => 10], 'sorts' => ['price' => 10], 'stored' => ['title' => 'charger cable', 'price' => 10]],
+        ], $schema, $sortSchema);
+        $engine->commit('products');
+
+        // Global relevance ranking: ID 1 (exact) must outrank ID 3 (newer segment)
+        $ranked = $engine->search('products', 'iphone', 'contains', ['title'], 10, [], true, [], 0, true, true);
+        $this->assertSame(3, $ranked['total_candidates']);
+        $this->assertSame('1', $ranked['ids'][0]);
+        $this->assertSame('3', $ranked['ids'][2]);
+
+        // Global sort DESC across segments: 3 (200), 1 (100), 2 (50)
+        $desc = $engine->search('products', 'iphone', 'contains', ['title'], 10, [], false, [['field' => 'price', 'direction' => 'desc']], 0, true, false);
+        $this->assertSame(['3', '1', '2'], $desc['ids']);
+
+        // Global sort ASC + pagination (page 2, size 1 => ID 1)
+        $page2 = $engine->search('products', 'iphone', 'contains', ['title'], 1, [], true, [['field' => 'price', 'direction' => 'asc']], 1, true, false);
+        $this->assertSame(['1'], $page2['ids']);
+        $this->assertSame(3, $page2['total_candidates']);
+        $this->assertTrue($page2['has_more']);
+        $this->assertSame(100, $page2['hits'][0]['document']['price'] ?? null);
+    }
+
+    public function test_multi_segment_facets_and_counts_deduplicate_updates_and_deletes(): void
+    {
+        $binary = (string) getenv('FASTSEARCH_BINARY');
+        $engine = new SocketEngine(new SocketConnection($this->socketPath, 2000));
+        $schema = ['category' => 'string'];
+
+        // Segment 0
+        $engine->indexBatch('items', [
+            ['id' => '1', 'fields' => ['name' => 'widget'], 'filters' => ['category' => 'Electronics'], 'stored' => ['category' => 'Electronics']],
+            ['id' => '2', 'fields' => ['name' => 'widget'], 'filters' => ['category' => 'Electronics'], 'stored' => ['category' => 'Electronics']],
+            ['id' => '3', 'fields' => ['name' => 'widget'], 'filters' => ['category' => 'Books'], 'stored' => ['category' => 'Books']],
+        ], $schema);
+        $engine->commit('items');
+
+        // Segment 1: update id=1 to Accessories, delete id=3
+        $engine->indexBatch('items', [
+            ['id' => '1', 'fields' => ['name' => 'widget'], 'filters' => ['category' => 'Accessories'], 'stored' => ['category' => 'Accessories']],
+        ], $schema);
+        $engine->deleteBatch('items', ['3']);
+        $engine->commit('items');
+
+        $res = $engine->search('items', 'widget', 'contains', ['name'], 10, [], true, [], 0, true, false, ['category']);
+        $this->assertSame(2, $res['total_candidates']);
+        $this->assertEqualsCanonicalizing(['1', '2'], $res['ids']);
+        $this->assertSame(['Accessories' => 1, 'Electronics' => 1], $res['facets']['category'] ?? []);
+
+        // Verify stored doc for id=1 reflects Segment 1's update
+        $storedById = [];
+        foreach ($res['hits'] ?? [] as $hit) {
+            $storedById[$hit['id']] = $hit['document'];
+        }
+        $this->assertSame('Accessories', $storedById['1']['category'] ?? null);
+
+        // Verify persistence after restart
+        $this->stopDaemon();
+        $this->startDaemon($binary);
+
+        $afterRestart = $engine->search('items', 'widget', 'contains', ['name'], 10, [], false, [], 0, true, false, ['category']);
+        $this->assertSame(2, $afterRestart['total_candidates']);
+        $this->assertSame(['Accessories' => 1, 'Electronics' => 1], $afterRestart['facets']['category'] ?? []);
+    }
+
+    public function test_unsorted_and_diverse_external_ids_and_short_queries_and_count_modes(): void
+    {
+        $engine = new SocketEngine(new SocketConnection($this->socketPath, 2000));
+
+        // Segment 0: out-of-order IDs including leading zeros, UUID, ULID
+        $uuid = '550e8400-e29b-41d4-a716-446655440000';
+        $ulid = '01ARZ3NDEKTSV4RRFFQ69G5FAV';
+        $engine->indexBatch('mixed_ids', [
+            ['id' => '10', 'fields' => ['name' => 'abacus'], 'stored' => ['tag' => 'ten']],
+            ['id' => '2', 'fields' => ['name' => 'abalone'], 'stored' => ['tag' => 'two']],
+            ['id' => '00123', 'fields' => ['name' => 'abbreviate'], 'stored' => ['tag' => 'old-00123']],
+            ['id' => $uuid, 'fields' => ['name' => 'absolute'], 'stored' => ['tag' => 'uuid']],
+            ['id' => $ulid, 'fields' => ['name' => 'abstract'], 'stored' => ['tag' => 'ulid']],
+        ]);
+        $engine->commit('mixed_ids');
+
+        // Segment 1: update 00123, delete 10
+        $engine->indexBatch('mixed_ids', [
+            ['id' => '00123', 'fields' => ['name' => 'abbreviate updated'], 'stored' => ['tag' => 'new-00123']],
+        ]);
+        $engine->deleteBatch('mixed_ids', ['10']);
+        $engine->commit('mixed_ids');
+
+        // 2-char short query "ab" across segments
+        $shortExact = $engine->search('mixed_ids', 'ab', 'contains', ['name'], 10, [], true, [], 0, true, false, [], 'exact', 0);
+        $this->assertSame(4, $shortExact['total_candidates']);
+        $this->assertTrue($shortExact['total_is_exact']);
+        $this->assertNotContains('10', $shortExact['ids']);
+        $this->assertContains('00123', $shortExact['ids']);
+        $this->assertContains($uuid, $shortExact['ids']);
+        $this->assertContains($ulid, $shortExact['ids']);
+
+        $storedMap = [];
+        foreach ($shortExact['hits'] ?? [] as $hit) {
+            $storedMap[$hit['id']] = $hit['document'];
+        }
+        $this->assertSame('new-00123', $storedMap['00123']['tag'] ?? null);
+
+        // Bounded count mode (limit=2)
+        $bounded = $engine->search('mixed_ids', 'ab', 'contains', ['name'], 2, [], false, [], 0, true, false, [], 'bounded', 2);
+        $this->assertSame(2, $bounded['total_candidates']);
+        $this->assertFalse($bounded['total_is_exact']);
+        $this->assertTrue($bounded['has_more']);
+    }
+
+    public function test_adaptive_background_compaction_merges_segments_above_soft_limit(): void
+    {
+        $engine = new SocketEngine(new SocketConnection($this->socketPath, 5000));
+
+        // Commit 9 incremental segments (exceeds COMPACTION_SOFT_SEGMENTS = 8)
+        for ($i = 1; $i <= 9; $i++) {
+            $engine->indexBatch('bg_compact', [
+                ['id' => (string) $i, 'fields' => ['title' => 'adaptive item '.$i]],
+            ]);
+            $engine->commit('bg_compact');
+        }
+
+        // Poll briefly for background compaction to reduce segment count below soft limit
+        $deadline = microtime(true) + 5.0;
+        $segCount = 9;
+        while (microtime(true) < $deadline) {
+            $stats = $engine->stats('bg_compact');
+            $segCount = (int) ($stats['segment_count'] ?? 9);
+            if ($segCount <= 4) {
+                break;
+            }
+            usleep(25000);
+        }
+
+        $this->assertLessThanOrEqual(4, $segCount);
+        $res = $engine->search('bg_compact', 'adaptive', 'contains', ['title'], 20, [], false, [], 0, true, false);
+        $this->assertSame(9, $res['total_candidates']);
+    }
+
+    private function startDaemon(string $binary): void
+    {
+        $cmd = escapeshellarg($binary).' --socket '.escapeshellarg($this->socketPath).' --index-path '.escapeshellarg($this->indexPath);
+        $spec = [
+            0 => ['file', '/dev/null', 'r'],
+            1 => ['file', $this->tempDir.'/daemon.out', 'w'],
+            2 => ['file', $this->tempDir.'/daemon.err', 'w'],
+        ];
+
+        $this->proc = proc_open($cmd, $spec, $pipes);
+        $this->assertIsResource($this->proc);
+
+        $deadline = microtime(true) + 5.0;
+        while (microtime(true) < $deadline) {
+            if (file_exists($this->socketPath)) {
+                $engine = new SocketEngine(new SocketConnection($this->socketPath, 500));
+                if ($engine->isAvailable()) {
+                    return;
+                }
+            }
+            usleep(25000);
+        }
+
+        $this->fail('fastsearchd did not become ready in time.');
+    }
+
+    private function stopDaemon(): void
+    {
+        if (is_resource($this->proc)) {
+            $status = proc_get_status($this->proc);
+            if ($status['running']) {
+                proc_terminate($this->proc);
+                $deadline = microtime(true) + 2.0;
+                while (microtime(true) < $deadline) {
+                    $st = proc_get_status($this->proc);
+                    if (! $st['running']) {
+                        break;
+                    }
+                    usleep(25000);
+                }
+            }
+            @proc_close($this->proc);
+            $this->proc = null;
+        }
+    }
+
+    private function removeDir(string $dir): void
+    {
+        $items = @scandir($dir);
+        if (! is_array($items)) {
+            return;
+        }
+        foreach ($items as $item) {
+            if ($item === '.' || $item === '..') {
+                continue;
+            }
+            $path = $dir.'/'.$item;
+            if (is_dir($path)) {
+                $this->removeDir($path);
+            } else {
+                @unlink($path);
+            }
+        }
+        @rmdir($dir);
+    }
+}

@@ -7,6 +7,9 @@ pub const MAX_BATCH_DELETE_IDS: u64 = 10000
 pub const MAX_FIELDS_PER_DOC: u64 = 64
 pub const MAX_FIELD_VALUE_BYTES: u64 = 65536
 pub const MAX_CANDIDATE_LIMIT: u64 = 50000
+pub const COMPACTION_SOFT_SEGMENTS: u64 = 8
+pub const COMPACTION_HARD_SEGMENTS: u64 = 32
+pub const COMPACTION_TOMBSTONE_PCT: u64 = 20
 pub const MAX_ACCEPT_QUEUE: u64 = 64
 pub const MAX_WRITE_QUEUE: u64 = 32
 pub const MAX_READ_WORKERS: u64 = 8
@@ -28,6 +31,7 @@ pub linear struct SnapshotEntry {
     pub name: str,
     pub segs: Vec<std.sync.Shared<std.sync.Mutex<MappedSegment>>>,
     pub deleted_ids: Vec<str>,
+    pub hidden_docs: Vec<Vec<u64>>,
     pub generation: u64,
 }
 
@@ -389,17 +393,64 @@ priv fn find_snapshot_pos(entries: [SnapshotEntry], name: str) -> Option<u64> {
     .None
 }
 
+priv fn compute_hidden_docs(
+    segs: [std.sync.Shared<std.sync.Mutex<MappedSegment>>],
+    deleted_ids: [str],
+) -> Vec<Vec<u64>> {
+    let n = segs.len()
+    if n == 0 {
+        return []
+    }
+    if n == 1 && deleted_ids.is_empty() {
+        return [[]]
+    }
+    let rev_hidden: Vec<Vec<u64>> = Vec.with_capacity(n)
+    let seen: Set<str> = Set.new()
+    let di: u64 = 0
+    while di < deleted_ids.len() {
+        let _ = seen.insert(deleted_ids[di].clone())
+        di += 1
+    }
+    let rev = n
+    while rev > 0 {
+        rev -= 1
+        let h_ids = std.sync.Shared.with_mutex(segs[rev], |mut seg| seg.collect_hidden_for_set(seen))
+        rev_hidden.push(move h_ids)
+        if rev > 0 {
+            std.sync.Shared.with_mutex(segs[rev], |mut seg| seg.collect_active_ext_ids_into(mut seen))
+        }
+    }
+    let out: Vec<Vec<u64>> = Vec.with_capacity(n)
+    let oi = n
+    while oi > 0 {
+        oi -= 1
+        out.push(rev_hidden[oi].clone())
+    }
+    out
+}
+
+priv fn clone_hidden_docs(hidden: [Vec<u64>]) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = Vec.with_capacity(hidden.len())
+    let i: u64 = 0
+    while i < hidden.len() {
+        out.push(hidden[i].clone())
+        i += 1
+    }
+    out
+}
+
 priv fn acquire_snapshot_bundle(
     reg_lock: view std.sync.Shared<std.sync.Mutex<SnapshotRegistry>>,
     index_path: str,
     name: str,
-) -> Option<(Vec<std.sync.Shared<std.sync.Mutex<MappedSegment>>>, Vec<str>, u64)> needs { std.sys.Fs, std.os.Libc } {
+) -> Option<(Vec<std.sync.Shared<std.sync.Mutex<MappedSegment>>>, Vec<str>, Vec<Vec<u64>>, u64)> needs { std.sys.Fs, std.os.Libc } {
     let existing = std.sync.Shared.with_mutex(reg_lock, |mut reg| {
         if find_snapshot_pos(reg.snapshots.view_of(), name) is .Some(pos) {
             let shared_list = share_snapshot_list(reg.snapshots[pos].segs.view_of())
             let del_copy = reg.snapshots[pos].deleted_ids.clone()
+            let hid_copy = clone_hidden_docs(reg.snapshots[pos].hidden_docs.view_of())
             let gen = reg.snapshots[pos].generation
-            Option.Some((shared_list, del_copy, gen))
+            Option.Some((shared_list, del_copy, hid_copy, gen))
         } else {
             Option.None
         }
@@ -492,22 +543,26 @@ priv fn acquire_snapshot_bundle(
         return .None
     }
 
+    let computed_hidden = compute_hidden_docs(segs.view_of(), deleted_ids.view_of())
     let (chosen, extra_segs) = std.sync.Shared.with_mutex(reg_lock, |mut reg| {
         if find_snapshot_pos(reg.snapshots.view_of(), name) is .Some(pos) {
             let shared_list = share_snapshot_list(reg.snapshots[pos].segs.view_of())
             let del_copy = reg.snapshots[pos].deleted_ids.clone()
+            let hid_copy = clone_hidden_docs(reg.snapshots[pos].hidden_docs.view_of())
             let g = reg.snapshots[pos].generation
-            ((shared_list, del_copy, g), Option.Some(move segs))
+            ((shared_list, del_copy, hid_copy, g), Option.Some(move segs))
         } else {
             let shared_ret = share_snapshot_list(segs.view_of())
             let del_copy = deleted_ids.clone()
+            let hid_ret = clone_hidden_docs(computed_hidden.view_of())
             reg.snapshots.push_linear(SnapshotEntry {
                 name: name.clone(),
                 segs: move segs,
                 deleted_ids: deleted_ids,
+                hidden_docs: move computed_hidden,
                 generation: gen,
             })
-            ((shared_ret, del_copy, gen), Option<Vec<std.sync.Shared<std.sync.Mutex<MappedSegment>>>>.None)
+            ((shared_ret, del_copy, hid_ret, gen), Option<Vec<std.sync.Shared<std.sync.Mutex<MappedSegment>>>>.None)
         }
     })
     match extra_segs {
@@ -524,6 +579,7 @@ priv fn publish_snapshot_bundle(
     deleted_ids: Vec<str>,
     generation: u64,
 ) {
+    let computed_hidden = compute_hidden_docs(segs.view_of(), deleted_ids.view_of())
     let old_list: Vec<SnapshotEntry> = Vec.new_linear<SnapshotEntry>()
     std.sync.Shared.with_mutex(reg_lock, |mut reg| {
         let prev = std.mem.replace(mut reg.snapshots, Vec.new_linear<SnapshotEntry>())
@@ -539,6 +595,7 @@ priv fn publish_snapshot_bundle(
             name: name.clone(),
             segs: move segs,
             deleted_ids: deleted_ids.clone(),
+            hidden_docs: move computed_hidden,
             generation: generation,
         })
         let empty = std.mem.replace(mut reg.snapshots, move next)
@@ -735,7 +792,7 @@ priv fn writer_worker_loop(
             update_job_running(reg_lock, job_id)
         }
         let t0 = std.perf.now_ns()
-        let resp_json = dispatch_write_request(mut state, reg_lock, body)
+        let resp_json = dispatch_write_request(mut state, reg_lock, write_ch, body)
         let elapsed_ms = (std.perf.now_ns() - t0) / 1000000
         if has_job {
             finish_job_from_response(reg_lock, job_id, resp_json.view_of(), elapsed_ms)
@@ -1236,7 +1293,7 @@ priv fn dispatch_read_request(
                     .Some(b) => b,
                     .None => { return json_error("INDEX_NOT_FOUND", "Index not found.") }
                 }
-                let (segs, del_ids, gen) = bundle
+                let (segs, del_ids, hidden_docs, gen) = bundle
                 let total_docs: u64 = 0
                 let active_docs: u64 = 0
                 let tombstones: u64 = del_ids.len()
@@ -1247,47 +1304,16 @@ priv fn dispatch_read_request(
                 while si_idx < seg_count {
                     let st = std.sync.Shared.with_mutex(segs[si_idx], |mut seg| seg.stats())
                     total_docs += st.total_docs
-                    active_docs += st.active_docs
+                    let hid_cnt = if si_idx < hidden_docs.len() { hidden_docs[si_idx].len() } else { 0 }
+                    let seg_active = if st.active_docs > hid_cnt { st.active_docs - hid_cnt } else { 0 }
+                    active_docs += seg_active
                     tombstones += st.tombstones
                     term_count += st.term_count
                     trigram_count += st.trigram_count
                     si_idx += 1
                 }
-                let adj_active = if seg_count == 1 {
-                    release_snapshot_list(move segs)
-                    if active_docs > del_ids.len() { active_docs - del_ids.len() } else { 0 }
-                } else {
-                    let skip_ext: Map<str, bool> = Map.new()
-                    let di_s: u64 = 0
-                    while di_s < del_ids.len() {
-                        skip_ext.insert(del_ids[di_s].clone(), true)
-                        di_s += 1
-                    }
-                    let unique_live: u64 = 0
-                    let rev_s = segs.len()
-                    while rev_s > 0 {
-                        rev_s -= 1
-                        let ext_ids_s = std.sync.Shared.with_mutex(segs[rev_s], |mut seg| {
-                            seg.export_live_ext_ids(skip_ext) catch {
-                                StorageError.Truncated => []
-                                StorageError.BadMagic => []
-                                StorageError.UnsupportedVersion => []
-                                StorageError.LengthMismatch => []
-                                StorageError.ChecksumMismatch => []
-                                StorageError.Malformed => []
-                                StorageError.LimitExceeded => []
-                            }
-                        })
-                        let li: u64 = 0
-                        while li < ext_ids_s.len() {
-                            skip_ext.insert(ext_ids_s[li].clone(), true)
-                            unique_live += 1
-                            li += 1
-                        }
-                    }
-                    release_snapshot_list(move segs)
-                    unique_live
-                }
+                release_snapshot_list(move segs)
+                let adj_active = active_docs
                 let d = std.bytes.Bytes.new()
                 d.push_str("{\"index\":")
                 std.json.push_str(mut d, name)
@@ -1301,6 +1327,8 @@ priv fn dispatch_read_request(
                 d.push_u64(term_count)
                 d.push_str(",\"trigram_count\":")
                 d.push_u64(trigram_count)
+                d.push_str(",\"segment_count\":")
+                d.push_u64(seg_count)
                 d.push_str(",\"generation\":")
                 d.push_u64(gen)
                 d.push_byte('}')
@@ -1357,7 +1385,7 @@ priv fn dispatch_read_request(
             .Some(b) => b,
             .None => { return json_error("INDEX_NOT_FOUND", "Index not found.") }
         }
-        let (segs, del_ids, _gen) = bundle
+        let (segs, del_ids, _hidden, _gen) = bundle
         let skip_ext: Map<str, bool> = Map.new()
         let di: u64 = 0
         while di < del_ids.len() {
@@ -1437,6 +1465,7 @@ priv fn dispatch_read_request(
 priv fn dispatch_write_request(
     mut state: DaemonState,
     reg_lock: view std.sync.Shared<std.sync.Mutex<SnapshotRegistry>>,
+    write_ch: view std.sync.Channel<WriteJob>,
     body: [u8],
 ) -> std.bytes.Bytes needs { std.sys.Fs, std.os.Libc } {
     let root = std.json.Cursor.new(body)
@@ -1490,7 +1519,7 @@ priv fn dispatch_write_request(
     }
 
     if op == "commit" {
-        return handle_commit_op(mut state, reg_lock, name)
+        return handle_commit_op(mut state, reg_lock, write_ch, name)
     }
 
     if op == "compact" {
@@ -2864,6 +2893,7 @@ priv fn handle_fuzzy(mut state: DaemonState, name: str, payload: std.json.Cursor
 priv fn handle_commit_op(
     mut state: DaemonState,
     reg_lock: view std.sync.Shared<std.sync.Mutex<SnapshotRegistry>>,
+    write_ch: view std.sync.Channel<WriteJob>,
     name: str,
 ) -> std.bytes.Bytes needs { std.sys.Fs, std.os.Libc } {
     if state.builders.remove(name) is .Some(sb) {
@@ -3061,8 +3091,42 @@ priv fn handle_commit_op(
                 opened
             }
         }
+        let seg_count_pub = seg_names_copy.len()
+        let del_count_pub = del_copy.len()
         bundle_segs.push_linear(std.sync.Shared.new_mutex(move new_seg))
         publish_snapshot_bundle(reg_lock, name, move bundle_segs, del_copy, gen)
+
+        if seg_count_pub >= COMPACTION_HARD_SEGMENTS {
+            let _ = compact_manifest_v2(mut state, reg_lock, name)
+        } else if seg_count_pub >= COMPACTION_SOFT_SEGMENTS || (total_docs_sum > 0 && del_count_pub * 100 >= total_docs_sum * COMPACTION_TOMBSTONE_PCT) {
+            let cb = std.bytes.Bytes.new()
+            cb.push_str("{\"op\":\"compact\",\"index\":")
+            std.json.push_str(mut cb, name)
+            cb.push_str(",\"payload\":{}}")
+            let bg_job = WriteJob {
+                client: .None,
+                request_id: 0,
+                job_id: "",
+                body: std.bytes.Bytes.into_vec(move cb),
+            }
+            match write_ch.try_send(move bg_job) {
+                .Ok(()) => {}
+                .Err(.Full { item }) => {
+                    let WriteJob { client: bg_cli, .. } = item
+                    match bg_cli {
+                        .Some(cfd) => { std.os.close_quiet(move cfd) }
+                        .None => {}
+                    }
+                }
+                .Err(.Closed { item }) => {
+                    let WriteJob { client: bg_cli, .. } = item
+                    match bg_cli {
+                        .Some(cfd) => { std.os.close_quiet(move cfd) }
+                        .None => {}
+                    }
+                }
+            }
+        }
 
         let d = std.bytes.Bytes.new()
         d.push_str("{\"generation\":")
@@ -3084,7 +3148,7 @@ priv fn handle_commit_op(
 
     if !state.indexes.contains(name) {
         if acquire_snapshot_bundle(reg_lock, state.index_path, name) is .Some(bundle) {
-            let (segs, _del, st_gen) = bundle
+            let (segs, _del, _hidden, st_gen) = bundle
             release_snapshot_list(move segs)
             let d = std.bytes.Bytes.new()
             d.push_str("{\"generation\":")
@@ -3455,7 +3519,7 @@ priv fn handle_search_snapshot(
         .Some(b) => b,
         .None => { return json_error("INDEX_NOT_FOUND", "Index not found.") }
     }
-    let (segs, del_ids, gen) = bundle
+    let (segs, _del, hidden_docs, gen) = bundle
     let query = payload.str_or("query", "") catch {
         std.json.Bad { .. } => { release_snapshot_list(move segs); return json_error("BAD_REQUEST", "Invalid query string.") }
     }
@@ -3599,10 +3663,14 @@ priv fn handle_search_snapshot(
     let count_limit = payload.u64_or("count_limit", 1000) catch {
         std.json.Bad { .. } => { release_snapshot_list(move segs); return json_error("BAD_REQUEST", "Invalid count_limit.") }
     }
+    let timeout_ms = payload.u64_or("timeout_ms", 0) catch {
+        std.json.Bad { .. } => { release_snapshot_list(move segs); return json_error("BAD_REQUEST", "Invalid timeout_ms.") }
+    }
     let eff_limit = if raw_limit == 0 { 1 } else { raw_limit }
     let t0 = std.perf.now_ns()
+    let deadline_ns: u64 = if timeout_ms > 0 { t0 + timeout_ms * 1000000 } else { 0 }
 
-    let result: NativeSearchResult = if segs.len() == 1 && del_ids.is_empty() {
+    let result: NativeSearchResult = if segs.len() == 1 {
         let req = SearchRequest {
             query: query,
             mode: mode,
@@ -3616,76 +3684,56 @@ priv fn handle_search_snapshot(
             count_mode: count_mode,
             count_limit: count_limit,
         }
-        let r = std.sync.Shared.with_mutex(segs[0], |mut seg| seg.search_native(req, filter_opt, sort_specs.view_of(), offset, opts, facet_fields.view_of()))
+        let h0 = if hidden_docs.len() > 0 { hidden_docs[0].view_of() } else { [] }
+        let r = std.sync.Shared.with_mutex(segs[0], |mut seg| seg.search_native_with_hidden(req, filter_opt, sort_specs.view_of(), offset, opts, facet_fields.view_of(), h0, deadline_ns))
         release_snapshot_list(move segs)
         r
     } else {
-        let skip: Map<str, bool> = Map.new()
-        let di: u64 = 0
-        while di < del_ids.len() {
-            skip.insert(del_ids[di].clone(), true)
-            di += 1
-        }
-        let all_ids: Vec<str> = []
-        let all_scores: Vec<u64> = []
+        let merged_hits: Vec<MultiSegHit> = []
         let facet_acc: Map<str, Map<str, u64>> = Map.new()
-        let any_truncated = false
+        let global_total: u64 = 0
+        let deadline_hit = false
 
-        let can_early_stop = sort_specs.is_empty() && facet_fields.is_empty()
+        let can_early_stop = paginate && sort_specs.is_empty() && !rank && facet_fields.is_empty() && (count_mode == COUNT_MODE_NONE || (count_mode == COUNT_MODE_BOUNDED && count_limit > 0))
         let multi_target: u64 = if can_early_stop {
             if count_mode == COUNT_MODE_NONE {
                 offset + eff_limit + 1
-            } else if count_mode == COUNT_MODE_BOUNDED && count_limit > 0 {
+            } else {
                 let page_need = offset + eff_limit + 1
                 let bound_need = count_limit + 1
                 if bound_need > page_need { bound_need } else { page_need }
-            } else {
-                0
             }
         } else {
             0
         }
+        let top_k: u64 = if paginate { offset + eff_limit } else { eff_limit + 1 }
 
         let rev = segs.len()
         while rev > 0 {
             rev -= 1
+            if deadline_ns > 0 && std.perf.now_ns() >= deadline_ns {
+                deadline_hit = true
+                break
+            }
             let seg_req = SearchRequest {
                 query: query.clone(),
                 mode: mode,
                 fields: fields.clone(),
-                limit: if multi_target > 0 { multi_target } else { MAX_CANDIDATE_LIMIT },
+                limit: eff_limit,
             }
-            let seg_opts = SearchOptions {
-                paginate: multi_target > 0,
-                include_stored: false,
-                rank: rank,
-                count_mode: if can_early_stop { count_mode } else { COUNT_MODE_EXACT },
-                count_limit: if can_early_stop { count_limit } else { MAX_CANDIDATE_LIMIT },
+            let seg_hidden = if rev < hidden_docs.len() { hidden_docs[rev].view_of() } else { [] }
+            let seg_eval = std.sync.Shared.with_mutex(segs[rev], |mut seg| seg.search_segment_eval(rev, seg_req, filter_opt.clone(), sort_specs.view_of(), top_k, rank, facet_fields.view_of(), seg_hidden, deadline_ns))
+            if seg_eval.deadline_exceeded {
+                deadline_hit = true
+                break
             }
-            let seg_res = std.sync.Shared.with_mutex(segs[rev], |mut seg| seg.search_native(seg_req, filter_opt.clone(), sort_specs.view_of(), 0, seg_opts, facet_fields.view_of()))
-            if seg_res.truncated {
-                any_truncated = true
-            }
-            let ri: u64 = 0
-            while ri < seg_res.ids.len() {
-                let doc_id = seg_res.ids[ri]
-                if !skip.contains(doc_id) {
-                    skip.insert(doc_id.clone(), true)
-                    if !is_doc_superseded(segs.view_of(), rev, doc_id) {
-                        all_ids.push(doc_id.clone())
-                        if ri < seg_res.scores.len() {
-                            all_scores.push(seg_res.scores[ri])
-                        }
-                        if multi_target > 0 && all_ids.len() >= multi_target {
-                            break
-                        }
-                    }
-                }
-                ri += 1
+            global_total += seg_eval.total_visible
+            for h in move seg_eval.hits {
+                merged_hits.push(move h)
             }
             let fgi: u64 = 0
-            while fgi < seg_res.facets.len() {
-                let fg = seg_res.facets[fgi]
+            while fgi < seg_eval.facets.len() {
+                let fg = seg_eval.facets[fgi]
                 let fbi: u64 = 0
                 while fbi < fg.buckets.len() {
                     let b = fg.buckets[fbi]
@@ -3702,73 +3750,135 @@ priv fn handle_search_snapshot(
                 }
                 fgi += 1
             }
-            if multi_target > 0 && all_ids.len() >= multi_target {
+            if can_early_stop && global_total >= multi_target {
                 break
             }
         }
 
-        let total_matches = all_ids.len()
-        let out_ids: Vec<str> = []
-        let out_stored: Vec<str> = []
-        let out_scores: Vec<u64> = []
-        let start = if paginate { offset } else { 0 }
-        let end = if start + eff_limit < total_matches { start + eff_limit } else { total_matches }
-        let oi = start
-        while oi < end {
-            let oid = all_ids[oi].clone()
-            out_ids.push(oid.clone())
-            if oi < all_scores.len() {
-                out_scores.push(all_scores[oi])
+        if deadline_hit {
+            release_snapshot_list(move segs)
+            NativeSearchResult {
+                ids: [],
+                stored: [],
+                scores: [],
+                facets: [],
+                total_candidates: 0,
+                truncated: false,
+                count_is_exact: false,
+                has_more: false,
+                deadline_exceeded: true,
             }
-            if include_stored {
-                let sjson = ""
-                let srev = segs.len()
-                while srev > 0 {
-                    srev -= 1
-                    if std.sync.Shared.with_mutex(segs[srev], |mut s| s.read_stored_json_by_ext_id(oid.clone())) is .Some(sj) {
-                        sjson = sj
-                        break
+        } else {
+            if !sort_specs.is_empty() {
+                merged_hits.sort_by { a, b =>
+                    let cmp = compare_sort_keys(sort_specs.view_of(), a.sort_keys.view_of(), b.sort_keys.view_of())
+                    if cmp != Ordering.Equal {
+                        cmp
+                    } else if rank && a.score != b.score {
+                        if a.score > b.score { Ordering.Less } else { Ordering.Greater }
+                    } else if a.seg_idx > b.seg_idx {
+                        Ordering.Less
+                    } else if a.seg_idx < b.seg_idx {
+                        Ordering.Greater
+                    } else if a.internal_id < b.internal_id {
+                        Ordering.Less
+                    } else if a.internal_id > b.internal_id {
+                        Ordering.Greater
+                    } else {
+                        Ordering.Equal
                     }
                 }
-                out_stored.push(move sjson)
-            }
-            oi += 1
-        }
-        release_snapshot_list(move segs)
-        let out_facets: Vec<FacetGroup> = []
-        let fki: u64 = 0
-        while fki < facet_fields.len() {
-            let fnm = facet_fields[fki]
-            if facet_acc.get_view_str(fnm) is .Some(bm) {
-                let buckets: Vec<FacetBucket> = []
-                let bkeys = bm.keys_view()
-                let bki: u64 = 0
-                while bki < bkeys.len() {
-                    let bk = bkeys[bki]
-                    buckets.push(FacetBucket { value: bk.clone(), count: bm.lookup(bk) ?? 0 })
-                    bki += 1
+            } else if rank {
+                merged_hits.sort_by { a, b =>
+                    if a.score > b.score {
+                        Ordering.Less
+                    } else if a.score < b.score {
+                        Ordering.Greater
+                    } else if a.seg_idx > b.seg_idx {
+                        Ordering.Less
+                    } else if a.seg_idx < b.seg_idx {
+                        Ordering.Greater
+                    } else if a.internal_id < b.internal_id {
+                        Ordering.Less
+                    } else if a.internal_id > b.internal_id {
+                        Ordering.Greater
+                    } else {
+                        Ordering.Equal
+                    }
                 }
-                out_facets.push(FacetGroup { field: fnm.clone(), buckets: buckets })
             }
-            fki += 1
+
+            let truncated_flag = !paginate && global_total > eff_limit
+            let out_ids: Vec<str> = []
+            let out_stored: Vec<str> = []
+            let out_scores: Vec<u64> = []
+            if !truncated_flag {
+                let start = if paginate { offset } else { 0 }
+                let end = if start >= merged_hits.len() {
+                    start
+                } else if merged_hits.len() - start < eff_limit {
+                    merged_hits.len()
+                } else {
+                    start + eff_limit
+                }
+                let oi = start
+                while oi < end {
+                    out_ids.push(merged_hits[oi].external_id.clone())
+                    if rank {
+                        out_scores.push(merged_hits[oi].score)
+                    }
+                    if include_stored {
+                        let sidx = merged_hits[oi].seg_idx
+                        let iid = merged_hits[oi].internal_id
+                        let sjson = std.sync.Shared.with_mutex(segs[sidx], |mut s| s.read_stored_json(iid) ?? "")
+                        out_stored.push(move sjson)
+                    }
+                    oi += 1
+                }
+            }
+            release_snapshot_list(move segs)
+
+            let out_facets: Vec<FacetGroup> = []
+            let fki: u64 = 0
+            while fki < facet_fields.len() {
+                let fnm = facet_fields[fki]
+                if facet_acc.get_view_str(fnm) is .Some(bm) {
+                    let buckets: Vec<FacetBucket> = []
+                    let bkeys = bm.keys_view()
+                    let bki: u64 = 0
+                    while bki < bkeys.len() {
+                        let bk = bkeys[bki]
+                        buckets.push(FacetBucket { value: bk.clone(), count: bm.lookup(bk) ?? 0 })
+                        bki += 1
+                    }
+                    out_facets.push(FacetGroup { field: fnm.clone(), buckets: buckets })
+                }
+                fki += 1
+            }
+
+            let reported_total = if count_mode == COUNT_MODE_BOUNDED && count_limit > 0 && global_total > count_limit {
+                count_limit
+            } else {
+                global_total
+            }
+            let count_is_exact = !can_early_stop && (count_mode == COUNT_MODE_EXACT || (count_mode == COUNT_MODE_BOUNDED && (count_limit == 0 || global_total <= count_limit)))
+            let page_end = if paginate { offset + out_ids.len() } else { out_ids.len() }
+            let has_more = global_total > page_end
+            NativeSearchResult {
+                ids: out_ids,
+                stored: out_stored,
+                scores: out_scores,
+                facets: out_facets,
+                total_candidates: reported_total,
+                truncated: truncated_flag,
+                count_is_exact: count_is_exact,
+                has_more: has_more,
+                deadline_exceeded: false,
+            }
         }
-        let reported_total = if count_mode == COUNT_MODE_BOUNDED && count_limit > 0 && total_matches > count_limit {
-            count_limit
-        } else {
-            total_matches
-        }
-        let count_is_exact = !any_truncated && (count_mode == COUNT_MODE_EXACT || (count_mode == COUNT_MODE_BOUNDED && (count_limit == 0 || total_matches <= count_limit)))
-        let has_more = end < total_matches
-        NativeSearchResult {
-            ids: out_ids,
-            stored: out_stored,
-            scores: out_scores,
-            facets: out_facets,
-            total_candidates: reported_total,
-            truncated: any_truncated,
-            count_is_exact: count_is_exact,
-            has_more: has_more,
-        }
+    }
+    if result.deadline_exceeded {
+        return json_error("DEADLINE_EXCEEDED", "Search exceeded execution deadline.")
     }
     let elapsed_us = (std.perf.now_ns() - t0) / 1000
 
@@ -3877,7 +3987,7 @@ priv fn handle_suggest_snapshot(
         .Some(b) => b,
         .None => { return json_error("INDEX_NOT_FOUND", "Index not found.") }
     }
-    let (segs, _del, gen) = bundle
+    let (segs, _del, _hidden, gen) = bundle
     let t0 = std.perf.now_ns()
     let terms: Vec<str> = []
     let seen: Map<str, bool> = Map.new()
@@ -3912,22 +4022,6 @@ priv fn handle_suggest_snapshot(
     d.push_u64(elapsed_us)
     d.push_byte('}')
     json_ok_raw(d.view_of())
-}
-
-priv fn is_doc_superseded(
-    segs: [std.sync.Shared<std.sync.Mutex<MappedSegment>>],
-    current_idx: u64,
-    doc_id: str,
-) -> bool {
-    let ni = current_idx + 1
-    while ni < segs.len() {
-        let found = std.sync.Shared.with_mutex(segs[ni], |mut nseg| nseg.contains_ext_id(doc_id))
-        if found {
-            return true
-        }
-        ni += 1
-    }
-    false
 }
 
 priv fn handle_fuzzy_snapshot(
@@ -3978,7 +4072,7 @@ priv fn handle_fuzzy_snapshot(
         .Some(b) => b,
         .None => { return json_error("INDEX_NOT_FOUND", "Index not found.") }
     }
-    let (segs, del_ids, gen) = bundle
+    let (segs, del_ids, hidden_docs, gen) = bundle
     let capped_limit = if raw_limit == 0 { 1 } else { raw_limit }
     let t0 = std.perf.now_ns()
     let result: RankedSearchResult = if segs.len() == 1 && del_ids.is_empty() {
@@ -3986,12 +4080,6 @@ priv fn handle_fuzzy_snapshot(
         release_snapshot_list(move segs)
         r
     } else {
-        let skip: Map<str, bool> = Map.new()
-        let di: u64 = 0
-        while di < del_ids.len() {
-            skip.insert(del_ids[di].clone(), true)
-            di += 1
-        }
         let out_ids: Vec<str> = []
         let out_scores: Vec<u64> = []
         let any_truncated = false
@@ -4002,16 +4090,19 @@ priv fn handle_fuzzy_snapshot(
             if sr.truncated {
                 any_truncated = true
             }
+            let seg_hidden = if rev < hidden_docs.len() { hidden_docs[rev].view_of() } else { [] }
             let ri: u64 = 0
             while ri < sr.ids.len() && out_ids.len() < capped_limit {
                 let doc_id = sr.ids[ri]
-                if !skip.contains(doc_id) {
-                    skip.insert(doc_id.clone(), true)
-                    if !is_doc_superseded(segs.view_of(), rev, doc_id) {
-                        out_ids.push(doc_id.clone())
-                        if ri < sr.scores.len() {
-                            out_scores.push(sr.scores[ri])
-                        }
+                let is_hid = if seg_hidden.is_empty() {
+                    false
+                } else {
+                    std.sync.Shared.with_mutex(segs[rev], |mut seg| seg.is_ext_id_hidden(doc_id, seg_hidden))
+                }
+                if !is_hid {
+                    out_ids.push(doc_id.clone())
+                    if ri < sr.scores.len() {
+                        out_scores.push(sr.scores[ri])
                     }
                 }
                 ri += 1

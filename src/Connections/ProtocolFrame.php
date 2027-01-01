@@ -104,4 +104,24 @@ final class ProtocolFrame
         /** @var array<string, mixed> $decoded */
         return $decoded;
     }
+
+    public static function normalizeDocumentId(mixed $id): string
+    {
+        if (is_int($id)) {
+            return (string) $id;
+        }
+
+        if (is_string($id)) {
+            if ($id === '') {
+                throw new \InvalidArgumentException('Document ID must be a non-empty string or integer; empty string given.');
+            }
+
+            return $id;
+        }
+
+        throw new \InvalidArgumentException(sprintf(
+            'Document ID must be a non-empty string or integer; %s given.',
+            get_debug_type($id),
+        ));
+    }
 }

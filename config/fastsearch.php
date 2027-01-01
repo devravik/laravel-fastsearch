@@ -82,4 +82,12 @@ return [
         'max_total_hits' => env('FASTSEARCH_MAX_TOTAL_HITS') !== null ? (int) env('FASTSEARCH_MAX_TOTAL_HITS') : null,
         'count_mode' => env('FASTSEARCH_COUNT_MODE', 'exact'),
     ],
+
+    'compaction' => [
+        'enabled' => (bool) env('FASTSEARCH_COMPACTION_ENABLED', true),
+        'target_segments' => (int) env('FASTSEARCH_COMPACTION_TARGET_SEGMENTS', 4),
+        'soft_segment_limit' => (int) env('FASTSEARCH_COMPACTION_SOFT_SEGMENT_LIMIT', 8),
+        'hard_segment_limit' => (int) env('FASTSEARCH_COMPACTION_HARD_SEGMENT_LIMIT', 32),
+        'tombstone_ratio' => (float) env('FASTSEARCH_COMPACTION_TOMBSTONE_RATIO', 0.20),
+    ],
 ];

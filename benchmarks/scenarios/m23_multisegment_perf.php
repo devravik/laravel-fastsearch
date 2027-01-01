@@ -113,6 +113,7 @@ $measure = static function (callable $fn, int $iters = 100): array {
     }
     sort($samples);
     $n = count($samples);
+
     return [
         'p50_ms' => round($samples[(int) floor($n * 0.50)], 3),
         'p95_ms' => round($samples[(int) floor($n * 0.95)], 3),

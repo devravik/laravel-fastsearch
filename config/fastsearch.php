@@ -77,4 +77,9 @@ return [
         'enabled' => env('FASTSEARCH_PROFILING_ENABLED', false),
         'slow_query_ms' => (int) env('FASTSEARCH_SLOW_QUERY_MS', 100),
     ],
+
+    'pagination' => [
+        'max_total_hits' => env('FASTSEARCH_MAX_TOTAL_HITS') !== null ? (int) env('FASTSEARCH_MAX_TOTAL_HITS') : null,
+        'count_mode' => env('FASTSEARCH_COUNT_MODE', 'exact'),
+    ],
 ];

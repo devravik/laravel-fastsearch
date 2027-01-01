@@ -369,17 +369,39 @@ pub fn MappedSegment.search_native(
                 .None => [],
             }
             let guaranteed = intersect_sorted(filtered_candidates.view_of(), exact_ids.view_of())
-            let verify_ids = difference_sorted(filtered_candidates.view_of(), guaranteed.view_of())
-            let verified_extra: Vec<u64> = []
-            let vi: u64 = 0
-            while vi < verify_ids.len() {
-                let doc_id = verify_ids[vi]
-                if mmap_find_doc_offset(seg, data, doc_id) is .Some(doc_off) {
-                    if mmap_doc_matches_scored(seg, data, doc_off, target_fields, norm_query, q_toks.view_of(), req.mode, false) is .Some(_) {
-                        verified_extra.push(doc_id)
-                    }
+            let verify_stop_at: u64 = if facet_fields.is_empty() && sort_specs.is_empty() {
+                if opts.count_mode == COUNT_MODE_NONE {
+                    offset + req.limit + 1
+                } else if opts.count_mode == COUNT_MODE_BOUNDED && opts.count_limit > 0 {
+                    let page_need = offset + req.limit + 1
+                    let bound_need = opts.count_limit + 1
+                    if bound_need > page_need { bound_need } else { page_need }
+                } else {
+                    0
                 }
-                vi += 1
+            } else {
+                0
+            }
+            let verified_extra: Vec<u64> = []
+            let stopped_verify = false
+            if verify_stop_at == 0 || guaranteed.len() < verify_stop_at {
+                let verify_ids = difference_sorted(filtered_candidates.view_of(), guaranteed.view_of())
+                let vi: u64 = 0
+                while vi < verify_ids.len() {
+                    let doc_id = verify_ids[vi]
+                    if mmap_find_doc_offset(seg, data, doc_id) is .Some(doc_off) {
+                        if mmap_doc_matches_scored(seg, data, doc_off, target_fields, norm_query, q_toks.view_of(), req.mode, false) is .Some(_) {
+                            verified_extra.push(doc_id)
+                            if verify_stop_at > 0 && guaranteed.len() + verified_extra.len() >= verify_stop_at && vi + 1 < verify_ids.len() {
+                                stopped_verify = true
+                                break
+                            }
+                        }
+                    }
+                    vi += 1
+                }
+            } else {
+                stopped_verify = true
             }
             if broad_ranked_fast && facet_fields.is_empty() {
                 // Exact token matches first (score 100), then verified substring matches (score 50).
@@ -406,14 +428,16 @@ pub fn MappedSegment.search_native(
                     }
                     idx += 1
                 }
+                let rep_total = if opts.count_mode == COUNT_MODE_BOUNDED && opts.count_limit > 0 && total > opts.count_limit { opts.count_limit } else { total }
+                let exact_flag = !stopped_verify && (opts.count_mode == COUNT_MODE_EXACT || (opts.count_mode == COUNT_MODE_BOUNDED && (opts.count_limit == 0 || total <= opts.count_limit)))
                 return NativeSearchResult {
                     ids: out_ids,
                     stored: out_stored,
                     scores: out_scores,
                     facets: [],
-                    total_candidates: if opts.count_mode == COUNT_MODE_BOUNDED && opts.count_limit > 0 && total > opts.count_limit { opts.count_limit } else { total },
+                    total_candidates: rep_total,
                     truncated: false,
-                    count_is_exact: opts.count_mode == COUNT_MODE_EXACT || (opts.count_mode == COUNT_MODE_BOUNDED && (opts.count_limit == 0 || total <= opts.count_limit)),
+                    count_is_exact: exact_flag,
                     has_more: total > end,
                 }
             }
@@ -425,7 +449,8 @@ pub fn MappedSegment.search_native(
                 offset + req.limit + 1
             } else if opts.count_mode == COUNT_MODE_BOUNDED && opts.count_limit > 0 {
                 let page_need = offset + req.limit + 1
-                if opts.count_limit > page_need { opts.count_limit } else { page_need }
+                let bound_need = opts.count_limit + 1
+                if bound_need > page_need { bound_need } else { page_need }
             } else {
                 0
             }
@@ -465,6 +490,11 @@ pub fn MappedSegment.search_native(
         }
         if stopped_early {
             let total_seen = matched.len()
+            let rep_total = if opts.count_mode == COUNT_MODE_BOUNDED && opts.count_limit > 0 && total_seen > opts.count_limit {
+                opts.count_limit
+            } else {
+                total_seen
+            }
             let out_ids: Vec<str> = []
             let out_stored: Vec<str> = []
             let end = if offset >= total_seen { offset } else if total_seen - offset < req.limit { total_seen } else { offset + req.limit }
@@ -481,7 +511,7 @@ pub fn MappedSegment.search_native(
                 stored: out_stored,
                 scores: [],
                 facets: [],
-                total_candidates: total_seen,
+                total_candidates: rep_total,
                 truncated: false,
                 count_is_exact: false,
                 has_more: total_seen > end,

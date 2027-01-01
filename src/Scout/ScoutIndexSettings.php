@@ -81,6 +81,35 @@ final class ScoutIndexSettings
     }
 
     /**
+     * @return array{max_total_hits: ?int, count_mode: string}
+     */
+    public function paginationFor(string $indexName): array
+    {
+        $settings = $this->indexSettingsFor($indexName);
+        $pagination = is_array($settings['pagination'] ?? null) ? $settings['pagination'] : [];
+
+        $rawMax = $pagination['maxTotalHits'] ?? $pagination['max_total_hits'] ?? null;
+        if ($rawMax === null && function_exists('config')) {
+            $rawMax = config('fastsearch.pagination.max_total_hits');
+        }
+        $maxTotalHits = is_int($rawMax) || (is_string($rawMax) && is_numeric($rawMax))
+            ? max(1, (int) $rawMax)
+            : null;
+
+        $rawMode = $pagination['countMode'] ?? $pagination['count_mode'] ?? null;
+        if (! is_string($rawMode) && function_exists('config')) {
+            $cfgMode = config('fastsearch.pagination.count_mode', 'exact');
+            $rawMode = is_string($cfgMode) ? $cfgMode : 'exact';
+        }
+        $countMode = in_array($rawMode, ['exact', 'bounded', 'none'], true) ? $rawMode : 'exact';
+
+        return [
+            'max_total_hits' => $maxTotalHits,
+            'count_mode' => $countMode,
+        ];
+    }
+
+    /**
      * @return array<string, mixed>
      */
     private function indexSettingsFor(string $indexName): array

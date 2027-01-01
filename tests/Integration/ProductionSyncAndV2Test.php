@@ -16,6 +16,7 @@ use DevRavik\FastSearch\Scout\ScoutIndexSettings;
 use DevRavik\FastSearch\Scout\ScoutModelMapper;
 use DevRavik\FastSearch\Scout\ScoutQueryMapper;
 use DevRavik\FastSearch\Scout\TenantContext;
+use DevRavik\FastSearch\Search\DirectSearchBuilder;
 use DevRavik\FastSearch\Synchronization\ChangeRepository;
 use DevRavik\FastSearch\Synchronization\IndexReconciler;
 use DevRavik\FastSearch\Synchronization\SyncCoordinator;
@@ -756,6 +757,113 @@ final class ProductionSyncAndV2Test extends TestCase
 
         $res = $engine->search('multi_reuse', 'Segment Doc', 'contains', [], 20);
         $this->assertSame(9, $res['total_candidates']);
+    }
+
+    public function test_bounded_search_max_total_hits_and_scout_pagination_differential_parity(): void
+    {
+        $binary = getenv('FASTSEARCH_BINARY');
+        if (! is_string($binary) || $binary === '' || ! is_file($binary)) {
+            $this->markTestSkipped('Set FASTSEARCH_BINARY to run bounded search differential test.');
+        }
+
+        $socketPath = $this->tempDir.'/sockets/bounded.sock';
+        $indexPath = $this->tempDir.'/indexes';
+        $this->lifecycle = new EngineLifecycle($binary, $socketPath, $indexPath);
+        $this->lifecycle->start();
+        $this->waitForDaemon($this->lifecycle);
+
+        $engine = new SocketEngine(new SocketConnection($socketPath, 500, 16_777_216, 1000), [
+            'search_ms' => 500,
+            'write_ms' => 10000,
+            'maintenance_ms' => 30000,
+        ]);
+
+        // Seed 350 matching docs (exact token + substring matches) + facets
+        $docs = [];
+        for ($i = 1; $i <= 350; $i++) {
+            $isExact = $i > 150; // 200 exact "iphone" matches, 150 "superiphone" substring matches
+            $docs[] = [
+                'id' => (string) $i,
+                'fields' => ['name' => $isExact ? "iphone model {$i}" : "superiphone {$i}"],
+                'filters' => ['tenant_id' => 1, 'status' => $i % 2 === 0 ? 'active' : 'draft'],
+                'stored' => ['name' => $isExact ? "iphone model {$i}" : "superiphone {$i}"],
+            ];
+        }
+        $engine->indexBatch('bounded_products', $docs, ['tenant_id' => 'integer', 'status' => 'string']);
+        $engine->commitAndConfirm('bounded_products');
+
+        $exactBuilder = new DirectSearchBuilder($engine, 'bounded_products');
+        $exactRes = $exactBuilder->search('iphone')->countExact()->paginate(20, 1);
+        $this->assertSame(350, $exactRes->total());
+        $this->assertSame('eq', $exactRes->totalRelation());
+        $this->assertTrue($exactRes->totalIsExact());
+        $this->assertNull($exactRes->maxTotalHits());
+        $this->assertCount(20, $exactRes->hits());
+
+        // Bounded mode with maxTotalHits(100) + countBounded(100)
+        $boundedBuilder = new DirectSearchBuilder($engine, 'bounded_products');
+        $boundedRes = $boundedBuilder->search('iphone')->maxTotalHits(100)->countBounded(100)->paginate(20, 1);
+        $this->assertSame(100, $boundedRes->total());
+        $this->assertSame('gte', $boundedRes->totalRelation());
+        $this->assertFalse($boundedRes->totalIsExact());
+        $this->assertSame(100, $boundedRes->maxTotalHits());
+        $this->assertTrue($boundedRes->hasMore());
+        // Top-20 hits in bounded mode must match exact mode's top-20 ranked hits
+        $this->assertSame($exactRes->ids(), $boundedRes->ids());
+
+        $arr = $boundedRes->toArray();
+        $this->assertSame('gte', $arr['total_relation']);
+        $this->assertSame(100, $arr['max_total_hits']);
+
+        // Accessible pagination window cutoff: page 6 (offset 100 >= maxTotalHits 100)
+        $beyondWindow = (new DirectSearchBuilder($engine, 'bounded_products'))
+            ->search('iphone')
+            ->maxTotalHits(100)
+            ->countBounded(100)
+            ->paginate(20, 6);
+        $this->assertSame([], $beyondWindow->ids());
+        $this->assertFalse($beyondWindow->hasMore());
+
+        // Facets remain complete even when countBounded() is used
+        $facetedBounded = (new DirectSearchBuilder($engine, 'bounded_products'))
+            ->search('iphone')
+            ->facets(['status'])
+            ->countBounded(100)
+            ->paginate(20, 1);
+        $this->assertSame(175, $facetedBounded->facets()['status']['active'] ?? null);
+        $this->assertSame(175, $facetedBounded->facets()['status']['draft'] ?? null);
+
+        // Scout per-index pagination config
+        $settings = new ScoutIndexSettings([
+            'fastsearch' => [
+                'index-settings' => [
+                    'bounded_products' => [
+                        'pagination' => [
+                            'maxTotalHits' => 100,
+                            'countMode' => 'bounded',
+                        ],
+                    ],
+                ],
+            ],
+        ]);
+        $scoutEngine = new FastSearchScoutEngine(
+            $engine,
+            $settings,
+            new ScoutModelMapper($settings),
+            new ScoutQueryMapper($settings),
+        );
+        $builder = new ScoutBuilder(new Product, 'iphone');
+        $builder->index = 'bounded_products';
+
+        $scoutPage1 = $scoutEngine->paginate($builder, 20, 1);
+        $this->assertSame(100, $scoutPage1['total_candidates']);
+        $this->assertSame('bounded', $scoutPage1['count_mode']);
+        $this->assertFalse($scoutPage1['total_is_exact']);
+        $this->assertCount(20, $scoutPage1['ids']);
+
+        $scoutBeyond = $scoutEngine->paginate($builder, 20, 6);
+        $this->assertSame([], $scoutBeyond['ids']);
+        $this->assertFalse($scoutBeyond['has_more']);
     }
 
     private function waitForDaemon(EngineLifecycle $lifecycle): void

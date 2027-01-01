@@ -120,6 +120,7 @@ final class FastSearchScoutEngine extends Engine
         $indexName = $builder->index ?? $this->settings->indexNameFor($builder->model);
         $params = $this->queryMapper->map($builder);
         $filters = $this->enforceTenantFilter($builder->model, $indexName, $params['filters']);
+        $pagination = $this->resolvePagination($builder, $indexName);
 
         return $this->engine->search(
             $indexName,
@@ -133,6 +134,9 @@ final class FastSearchScoutEngine extends Engine
             0,
             true,
             $params['sort'] === [],
+            [],
+            $pagination['count_mode'],
+            $pagination['count_limit'],
         );
     }
 
@@ -150,20 +154,44 @@ final class FastSearchScoutEngine extends Engine
         $offset = ($page - 1) * $perPage;
         $params = $this->queryMapper->map($builder, $perPage);
         $filters = $this->enforceTenantFilter($builder->model, $indexName, $params['filters']);
+        $pagination = $this->resolvePagination($builder, $indexName);
+        $maxHits = $pagination['max_total_hits'];
 
-        return $this->engine->search(
+        if ($maxHits !== null && $offset >= $maxHits) {
+            return [
+                'ids' => [],
+                'total_candidates' => $maxHits,
+                'count_mode' => $pagination['count_mode'],
+                'total_is_exact' => false,
+                'has_more' => false,
+                'truncated' => false,
+            ];
+        }
+
+        $effectiveLimit = $maxHits !== null ? min($perPage, $maxHits - $offset) : $perPage;
+
+        $res = $this->engine->search(
             $indexName,
             $params['query'],
             $params['mode'],
             $params['fields'],
-            $perPage,
+            $effectiveLimit,
             $filters,
             false,
             $params['sort'],
             $offset,
             true,
             $params['sort'] === [],
+            [],
+            $pagination['count_mode'],
+            $pagination['count_limit'],
         );
+
+        if ($maxHits !== null && $offset + count($res['ids']) >= $maxHits) {
+            $res['has_more'] = false;
+        }
+
+        return $res;
     }
 
     /**
@@ -314,5 +342,28 @@ final class FastSearchScoutEngine extends Engine
         }
 
         $callback();
+    }
+
+    /**
+     * @param  Builder<Model>  $builder
+     * @return array{max_total_hits: ?int, count_mode: string, count_limit: int}
+     */
+    private function resolvePagination(Builder $builder, string $indexName): array
+    {
+        $cfg = $this->settings->paginationFor($indexName);
+        $rawMax = $builder->options['max_total_hits'] ?? $cfg['max_total_hits'];
+        $maxTotalHits = is_int($rawMax) || (is_string($rawMax) && is_numeric($rawMax))
+            ? max(1, (int) $rawMax)
+            : null;
+
+        $rawMode = $builder->options['count_mode'] ?? $cfg['count_mode'];
+        $countMode = in_array($rawMode, ['exact', 'bounded', 'none'], true) ? $rawMode : 'exact';
+        $countLimit = $countMode === 'bounded' ? ($maxTotalHits ?? 1000) : 0;
+
+        return [
+            'max_total_hits' => $maxTotalHits,
+            'count_mode' => $countMode,
+            'count_limit' => $countLimit,
+        ];
     }
 }

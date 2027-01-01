@@ -39,6 +39,8 @@ final class DirectSearchBuilder
 
     private int $countLimit = 1000;
 
+    private ?int $maxTotalHits = null;
+
     /** @var array<string, mixed>|null */
     private ?array $tenantFilter = null;
 
@@ -56,6 +58,20 @@ final class DirectSearchBuilder
         ?callable $authorizer = null,
     ) {
         $this->authorizer = $authorizer;
+
+        $pagination = is_array($config['pagination'] ?? null) ? $config['pagination'] : [];
+        $indexCfg = is_array($pagination['indexes'][$index] ?? null) ? $pagination['indexes'][$index] : [];
+
+        $rawMax = $indexCfg['max_total_hits'] ?? $pagination['max_total_hits'] ?? null;
+        if (is_int($rawMax) || (is_string($rawMax) && is_numeric($rawMax))) {
+            $this->maxTotalHits = max(1, (int) $rawMax);
+        }
+
+        $rawMode = $indexCfg['count_mode'] ?? $pagination['count_mode'] ?? 'exact';
+        if (is_string($rawMode) && in_array($rawMode, ['exact', 'bounded', 'none'], true)) {
+            $this->countMode = $rawMode;
+        }
+        $this->countLimit = $this->countMode === 'bounded' ? ($this->maxTotalHits ?? 1000) : 0;
     }
 
     /**
@@ -222,6 +238,13 @@ final class DirectSearchBuilder
         return $this;
     }
 
+    public function maxTotalHits(?int $limit): self
+    {
+        $this->maxTotalHits = $limit !== null ? max(1, $limit) : null;
+
+        return $this;
+    }
+
     public function countExact(): self
     {
         $this->countMode = 'exact';
@@ -266,12 +289,32 @@ final class DirectSearchBuilder
         $filterAst = $this->buildAuthorizedFilterAst();
         $useRank = $this->rank || $this->sorts === [];
 
+        if ($paginate && $this->maxTotalHits !== null && $offset >= $this->maxTotalHits) {
+            return new SearchResult(
+                [],
+                $this->maxTotalHits,
+                $limit,
+                $page,
+                0,
+                null,
+                [],
+                $countMode,
+                false,
+                false,
+                $this->maxTotalHits,
+            );
+        }
+
+        $effectiveLimit = ($paginate && $this->maxTotalHits !== null)
+            ? min($limit, $this->maxTotalHits - $offset)
+            : $limit;
+
         $res = $this->engine->search(
             $this->index,
             $this->query,
             $this->mode,
             $this->fields,
-            $limit,
+            $effectiveLimit,
             $filterAst,
             $this->includeStored,
             $this->sorts,
@@ -303,6 +346,11 @@ final class DirectSearchBuilder
             }
         }
 
+        $hasMore = $res['has_more'] ?? null;
+        if ($paginate && $this->maxTotalHits !== null && $offset + count($hits) >= $this->maxTotalHits) {
+            $hasMore = false;
+        }
+
         return new SearchResult(
             $hits,
             $res['total_candidates'],
@@ -313,7 +361,8 @@ final class DirectSearchBuilder
             $res['facets'] ?? [],
             $res['count_mode'] ?? $countMode,
             $res['total_is_exact'] ?? ($countMode === 'exact'),
-            $res['has_more'] ?? null,
+            $hasMore,
+            $this->maxTotalHits,
         );
     }
 

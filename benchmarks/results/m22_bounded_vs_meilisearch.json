@@ -1,0 +1,65 @@
+{
+    "total_docs": 100000,
+    "iterations": 100,
+    "fastsearch": {
+        "exact": {
+            "reported_hits": 8003,
+            "php_p50_ms": 2.322,
+            "php_p95_ms": 5.721,
+            "native_p50_ms": 2.262
+        },
+        "page_only": {
+            "php_p50_ms": 0.133,
+            "php_p95_ms": 0.15,
+            "native_p50_ms": 0.093
+        },
+        "bounded_20": {
+            "reported_hits": 20,
+            "php_p50_ms": 0.148,
+            "php_p95_ms": 0.216,
+            "native_p50_ms": 0.103
+        },
+        "bounded_100": {
+            "reported_hits": 100,
+            "php_p50_ms": 0.291,
+            "php_p95_ms": 0.411,
+            "native_p50_ms": 0.203
+        },
+        "bounded_500": {
+            "reported_hits": 500,
+            "php_p50_ms": 0.642,
+            "php_p95_ms": 0.765,
+            "native_p50_ms": 0.446
+        },
+        "bounded_1000": {
+            "reported_hits": 1000,
+            "php_p50_ms": 0.652,
+            "php_p95_ms": 0.824,
+            "native_p50_ms": 0.447
+        },
+        "bounded_5000": {
+            "reported_hits": 5000,
+            "php_p50_ms": 0.681,
+            "php_p95_ms": 0.858,
+            "native_p50_ms": 0.466
+        },
+        "bounded_10000": {
+            "reported_hits": 8003,
+            "php_p50_ms": 2.604,
+            "php_p95_ms": 9.49,
+            "native_p50_ms": 2.499
+        }
+    },
+    "meilisearch": {
+        "max_total_hits_1000": {
+            "reported_hits": 0,
+            "p50_ms": 0.578,
+            "p95_ms": 2.011
+        },
+        "max_total_hits_10000": {
+            "reported_hits": 0,
+            "p50_ms": 0.485,
+            "p95_ms": 1.867
+        }
+    }
+}

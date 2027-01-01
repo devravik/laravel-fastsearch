@@ -30,11 +30,22 @@ final readonly class SearchResult implements Countable, IteratorAggregate
         private string $countMode = 'exact',
         private bool $totalIsExact = true,
         private ?bool $hasMore = null,
+        private ?int $maxTotalHits = null,
     ) {}
 
     public function countMode(): string
     {
         return $this->countMode;
+    }
+
+    public function totalRelation(): string
+    {
+        return $this->totalIsExact ? 'eq' : 'gte';
+    }
+
+    public function maxTotalHits(): ?int
+    {
+        return $this->maxTotalHits;
     }
 
     public function totalIsExact(): bool
@@ -130,6 +141,29 @@ final readonly class SearchResult implements Countable, IteratorAggregate
     public function getIterator(): Traversable
     {
         return new ArrayIterator($this->hits);
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function toArray(): array
+    {
+        return [
+            'hits' => array_map(static fn (SearchHit $hit): array => [
+                'id' => $hit->id(),
+                'document' => $hit->document(),
+                'score' => $hit->score(),
+            ], $this->hits),
+            'total' => $this->total,
+            'total_relation' => $this->totalRelation(),
+            'total_is_exact' => $this->totalIsExact,
+            'count_mode' => $this->countMode,
+            'max_total_hits' => $this->maxTotalHits,
+            'page' => $this->currentPage,
+            'per_page' => $this->perPage,
+            'has_more' => $this->hasMore(),
+            'facets' => $this->facets,
+        ];
     }
 
     /**

@@ -1,0 +1,60 @@
+# Configurable Pagination and Bounded Search
+
+FastSearch supports both **exact** counting (default for backward compatibility) and **bounded / page-only** execution inspired by Meilisearch's `maxTotalHits` strategy.
+
+## Configuration
+
+### Global (`config/fastsearch.php`)
+
+```php
+'pagination' => [
+    'max_total_hits' => env('FASTSEARCH_MAX_TOTAL_HITS', null),
+    'count_mode' => env('FASTSEARCH_COUNT_MODE', 'exact'),
+],
+```
+
+For public-facing search APIs prioritizing sub-millisecond latency:
+
+```dotenv
+FASTSEARCH_MAX_TOTAL_HITS=1000
+FASTSEARCH_COUNT_MODE=bounded
+```
+
+### Laravel Scout (`config/scout.php`)
+
+```php
+'fastsearch' => [
+    'index-settings' => [
+        'products' => [
+            'pagination' => [
+                'maxTotalHits' => 1000,
+                'countMode' => 'bounded',
+            ],
+        ],
+        'customers' => [
+            'pagination' => [
+                'maxTotalHits' => null,
+                'countMode' => 'exact',
+            ],
+        ],
+    ],
+],
+```
+
+## Direct Search API
+
+```php
+$result = FastSearch::index('products')
+    ->search('iphone')
+    ->maxTotalHits(1000)
+    ->countBounded(1000)
+    ->paginate(20);
+```
+
+- `countExact()`: Computes the complete eligible hit count (`totalRelation() === 'eq'`, `totalIsExact() === true`).
+- `countBounded(int $limit = 1000)`: Stops counting and substring verification once `$limit + 1` eligible hits are known (`totalRelation() === 'gte'` when capped).
+- `simplePaginate(int $perPage = 20, int $page = 1)`: Page-only execution (`count_mode = 'none'`) that finds only the requested page plus one lookahead hit for `hasMore()`.
+- `maxTotalHits(?int $limit)`: Limits the accessible pagination window (`offset < $limit`); pages beyond the window return empty hits with `hasMore() === false`.
+- `SearchResult::toArray()` exposes `total`, `total_relation` (`'eq'` or `'gte'`), `total_is_exact`, `count_mode`, `max_total_hits`, `page`, `per_page`, `has_more`, and `facets`.
+
+> Note: When `facets([...])` are requested, FastSearch still computes complete facet counts over all matching candidates while keeping hit counting governed by `countMode()`.

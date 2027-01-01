@@ -206,8 +206,21 @@
 - `FS-135` - Optimize broad substring trigram intersection (`mmap` posting-list intersection without full candidate materialization) (DONE: exact-token short-circuiting `guaranteed = intersect(filtered, exact)` + verify-only `difference(filtered, guaranteed)`)
 - `FS-136` - Bounded top-K ranking & early-exit scoring (`rank` + `limit`/`offset`) (DONE: `broad_ranked_fast` in `engine/mapped.blood` slices page `[offset .. offset + limit]` before doc offset/ID/stored hydration, cutting `broad_contains` from `15.003 ms` to `0.148 ms` / `6,632.9 QPS`)
 - `FS-137` - Native pagination & exact result counting fast-path (avoid decoding/hydrating non-page hits) (DONE: `mmap_paginate_sorted_ids` hydrates only winning page IDs)
-- `FS-138` - Optimize Eloquent `Mode A` candidate execution (avoid oversized SQL `WHERE IN` bottlenecks when native filters/pagination apply)
+- `FS-138` - Optimize Eloquent `Mode A` candidate execution (avoid oversized SQL `WHERE IN` bottlenecks when native filters/pagination apply) (DONE: integer primary-key casting & single-ID `=` fast-path in `src/Query/SearchBuilder.php` + `FilterPushdown`)
 - `FS-139` - Reproducible Docker competitor suite (`mysql:8.4.4`, `meilisearch:v1.12.8`, `typesense:27.1`) (DONE: `benchmarks/docker/docker-compose.competitors.yml` + `MySqlIntegrationTest` `23/23` assertions passing against `mysql:8.4.4`)
 - `FS-140` - Head-to-head workload matrix vs MySQL `FULLTEXT`, Meilisearch, and Typesense (p50/p95/p99, QPS, indexing throughput, memory, index size, parity) (DONE: `benchmarks/scenarios/m18_competitors_compare.php`, `benchmarks/results/m18_competitors.json`, `docs/benchmarks-m18.md`)
 - `FS-141` - Production reliability & fault-injection suite (process crashes, interrupted merges, concurrent generation replacement, disk limits, sync lag, authorization) (DONE: added `test_streaming_temp_disk_limit_returns_error_and_preserves_prior_generation()` in `SyncAndRecoveryStressTest.php`; `60/60` PHPUnit tests passing with `mysql:8.4.4` & `libfastsearch.so` FFI)
 - `FS-142` - Pre-beta release-gate reconciliation & documentation audit
+
+## M19 - Index Lifecycle, Async Jobs & Production Validation (`P0`)
+
+- `FS-143` - Profile 10M-record merge pipeline (`179.4 s` ingestion / `557.0 s` commit baseline)
+- `FS-144` - Design searchable multi-segment manifest & bounded segment reader
+- `FS-145` - Implement incremental / tiered compaction to reduce write amplification
+- `FS-146` - Native async rebuild & compaction job protocol (`job_id`, `job_status`, bounded job table) (DONE: `JobRecord` / `MAX_TRACKED_JOBS = 128` in `engine/daemon.blood`, `"async": true` on `commit`/`compact`, `"job_status"` read op)
+- `FS-147` - PHP `SocketEngine` / `IndexManager` async job client & timeout-resilient polling (DONE: `SocketEngine::commitAsync()`, `compactAsync()`, `jobStatus()`, `waitForJob()` verified in `ConcurrentDaemonTest`)
+- `FS-148` - 1M-record competitor benchmark (`mysql:8.4.4`, `meilisearch:v1.12.8`, `typesense:27.1`, FastSearch)
+- `FS-149` - 10M-record merge pipeline re-benchmark against `736.4 s` baseline
+- `FS-150` - Verify `FS-092` & `FS-108` (`ci.yml`, `release.yml`, MySQL `8.0` & `8.4`, PHP `8.2`–`8.5`) (DONE for local Docker scope: `MySqlIntegrationTest` `23/23` assertions passed on both `mysql:8.0.41` and `mysql:8.4.4`; remote GitHub Actions ARM64/10-combo runner execution awaits push/CI)
+- `FS-151` - Dedicated test-application production deployment validation
+- `FS-152` - Pre-beta release gate & documentation reconciliation

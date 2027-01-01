@@ -160,6 +160,42 @@ final class ConcurrentDaemonTest extends TestCase
         $this->assertSame(['1'], $res['ids']);
     }
 
+    public function test_async_commit_and_compact_jobs_report_status_to_completion(): void
+    {
+        $engine = new SocketEngine(new SocketConnection($this->socketPath, 5000));
+
+        $engine->indexBatch('async_products', [
+            ['id' => '1', 'fields' => ['name' => 'Async Alpha Product']],
+            ['id' => '2', 'fields' => ['name' => 'Async Beta Product']],
+        ]);
+
+        $commitJob = $engine->commitAsync('async_products');
+        $this->assertNotEmpty($commitJob['job_id']);
+        $this->assertSame('queued', $commitJob['status']);
+
+        $commitDone = $engine->waitForJob('async_products', $commitJob['job_id'], timeoutSeconds: 10, pollIntervalMs: 20);
+        $this->assertSame('succeeded', $commitDone['status']);
+        $this->assertSame('commit', $commitDone['op']);
+        $this->assertGreaterThanOrEqual(1, $commitDone['generation']);
+        $this->assertSame(2, $engine->stats('async_products')['active_docs']);
+
+        // Delete one record and compact asynchronously
+        $engine->deleteBatch('async_products', ['2']);
+        $engine->commit('async_products');
+
+        $compactJob = $engine->compactAsync('async_products');
+        $this->assertNotEmpty($compactJob['job_id']);
+
+        $compactDone = $engine->waitForJob('async_products', $compactJob['job_id'], timeoutSeconds: 10, pollIntervalMs: 20);
+        $this->assertSame('succeeded', $compactDone['status']);
+        $this->assertSame('compact', $compactDone['op']);
+        $this->assertSame(1, $compactDone['active_docs']);
+
+        $stats = $engine->stats('async_products');
+        $this->assertSame(1, $stats['active_docs']);
+        $this->assertSame(0, $stats['tombstones']);
+    }
+
     private function startDaemon(string $binary): void
     {
         $cmd = [$binary, '--socket', $this->socketPath, '--index-path', $this->indexPath];

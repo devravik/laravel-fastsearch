@@ -265,6 +265,90 @@ final readonly class SocketEngine implements EngineInterface
     }
 
     /**
+     * @return array{job_id: string, status: string}
+     */
+    public function commitAsync(string $index): array
+    {
+        ProtocolFrame::validateIndexName($index);
+
+        $data = $this->extractData($this->request('commit', $index, ['async' => true]));
+
+        return [
+            'job_id' => (string) ($data['job_id'] ?? ''),
+            'status' => (string) ($data['status'] ?? 'queued'),
+        ];
+    }
+
+    /**
+     * @return array{job_id: string, status: string}
+     */
+    public function compactAsync(string $index): array
+    {
+        ProtocolFrame::validateIndexName($index);
+
+        $data = $this->extractData($this->request('compact', $index, ['async' => true]));
+
+        return [
+            'job_id' => (string) ($data['job_id'] ?? ''),
+            'status' => (string) ($data['status'] ?? 'queued'),
+        ];
+    }
+
+    /**
+     * @return array{job_id: string, index: string, op: string, status: string, generation: int, active_docs: int, elapsed_ms: int, error_code: string, error_message: string}
+     */
+    public function jobStatus(string $index, string $jobId): array
+    {
+        ProtocolFrame::validateIndexName($index);
+
+        $data = $this->extractData($this->request('job_status', $index, ['job_id' => $jobId]));
+
+        return [
+            'job_id' => (string) ($data['job_id'] ?? $jobId),
+            'index' => (string) ($data['index'] ?? $index),
+            'op' => (string) ($data['op'] ?? ''),
+            'status' => (string) ($data['status'] ?? ''),
+            'generation' => (int) ($data['generation'] ?? 0),
+            'active_docs' => (int) ($data['active_docs'] ?? 0),
+            'elapsed_ms' => (int) ($data['elapsed_ms'] ?? 0),
+            'error_code' => (string) ($data['error_code'] ?? ''),
+            'error_message' => (string) ($data['error_message'] ?? ''),
+        ];
+    }
+
+    /**
+     * @return array{job_id: string, index: string, op: string, status: string, generation: int, active_docs: int, elapsed_ms: int, error_code: string, error_message: string}
+     */
+    public function waitForJob(string $index, string $jobId, int $timeoutSeconds = 600, int $pollIntervalMs = 50): array
+    {
+        $deadline = microtime(true) + max(1, $timeoutSeconds);
+        $sleepUs = max(10, $pollIntervalMs) * 1000;
+
+        while (true) {
+            try {
+                $status = $this->jobStatus($index, $jobId);
+                if ($status['status'] === 'succeeded') {
+                    return $status;
+                }
+                if ($status['status'] === 'failed') {
+                    $msg = $status['error_message'] !== '' ? $status['error_message'] : 'Async FastSearch job failed.';
+                    throw new FastSearchException(sprintf('%s (code: %s)', $msg, $status['error_code']));
+                }
+            } catch (EngineUnavailableException $e) {
+                if (microtime(true) >= $deadline) {
+                    throw $e;
+                }
+            }
+
+            if (microtime(true) >= $deadline) {
+                throw new EngineUnavailableException(sprintf('Timed out waiting for FastSearch job %s.', $jobId));
+            }
+
+            usleep($sleepUs);
+        }
+    }
+
+    /**
      * @return array<string, mixed>
      */
     public function verify(string $index): array

@@ -48,7 +48,7 @@ final class SearchBuilder
         }
 
         if ($resolution['strategy'] === QueryPlanner::STRATEGY_NATIVE) {
-            $ids = $resolution['ids'];
+            $ids = $this->normalizeKeysForModel($model, $resolution['ids']);
             if ($ids === []) {
                 return $builder->whereRaw('1 = 0');
             }
@@ -56,12 +56,22 @@ final class SearchBuilder
             $qualifiedKey = $model->getQualifiedKeyName();
             $verifySql = (bool) ($resolution['verify_sql'] ?? false);
 
+            $applyKeys = static function (Builder $target) use ($qualifiedKey, $ids): void {
+                if (count($ids) === 1) {
+                    $target->where($qualifiedKey, '=', $ids[0]);
+                } else {
+                    $target->whereIn($qualifiedKey, $ids);
+                }
+            };
+
             if (! $verifySql) {
-                return $builder->whereIn($qualifiedKey, $ids);
+                $applyKeys($builder);
+
+                return $builder;
             }
 
-            return $builder->where(function (Builder $group) use ($qualifiedKey, $ids, $qualifiedColumns, $trimmed, $mode): void {
-                $group->whereIn($qualifiedKey, $ids);
+            return $builder->where(function (Builder $group) use ($applyKeys, $qualifiedColumns, $trimmed, $mode): void {
+                $applyKeys($group);
                 $group->where(function (Builder $verify) use ($qualifiedColumns, $trimmed, $mode): void {
                     $this->applySqlPredicate($verify, $qualifiedColumns, $trimmed, $mode);
                 });
@@ -78,6 +88,24 @@ final class SearchBuilder
         // Use '!' instead of '\' so ESCAPE works identically on MySQL, MariaDB,
         // PostgreSQL, and SQLite regardless of NO_BACKSLASH_ESCAPES SQL mode.
         return str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $value);
+    }
+
+    /**
+     * @param  array<int, string>  $ids
+     * @return array<int, int|string>
+     */
+    private function normalizeKeysForModel(Model $model, array $ids): array
+    {
+        if ($model->getKeyType() !== 'int') {
+            return $ids;
+        }
+
+        $normalized = [];
+        foreach ($ids as $id) {
+            $normalized[] = ctype_digit($id) ? (int) $id : $id;
+        }
+
+        return $normalized;
     }
 
     /**

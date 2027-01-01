@@ -1,0 +1,47 @@
+{
+    "timestamp_utc": "2027-01-01T09:56:17Z",
+    "dataset_docs": 100000,
+    "queries_per_worker": 250,
+    "runs": {
+        "1": {
+            "concurrency": 1,
+            "total_queries": 250,
+            "wall_ms": 38.46,
+            "qps": 6500.4,
+            "p50_ms": 0.031,
+            "p95_ms": 0.05,
+            "p99_ms": 0.083,
+            "all_ok": true
+        },
+        "2": {
+            "concurrency": 2,
+            "total_queries": 500,
+            "wall_ms": 39.08,
+            "qps": 12793.9,
+            "p50_ms": 0.032,
+            "p95_ms": 0.049,
+            "p99_ms": 0.066,
+            "all_ok": true
+        },
+        "4": {
+            "concurrency": 4,
+            "total_queries": 1000,
+            "wall_ms": 46.8,
+            "qps": 21369,
+            "p50_ms": 0.058,
+            "p95_ms": 0.084,
+            "p99_ms": 0.121,
+            "all_ok": true
+        },
+        "8": {
+            "concurrency": 8,
+            "total_queries": 2000,
+            "wall_ms": 62.24,
+            "qps": 32134.6,
+            "p50_ms": 0.081,
+            "p95_ms": 0.178,
+            "p99_ms": 0.239,
+            "all_ok": true
+        }
+    }
+}

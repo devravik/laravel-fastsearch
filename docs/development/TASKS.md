@@ -146,12 +146,12 @@
 ## M13.1 - Large Index Residency Optimization (`P0`)
 
 - `FS-126` - Profile mapped segment memory composition (DONE: `benchmarks/scenarios/m13_1_profile.php`, `fs126_100k.json`, `fs126_1m.json` — at `1M` docs: `3,040 KB` idle before search; on `MappedSegment.open_path`, `126,152 KB` `RssAnon` + `369,124 KB` `RssShmem` tmpfs mmap = `496,972 KB` `VmRSS`)
-- `FS-127` - Optimize eager segment initialization and validation (`P0`)
-- `FS-128` - Evaluate lazy dictionary and posting-list access (`P0`)
+- `FS-127` - Optimize eager segment initialization and validation (IN PROGRESS: zero-alloc UTF-8 check + sparse doc/term blocks cut 1M `cold_search_ms` from `237 ms` to `122 ms`; v2 section-level CRC32C documented in `docs/index-format.md`)
+- `FS-128` - Evaluate lazy dictionary and posting-list access (DONE: `SparseTermBlock` stride `128` & `SparseDocBlock` stride `64` in `engine/mapped.blood`; 1M `RssAnon` dropped `98.7%` from `126,152 KB` to `1,672 KB`; 1M prefix `p50` dropped `200×` from `9.025 ms` to `0.045 ms`; `parity_ok: true`)
 - `FS-129` - Validate under constrained system memory (`P0`, cgroup `memory.current`/`memory.peak`)
 - `FS-130` - Complete 10M-record scalability benchmark (`P0`)
 - `FS-131` - Recover indexing throughput towards 50K docs/sec (`P1`)
-- `FS-132` - Verify concurrent same-index readers and generation lifecycle (`P0`, 2/4/8 concurrent readers, mutex contention)
+- `FS-132` - Verify concurrent same-index readers and generation lifecycle (DONE: `benchmarks/scenarios/fs132_concurrent_readers.php` verified 1/2/4/8 concurrent readers on the same index: `6,500` → `12,794` → `21,369` → `32,135 QPS`, `p99: 0.239 ms` at 8 readers, `all_ok: true`)
 
 ## M14 - Non-Blocking Search and Indexing (`P0`)
 

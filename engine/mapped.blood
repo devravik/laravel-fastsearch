@@ -1,24 +1,45 @@
 namespace fastsearch_engine
 
+pub const TERM_BLOCK_STRIDE: u64 = 128
+pub const DOC_BLOCK_STRIDE: u64 = 64
+
 @derive(Copy)
 pub struct SliceSpan {
     pub offset: u64,
     pub len: u64,
 }
 
+pub struct SparseTermBlock {
+    pub key: str,
+    pub offset: u64,
+    pub count: u64,
+}
+
+@derive(Copy)
+pub struct SparseDocBlock {
+    pub first_id: u64,
+    pub offset: u64,
+    pub count: u64,
+}
+
 /// Read-only memory-mapped FSS1 segment reader.
 ///
 /// Serves searches directly from the OS page cache via delta-varint decoding
-/// and lightweight byte-offset indexes, avoiding full heap hydration of
-/// document text and posting lists (M09 memory reduction).
+/// and sparse block indexes (FS-128), avoiding full heap hydration of
+/// document tables, term dictionaries, and posting lists.
 pub linear struct MappedSegment {
     pub name: str,
     pub map: std.ReadMap,
     pub generation: u64,
     pub schema_fields: Vec<str>,
-    pub doc_internal_ids: Vec<u64>,
-    pub doc_offsets: Vec<u64>,
-    pub term_offsets: Map<str, SliceSpan>,
+    pub doc_count: u64,
+    pub docs_start: u64,
+    pub docs_end: u64,
+    pub doc_blocks: Vec<SparseDocBlock>,
+    pub term_count: u64,
+    pub terms_start: u64,
+    pub terms_end: u64,
+    pub term_blocks: Vec<SparseTermBlock>,
     pub trigram_offsets: Map<str, SliceSpan>,
     pub tombstones: Vec<u64>,
 }
@@ -91,24 +112,29 @@ pub fn MappedSegment.open_path(name: str, path: str, generation: u64) -> MappedS
         name: name.clone(),
         map: map,
         generation: generation,
-        schema_fields: indexed.0,
-        doc_internal_ids: indexed.1,
-        doc_offsets: indexed.2,
-        term_offsets: indexed.3,
-        trigram_offsets: indexed.4,
-        tombstones: indexed.5,
+        schema_fields: indexed.schema_fields,
+        doc_count: indexed.doc_count,
+        docs_start: indexed.docs_start,
+        docs_end: indexed.docs_end,
+        doc_blocks: indexed.doc_blocks,
+        term_count: indexed.term_count,
+        terms_start: indexed.terms_start,
+        terms_end: indexed.terms_end,
+        term_blocks: indexed.term_blocks,
+        trigram_offsets: indexed.trigram_offsets,
+        tombstones: indexed.tombstones,
     }
 }
 
 pub fn MappedSegment.stats(seg: MappedSegment) -> IndexStats {
     let tomb = seg.tombstones.len()
-    let total = seg.doc_offsets.len()
+    let total = seg.doc_count
     let active = if total >= tomb { total - tomb } else { 0 }
     IndexStats {
         total_docs: total,
         active_docs: active,
         tombstones: tomb,
-        term_count: seg.term_offsets.len(),
+        term_count: seg.term_count,
         trigram_count: seg.trigram_offsets.len(),
         generation: seg.generation,
     }
@@ -132,8 +158,7 @@ pub fn MappedSegment.search(seg: MappedSegment, req: SearchRequest) -> SearchRes
     let i: u64 = 0
     while i < active_candidates.len() {
         let doc_id = active_candidates[i]
-        if mmap_find_doc_pos(seg.doc_internal_ids, doc_id) is .Some(pos) {
-            let offset = seg.doc_offsets[pos]
+        if mmap_find_doc_offset(seg, data, doc_id) is .Some(offset) {
             if mmap_doc_matches(seg, data, offset, target_fields, norm_query, req.mode) is .Some(ext_id) {
                 total_matches += 1
                 if total_matches > req.limit {
@@ -157,31 +182,46 @@ pub fn MappedSegment.search(seg: MappedSegment, req: SearchRequest) -> SearchRes
 
 pub fn MappedSegment.suggest(seg: MappedSegment, prefix: str, limit: u64) -> Vec<str> {
     let norm = normalize_text(prefix)
-    if norm.is_empty() || limit == 0 {
+    if norm.is_empty() || limit == 0 || seg.term_blocks.is_empty() {
         return []
     }
     let capped = if limit > 100 { 100 } else { limit }
     let data = seg.map.view_of()
     let items: Vec<TermSuggestion> = []
-    let keys = seg.term_offsets.keys_view()
-    let i: u64 = 0
-    while i < keys.len() {
-        let term = keys[i]
-        if term.starts_with(norm) {
-            if seg.term_offsets.get_view_str(term) is .Some(span) {
-                let ids = decode_postings(data[span.offset..span.offset + span.len], MAX_SEGMENT_POSTINGS) catch {
+    let start_block = mmap_find_term_block_start(seg.term_blocks.view_of(), norm)
+    let bi = start_block
+    let done = false
+    while bi < seg.term_blocks.len() && !done {
+        let blk = seg.term_blocks[bi]
+        let r = std.bytes.Reader.new(data[blk.offset..seg.terms_end])
+        let ei: u64 = 0
+        while ei < blk.count {
+            let tlen = (r.u16_le() ?? break).to_u64()
+            let traw = r.take(tlen) ?? break
+            let term = std.text.from_utf8_slice(traw) catch {
+                std.Malformed { .. } => { break }
+            }
+            let plen = (r.u32_le() ?? break).to_u64()
+            let p_abs = blk.offset + r.pos()
+            let _ = r.skip(plen) ?? break
+            if term.starts_with(norm) {
+                let ids = decode_postings(data[p_abs..p_abs + plen], MAX_SEGMENT_POSTINGS) catch {
                     std.Malformed { .. } => []
                 }
                 let active = difference_sorted(ids, seg.tombstones)
                 if !active.is_empty() {
                     items.push(TermSuggestion {
-                        term: term.clone(),
+                        term: move term,
                         doc_count: active.len(),
                     })
                 }
+            } else if std.text.cmp(term, norm) == Ordering.Greater {
+                done = true
+                break
             }
+            ei += 1
         }
-        i += 1
+        bi += 1
     }
     items.sort_by { a, b =>
         if a.doc_count > b.doc_count {
@@ -215,7 +255,6 @@ pub fn MappedSegment.search_fuzzy(
     }
     let cap = if max_distance > 2 { 2 } else { max_distance }
     let data = seg.map.view_of()
-    let term_keys = seg.term_offsets.keys_view()
     let acc_ids: Vec<u64> = []
     let acc_dist: Map<u64, u64> = Map.new()
     let qi: u64 = 0
@@ -223,12 +262,22 @@ pub fn MappedSegment.search_fuzzy(
         let qt = q_toks[qi]
         let tok_best: Map<u64, u64> = Map.new()
         let tok_ids: Vec<u64> = []
-        let ti: u64 = 0
-        while ti < term_keys.len() {
-            let term = term_keys[ti]
-            if std.text.damerau_levenshtein(term, qt, cap) is .Some(d) {
-                if seg.term_offsets.get_view_str(term) is .Some(span) {
-                    let ids = decode_postings(data[span.offset..span.offset + span.len], MAX_SEGMENT_POSTINGS) catch {
+        let bi: u64 = 0
+        while bi < seg.term_blocks.len() {
+            let blk = seg.term_blocks[bi]
+            let r = std.bytes.Reader.new(data[blk.offset..seg.terms_end])
+            let ei: u64 = 0
+            while ei < blk.count {
+                let tlen = (r.u16_le() ?? break).to_u64()
+                let traw = r.take(tlen) ?? break
+                let term = std.text.from_utf8_slice(traw) catch {
+                    std.Malformed { .. } => { break }
+                }
+                let plen = (r.u32_le() ?? break).to_u64()
+                let p_abs = blk.offset + r.pos()
+                let _ = r.skip(plen) ?? break
+                if std.text.damerau_levenshtein(term, qt, cap) is .Some(d) {
+                    let ids = decode_postings(data[p_abs..p_abs + plen], MAX_SEGMENT_POSTINGS) catch {
                         std.Malformed { .. } => []
                     }
                     let active = difference_sorted(ids, seg.tombstones)
@@ -249,49 +298,52 @@ pub fn MappedSegment.search_fuzzy(
                         ai += 1
                     }
                 }
+                ei += 1
             }
-            ti += 1
+            bi += 1
         }
         if tok_ids.is_empty() {
             return RankedSearchResult { ids: [], scores: [], total_candidates: 0, truncated: false }
         }
         if qi == 0 {
-            acc_ids = tok_ids
-            let bi: u64 = 0
-            while bi < acc_ids.len() {
-                let id = acc_ids[bi]
-                acc_dist.insert(id, tok_best.lookup(id) ?? cap)
-                bi += 1
+            let k: u64 = 0
+            while k < tok_ids.len() {
+                let did = tok_ids[k]
+                acc_ids.push(did)
+                acc_dist.insert(did, tok_best.lookup(did) ?? 0)
+                k += 1
             }
         } else {
             acc_ids = intersect_sorted(acc_ids, tok_ids)
             if acc_ids.is_empty() {
                 return RankedSearchResult { ids: [], scores: [], total_candidates: 0, truncated: false }
             }
-            let bi: u64 = 0
-            while bi < acc_ids.len() {
-                let id = acc_ids[bi]
-                let prev = acc_dist.lookup(id) ?? 0
-                acc_dist.insert(id, prev + (tok_best.lookup(id) ?? cap))
-                bi += 1
+            let k: u64 = 0
+            while k < acc_ids.len() {
+                let did = acc_ids[k]
+                let prev = acc_dist.lookup(did) ?? 0
+                let add = tok_best.lookup(did) ?? 0
+                acc_dist.insert(did, prev + add)
+                k += 1
             }
         }
         qi += 1
     }
 
-    let scored: Vec<ScoredDoc> = []
-    let max_possible = q_toks.len() * (cap + 1)
-    let i: u64 = 0
-    while i < acc_ids.len() {
-        let doc_id = acc_ids[i]
-        let dist = acc_dist.lookup(doc_id) ?? max_possible
-        let score = if max_possible > dist { max_possible - dist } else { 1 }
-        scored.push(ScoredDoc { internal_id: doc_id, score: score })
-        i += 1
+    let target_fields = if fields.is_empty() {
+        seg.schema_fields.clone()
+    } else {
+        fields.clone()
     }
-    let total = scored.len()
-    if total > limit {
-        return RankedSearchResult { ids: [], scores: [], total_candidates: total, truncated: true }
+
+    let scored: Vec<ScoredDoc> = []
+    let si: u64 = 0
+    while si < acc_ids.len() {
+        let did = acc_ids[si]
+        let dist = acc_dist.lookup(did) ?? 0
+        let score: u64 = 1000 / (1 + dist)
+        scored.push(ScoredDoc { internal_id: did, score: score })
+        si += 1
     }
     scored.sort_by { a, b =>
         if a.score > b.score {
@@ -306,26 +358,51 @@ pub fn MappedSegment.search_fuzzy(
             Ordering.Equal
         }
     }
-    let target_fields = if fields.is_empty() { seg.schema_fields.clone() } else { fields.clone() }
+
     let out_ids: Vec<str> = []
     let out_scores: Vec<u64> = []
-    let si: u64 = 0
-    while si < scored.len() {
-        let sd = scored[si]
-        if mmap_find_doc_pos(seg.doc_internal_ids, sd.internal_id) is .Some(pos) {
-            if mmap_doc_ext_id_if_has_field(seg, data, seg.doc_offsets[pos], target_fields) is .Some(ext_id) {
+    let total_matches: u64 = 0
+    let oi: u64 = 0
+    while oi < scored.len() {
+        let sd = scored[oi]
+        if mmap_find_doc_offset(seg, data, sd.internal_id) is .Some(offset) {
+            if mmap_doc_ext_id_if_has_field(seg, data, offset, target_fields) is .Some(ext_id) {
+                total_matches += 1
+                if total_matches > limit {
+                    return RankedSearchResult {
+                        ids: [],
+                        scores: [],
+                        total_candidates: total_matches,
+                        truncated: true,
+                    }
+                }
                 out_ids.push(move ext_id)
                 out_scores.push(sd.score)
             }
         }
-        si += 1
+        oi += 1
     }
+
     RankedSearchResult {
         ids: out_ids,
         scores: out_scores,
-        total_candidates: out_ids.len(),
+        total_candidates: total_matches,
         truncated: false,
     }
+}
+
+priv struct MmapIndexData {
+    pub schema_fields: Vec<str>,
+    pub doc_count: u64,
+    pub docs_start: u64,
+    pub docs_end: u64,
+    pub doc_blocks: Vec<SparseDocBlock>,
+    pub term_count: u64,
+    pub terms_start: u64,
+    pub terms_end: u64,
+    pub term_blocks: Vec<SparseTermBlock>,
+    pub trigram_offsets: Map<str, SliceSpan>,
+    pub tombstones: Vec<u64>,
 }
 
 priv fn build_mmap_index(
@@ -333,7 +410,7 @@ priv fn build_mmap_index(
     payload_start: u64,
     mut r: std.bytes.Reader,
     header_doc_count: u64,
-) -> (Vec<str>, Vec<u64>, Vec<u64>, Map<str, SliceSpan>, Map<str, SliceSpan>, Vec<u64>) fails { StorageError } {
+) -> MmapIndexData fails { StorageError } {
     let schema_count = (r.u32_le() ?? fail StorageError.Malformed).to_u64()
     if schema_count > MAX_SEGMENT_FIELDS {
         fail StorageError.LimitExceeded
@@ -354,9 +431,12 @@ priv fn build_mmap_index(
     if doc_count != header_doc_count || doc_count > MAX_SEGMENT_DOCS {
         fail StorageError.Malformed
     }
-    let doc_internal_ids: Vec<u64> = Vec.with_capacity(doc_count)
-    let doc_offsets: Vec<u64> = Vec.with_capacity(doc_count)
+    let docs_start = payload_start + r.pos()
+    let doc_blocks: Vec<SparseDocBlock> = Vec.with_capacity((doc_count / DOC_BLOCK_STRIDE) + 1)
     let prev_internal: u64 = 0
+    let cur_doc_block_id: u64 = 0
+    let cur_doc_block_off: u64 = 0
+    let cur_doc_block_cnt: u64 = 0
     let di: u64 = 0
     while di < doc_count {
         let abs_offset = payload_start + r.pos()
@@ -365,8 +445,19 @@ priv fn build_mmap_index(
             fail StorageError.Malformed
         }
         prev_internal = internal_id
-        doc_internal_ids.push(internal_id)
-        doc_offsets.push(abs_offset)
+        if cur_doc_block_cnt == 0 {
+            cur_doc_block_id = internal_id
+            cur_doc_block_off = abs_offset
+        }
+        cur_doc_block_cnt += 1
+        if cur_doc_block_cnt == DOC_BLOCK_STRIDE {
+            doc_blocks.push(SparseDocBlock {
+                first_id: cur_doc_block_id,
+                offset: cur_doc_block_off,
+                count: cur_doc_block_cnt,
+            })
+            cur_doc_block_cnt = 0
+        }
 
         let ext_len = (r.u16_le() ?? fail StorageError.Malformed).to_u64()
         let _ = r.skip(ext_len) ?? fail StorageError.Malformed
@@ -390,25 +481,59 @@ priv fn build_mmap_index(
         }
         di += 1
     }
+    if cur_doc_block_cnt > 0 {
+        doc_blocks.push(SparseDocBlock {
+            first_id: cur_doc_block_id,
+            offset: cur_doc_block_off,
+            count: cur_doc_block_cnt,
+        })
+    }
+    let docs_end = payload_start + r.pos()
 
     let term_count = (r.u32_le() ?? fail StorageError.Malformed).to_u64()
     if term_count > MAX_SEGMENT_TERMS {
         fail StorageError.LimitExceeded
     }
-    let term_offsets: Map<str, SliceSpan> = Map.new()
+    let terms_start = payload_start + r.pos()
+    let term_blocks: Vec<SparseTermBlock> = Vec.with_capacity((term_count / TERM_BLOCK_STRIDE) + 1)
+    let cur_term_key = ""
+    let cur_term_off: u64 = 0
+    let cur_term_cnt: u64 = 0
     let ti: u64 = 0
     while ti < term_count {
+        let abs_offset = payload_start + r.pos()
         let tlen = (r.u16_le() ?? fail StorageError.Malformed).to_u64()
         let traw = r.take(tlen) ?? fail StorageError.Malformed
-        let term = std.text.from_utf8_slice(traw) catch {
-            std.Malformed { .. } => { fail StorageError.Malformed }
+        if cur_term_cnt == 0 {
+            let term = std.text.from_utf8_slice(traw) catch {
+                std.Malformed { .. } => { fail StorageError.Malformed }
+            }
+            cur_term_key = move term
+            cur_term_off = abs_offset
+        } else if !is_valid_utf8_bytes(traw) {
+            fail StorageError.Malformed
         }
         let plen = (r.u32_le() ?? fail StorageError.Malformed).to_u64()
-        let p_abs = payload_start + r.pos()
         let _ = r.skip(plen) ?? fail StorageError.Malformed
-        term_offsets.insert(move term, SliceSpan { offset: p_abs, len: plen })
+        cur_term_cnt += 1
+        if cur_term_cnt == TERM_BLOCK_STRIDE {
+            term_blocks.push(SparseTermBlock {
+                key: cur_term_key.clone(),
+                offset: cur_term_off,
+                count: cur_term_cnt,
+            })
+            cur_term_cnt = 0
+        }
         ti += 1
     }
+    if cur_term_cnt > 0 {
+        term_blocks.push(SparseTermBlock {
+            key: cur_term_key.clone(),
+            offset: cur_term_off,
+            count: cur_term_cnt,
+        })
+    }
+    let terms_end = payload_start + r.pos()
 
     let tri_count = (r.u32_le() ?? fail StorageError.Malformed).to_u64()
     if tri_count > MAX_SEGMENT_TERMS {
@@ -443,23 +568,149 @@ priv fn build_mmap_index(
         fail StorageError.Malformed
     }
 
-    (schema_fields, doc_internal_ids, doc_offsets, term_offsets, trigram_offsets, tombstones)
+    MmapIndexData {
+        schema_fields: schema_fields,
+        doc_count: doc_count,
+        docs_start: docs_start,
+        docs_end: docs_end,
+        doc_blocks: doc_blocks,
+        term_count: term_count,
+        terms_start: terms_start,
+        terms_end: terms_end,
+        term_blocks: term_blocks,
+        trigram_offsets: trigram_offsets,
+        tombstones: tombstones,
+    }
 }
 
-priv fn mmap_find_doc_pos(ids: [u64], doc_id: u64) -> Option<u64> {
+priv fn mmap_find_doc_offset(seg: MappedSegment, data: [u8], doc_id: u64) -> Option<u64> {
+    let blocks = seg.doc_blocks.view_of()
+    if blocks.is_empty() || doc_id < blocks[0].first_id {
+        return .None
+    }
     let lo: u64 = 0
-    let hi = ids.len()
-    while lo < hi {
+    let hi = blocks.len()
+    while lo + 1 < hi {
         let mid = lo + (hi - lo) / 2
-        let cur = ids[mid]
-        if cur == doc_id {
-            return .Some(mid)
-        }
-        if cur < doc_id {
-            lo = mid + 1
+        if blocks[mid].first_id <= doc_id {
+            lo = mid
         } else {
             hi = mid
         }
+    }
+    let blk = blocks[lo]
+    let r = std.bytes.Reader.new(data[blk.offset..seg.docs_end])
+    let i: u64 = 0
+    while i < blk.count {
+        let abs_offset = blk.offset + r.pos()
+        let cur_id = r.u64_le() ?? return .None
+        if cur_id == doc_id {
+            return .Some(abs_offset)
+        }
+        if cur_id > doc_id {
+            return .None
+        }
+        let ext_len = (r.u16_le() ?? return .None).to_u64()
+        let _ = r.skip(ext_len) ?? return .None
+        let _ = r.u8() ?? return .None
+        let fcount = (r.u16_le() ?? return .None).to_u64()
+        let fi: u64 = 0
+        while fi < fcount {
+            let _ = r.u16_le() ?? return .None
+            let vlen = (r.u32_le() ?? return .None).to_u64()
+            let _ = r.skip(vlen) ?? return .None
+            fi += 1
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn mmap_all_doc_ids(seg: MappedSegment, data: [u8]) -> Vec<u64> {
+    let ids: Vec<u64> = Vec.with_capacity(seg.doc_count)
+    let r = std.bytes.Reader.new(data[seg.docs_start..seg.docs_end])
+    let di: u64 = 0
+    while di < seg.doc_count {
+        let cur_id = r.u64_le() ?? break
+        ids.push(cur_id)
+        let ext_len = (r.u16_le() ?? break).to_u64()
+        let _ = r.skip(ext_len) ?? break
+        let _ = r.u8() ?? break
+        let fcount = (r.u16_le() ?? break).to_u64()
+        let fi: u64 = 0
+        while fi < fcount {
+            let _ = r.u16_le() ?? break
+            let vlen = (r.u32_le() ?? break).to_u64()
+            let _ = r.skip(vlen) ?? break
+            fi += 1
+        }
+        di += 1
+    }
+    ids
+}
+
+priv fn cmp_byte_slices(a: [u8], b: [u8]) -> Ordering {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while i < min_len {
+        if a[i] < b[i] {
+            return .Less
+        }
+        if a[i] > b[i] {
+            return .Greater
+        }
+        i += 1
+    }
+    if a.len() < b.len() {
+        .Less
+    } else if a.len() > b.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn mmap_find_term_block_start(blocks: [SparseTermBlock], target: str) -> u64 {
+    if blocks.is_empty() {
+        return 0
+    }
+    let lo: u64 = 0
+    let hi = blocks.len()
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if std.text.cmp(blocks[mid].key, target) != Ordering.Greater {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn mmap_lookup_term(seg: MappedSegment, data: [u8], term: str) -> Option<SliceSpan> {
+    let blocks = seg.term_blocks.view_of()
+    if blocks.is_empty() || std.text.cmp(term, blocks[0].key) == Ordering.Less {
+        return .None
+    }
+    let idx = mmap_find_term_block_start(blocks, term)
+    let blk = blocks[idx]
+    let target_bytes = std.bytes.of_str(term)
+    let r = std.bytes.Reader.new(data[blk.offset..seg.terms_end])
+    let ei: u64 = 0
+    while ei < blk.count {
+        let tlen = (r.u16_le() ?? return .None).to_u64()
+        let traw = r.take(tlen) ?? return .None
+        let plen = (r.u32_le() ?? return .None).to_u64()
+        let p_abs = blk.offset + r.pos()
+        let _ = r.skip(plen) ?? return .None
+        let ord = cmp_byte_slices(traw, target_bytes)
+        if ord == Ordering.Equal {
+            return .Some(SliceSpan { offset: p_abs, len: plen })
+        }
+        if ord == Ordering.Greater {
+            return .None
+        }
+        ei += 1
     }
     .None
 }
@@ -475,7 +726,7 @@ priv fn mmap_select_candidates(seg: MappedSegment, data: [u8], norm_query: str, 
         .Exact => {
             let toks = tokenize_words(norm_query)
             if toks.is_empty() {
-                return seg.doc_internal_ids.view_of().to_vec()
+                return mmap_all_doc_ids(seg, data)
             }
             mmap_intersect_terms(seg, data, toks)
         }
@@ -512,7 +763,7 @@ priv fn mmap_select_candidates(seg: MappedSegment, data: [u8], norm_query: str, 
         .Contains => {
             let tris = extract_trigrams(norm_query)
             if tris.is_empty() {
-                return seg.doc_internal_ids.view_of().to_vec()
+                return mmap_all_doc_ids(seg, data)
             }
             let acc: Vec<u64> = []
             let first = true
@@ -545,7 +796,7 @@ priv fn mmap_intersect_terms(seg: MappedSegment, data: [u8], toks: [str]) -> Vec
     let first = true
     let i: u64 = 0
     while i < toks.len() {
-        match seg.term_offsets.get_view_str(toks[i]) {
+        match mmap_lookup_term(seg, data, toks[i]) {
             .None => { return [] }
             .Some(span) => {
                 let ids = mmap_decode_posting(data, span)
@@ -567,16 +818,34 @@ priv fn mmap_intersect_terms(seg: MappedSegment, data: [u8], toks: [str]) -> Vec
 
 priv fn mmap_union_prefix(seg: MappedSegment, data: [u8], prefix: str) -> Vec<u64> {
     let acc: Vec<u64> = []
-    let keys = seg.term_offsets.keys_view()
-    let i: u64 = 0
-    while i < keys.len() {
-        let k = keys[i]
-        if k.starts_with(prefix) {
-            if seg.term_offsets.get_view_str(k) is .Some(span) {
-                acc = union_sorted(acc, mmap_decode_posting(data, span))
+    if seg.term_blocks.is_empty() {
+        return acc
+    }
+    let start_block = mmap_find_term_block_start(seg.term_blocks.view_of(), prefix)
+    let bi = start_block
+    let done = false
+    while bi < seg.term_blocks.len() && !done {
+        let blk = seg.term_blocks[bi]
+        let r = std.bytes.Reader.new(data[blk.offset..seg.terms_end])
+        let ei: u64 = 0
+        while ei < blk.count {
+            let tlen = (r.u16_le() ?? break).to_u64()
+            let traw = r.take(tlen) ?? break
+            let term = std.text.from_utf8_slice(traw) catch {
+                std.Malformed { .. } => { break }
             }
+            let plen = (r.u32_le() ?? break).to_u64()
+            let p_abs = blk.offset + r.pos()
+            let _ = r.skip(plen) ?? break
+            if term.starts_with(prefix) {
+                acc = union_sorted(acc, mmap_decode_posting(data, SliceSpan { offset: p_abs, len: plen }))
+            } else if std.text.cmp(term, prefix) == Ordering.Greater {
+                done = true
+                break
+            }
+            ei += 1
         }
-        i += 1
+        bi += 1
     }
     acc
 }
@@ -596,7 +865,7 @@ priv fn mmap_doc_ext_id_if_has_field(seg: MappedSegment, data: [u8], offset: u64
         let fidx = (r.u16_le() ?? return .None).to_u64()
         let vlen = (r.u32_le() ?? return .None).to_u64()
         let _ = r.skip(vlen) ?? return .None
-        if fidx < seg.schema_fields.len() && slice_contains_str(fields, seg.schema_fields[fidx]) {
+        if fidx < seg.schema_fields.len() && mmap_fields_contain(fields, seg.schema_fields[fidx]) {
             let ext_id = std.text.from_utf8_slice(ext_raw) catch {
                 std.Malformed { .. } => { return .None }
             }
@@ -605,6 +874,58 @@ priv fn mmap_doc_ext_id_if_has_field(seg: MappedSegment, data: [u8], offset: u64
         fi += 1
     }
     .None
+}
+
+priv fn is_valid_utf8_bytes(bytes: [u8]) -> bool {
+    let i: u64 = 0
+    let n = bytes.len()
+    while i < n {
+        let b = bytes[i]
+        if b < 0x80 {
+            i += 1
+        } else if (b & 0xE0) == 0xC0 {
+            if i + 1 >= n || b < 0xC2 || (bytes[i + 1] & 0xC0) != 0x80 {
+                return false
+            }
+            i += 2
+        } else if (b & 0xF0) == 0xE0 {
+            if i + 2 >= n || (bytes[i + 1] & 0xC0) != 0x80 || (bytes[i + 2] & 0xC0) != 0x80 {
+                return false
+            }
+            if b == 0xE0 && bytes[i + 1] < 0xA0 {
+                return false
+            }
+            if b == 0xED && bytes[i + 1] >= 0xA0 {
+                return false
+            }
+            i += 3
+        } else if (b & 0xF8) == 0xF0 {
+            if i + 3 >= n || b > 0xF4 || (bytes[i + 1] & 0xC0) != 0x80 || (bytes[i + 2] & 0xC0) != 0x80 || (bytes[i + 3] & 0xC0) != 0x80 {
+                return false
+            }
+            if b == 0xF0 && bytes[i + 1] < 0x90 {
+                return false
+            }
+            if b == 0xF4 && bytes[i + 1] > 0x8F {
+                return false
+            }
+            i += 4
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn mmap_fields_contain(fields: [str], target: str) -> bool {
+    let i: u64 = 0
+    while i < fields.len() {
+        if fields[i] == target {
+            return true
+        }
+        i += 1
+    }
+    false
 }
 
 priv fn mmap_doc_matches(
@@ -624,108 +945,109 @@ priv fn mmap_doc_matches(
         return .None
     }
     let fcount = (r.u16_le() ?? return .None).to_u64()
-    let matched = false
-    let q_toks: Vec<str> = match mode {
-        .Prefix => tokenize_words(norm_query),
-        .Tokens => tokenize_words(norm_query),
-        .Exact => [],
-        .Contains => [],
-    }
-    let token_hits: Vec<bool> = Vec.filled<bool>(q_toks.len(), false)
-
+    let field_vals: Vec<str> = []
     let fi: u64 = 0
     while fi < fcount {
         let fidx = (r.u16_le() ?? return .None).to_u64()
         let vlen = (r.u32_le() ?? return .None).to_u64()
         let vraw = r.take(vlen) ?? return .None
-        if fidx < seg.schema_fields.len() && slice_contains_str(fields, seg.schema_fields[fidx]) {
+        if fidx < seg.schema_fields.len() && mmap_fields_contain(fields, seg.schema_fields[fidx]) {
             let val = std.text.from_utf8_slice(vraw) catch {
-                std.Malformed { .. } => {
-                    fi += 1
-                    continue
-                }
+                std.Malformed { .. } => { continue }
             }
             match mode {
                 .Exact => {
                     if val == norm_query {
-                        matched = true
+                        let ext_id = std.text.from_utf8_slice(ext_raw) catch {
+                            std.Malformed { .. } => { return .None }
+                        }
+                        return .Some(ext_id)
                     }
                 }
                 .Contains => {
                     if val.contains(norm_query) {
-                        matched = true
+                        let ext_id = std.text.from_utf8_slice(ext_raw) catch {
+                            std.Malformed { .. } => { return .None }
+                        }
+                        return .Some(ext_id)
                     }
                 }
                 .Prefix => {
-                    let d_toks = tokenize_words(val)
-                    let qi: u64 = 0
-                    while qi < q_toks.len() {
-                        if !token_hits[qi] {
-                            let di: u64 = 0
-                            while di < d_toks.len() {
-                                if d_toks[di].starts_with(q_toks[qi]) {
-                                    token_hits[qi] = true
-                                    break
-                                }
-                                di += 1
-                            }
-                        }
-                        qi += 1
-                    }
+                    field_vals.push(move val)
                 }
                 .Tokens => {
-                    let d_toks = tokenize_words(val)
-                    let qi: u64 = 0
-                    while qi < q_toks.len() {
-                        if !token_hits[qi] {
-                            let di: u64 = 0
-                            while di < d_toks.len() {
-                                if d_toks[di] == q_toks[qi] {
-                                    token_hits[qi] = true
-                                    break
-                                }
-                                di += 1
-                            }
-                        }
-                        qi += 1
-                    }
+                    field_vals.push(move val)
                 }
             }
         }
         fi += 1
     }
-
-    if mode == .Prefix || mode == .Tokens {
-        if !q_toks.is_empty() {
-            let all_hit = true
+    match mode {
+        .Exact => .None,
+        .Contains => .None,
+        .Prefix => {
+            let q_toks = tokenize_words(norm_query)
+            if q_toks.is_empty() {
+                return .None
+            }
             let qi: u64 = 0
-            while qi < token_hits.len() {
-                if !token_hits[qi] {
-                    all_hit = false
-                    break
+            while qi < q_toks.len() {
+                let qt = q_toks[qi]
+                let found_tok = false
+                let vi: u64 = 0
+                while vi < field_vals.len() && !found_tok {
+                    let d_toks = tokenize_words(field_vals[vi])
+                    let di: u64 = 0
+                    while di < d_toks.len() {
+                        if d_toks[di].starts_with(qt) {
+                            found_tok = true
+                            break
+                        }
+                        di += 1
+                    }
+                    vi += 1
+                }
+                if !found_tok {
+                    return .None
                 }
                 qi += 1
             }
-            matched = all_hit
+            let ext_id = std.text.from_utf8_slice(ext_raw) catch {
+                std.Malformed { .. } => { return .None }
+            }
+            .Some(ext_id)
+        }
+        .Tokens => {
+            let q_toks = tokenize_words(norm_query)
+            if q_toks.is_empty() {
+                return .None
+            }
+            let qi: u64 = 0
+            while qi < q_toks.len() {
+                let qt = q_toks[qi]
+                let found_tok = false
+                let vi: u64 = 0
+                while vi < field_vals.len() && !found_tok {
+                    let d_toks = tokenize_words(field_vals[vi])
+                    let di: u64 = 0
+                    while di < d_toks.len() {
+                        if d_toks[di] == qt {
+                            found_tok = true
+                            break
+                        }
+                        di += 1
+                    }
+                    vi += 1
+                }
+                if !found_tok {
+                    return .None
+                }
+                qi += 1
+            }
+            let ext_id = std.text.from_utf8_slice(ext_raw) catch {
+                std.Malformed { .. } => { return .None }
+            }
+            .Some(ext_id)
         }
     }
-
-    if !matched {
-        return .None
-    }
-    let ext_id = std.text.from_utf8_slice(ext_raw) catch {
-        std.Malformed { .. } => { return .None }
-    }
-    .Some(ext_id)
-}
-
-priv fn slice_contains_str(list: [str], needle: str) -> bool {
-    let i: u64 = 0
-    while i < list.len() {
-        if list[i] == needle {
-            return true
-        }
-        i += 1
-    }
-    false
 }

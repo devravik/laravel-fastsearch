@@ -126,3 +126,42 @@ Decoders MUST reject:
 ## Compatibility
 
 Any breaking change to binary header layout, varint encoding, or `manifest.json` schema requires incrementing `format_version` and documenting rebuild instructions in [`compatibility.md`](compatibility.md).
+
+---
+
+## Extensible Index Storage Strategy (v2 / `M15` Target)
+
+To support `M13.1` (`FS-127`/`FS-128` lazy residency) and `M15` features (persistent filters, stored documents, sortable columns, ranking statistics, facets, and optional field compression) without introducing a new incompatible file format per feature:
+
+1. **Format Versioning & Coexistence**:
+   - Readers preserve `FSS1` (`format_version = 1`) readability for existing text-only indexes.
+   - New capabilities use `format_version = 2` (`FSS2` / section-directory layout) with explicit `manifest.json` `format_version = 2`.
+   - Requesting v2-only features (e.g., persisted native filters or stored documents) against a v1 segment returns an explicit `REINDEX_REQUIRED` error with instructions to run `php artisan fastsearch:index` (or `scout:import`).
+
+2. **Section Directory Table**:
+   - Following the 24-byte envelope header, `v2` writes a fixed-size-entry **Section Directory** (`section_count: u32`, followed by 32-byte entries):
+     - `section_id` (`u16` LE)
+     - `flags` (`u16` LE — e.g., compression codec: `0` = none, `1` = zstd/lz4)
+     - `reserved` (`u32` LE = `0`)
+     - `offset` (`u64` LE — absolute byte offset in file)
+     - `length` (`u64` LE — byte length of section payload)
+     - `crc32c` (`u32` LE — section-level CRC32C checksum)
+     - `entry_count` (`u32` LE or `u64` LE via extended header)
+   - Unknown optional `section_id`s are safely skipped by older v2 readers if `flags` marks them optional.
+
+3. **Standard Section IDs**:
+   - `0x0001` `SCHEMA`: field names, roles (`searchable`, `filterable`, `sortable`, `stored`), and types (`string`, `integer`, `float`, `boolean`, `datetime`, `nullable`).
+   - `0x0002` `DOCUMENTS`: `internal_id`, `external_id`, `deleted` flag, and optional stored document fields.
+   - `0x0003` `TERMS`: sorted term dictionary + delta-varint posting lists.
+   - `0x0004` `TRIGRAMS`: sorted trigram dictionary + delta-varint posting lists.
+   - `0x0005` `TOMBSTONES`: deleted `internal_id` delta-varint list.
+   - `0x0006` `TERM_SPARSE_INDEX`: fixed-stride sparse block offsets (`(term_prefix, offset)`) for O(log N) disk-backed binary search without hydrating all terms into heap `Map`s (`FS-128`).
+   - `0x0007` `FILTER_BITMAPS`: typed equality, boolean, and null bitmaps per `filterable` field (`FS-054`).
+   - `0x0008` `NUMERIC_INDEX`: sorted `(value, internal_id)` / block-min-max range index for `integer`, `float`, and `datetime` filters (`FS-055`).
+   - `0x0009` `SORT_COLUMNS`: dense columnar arrays for `sortable` fields (`FS-118`).
+   - `0x000A` `RANKING_STATS`: per-doc/field lengths and BM25/relevance metadata (`FS-057`).
+   - `0x000B` `FACET_METADATA`: value dictionaries and pre-aggregated facet structures (`FS-122`).
+
+4. **Lazy & Block-Level Verification (`FS-127`)**:
+   - Header + Section Directory carry a dedicated CRC32C so `open_path()` validates structural integrity in microseconds without faulting in the entire segment file.
+   - Individual sections validate their `crc32c` on demand (or via background/explicit `verify`).

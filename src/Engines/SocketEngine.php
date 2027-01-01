@@ -85,7 +85,9 @@ final readonly class SocketEngine implements EngineInterface
         int $offset = 0,
         bool $paginate = false,
         bool $rank = false,
-        array $facets = []
+        array $facets = [],
+        string $countMode = 'exact',
+        int $countLimit = 1000
     ): array {
         ProtocolFrame::validateIndexName($index);
 
@@ -116,6 +118,10 @@ final readonly class SocketEngine implements EngineInterface
         if ($facets !== []) {
             $payload['facets'] = array_values($facets);
         }
+        if ($countMode !== 'exact') {
+            $payload['count_mode'] = $countMode;
+            $payload['count_limit'] = max(0, $countLimit);
+        }
 
         $response = $this->request('search', $index, $payload);
 
@@ -145,6 +151,9 @@ final readonly class SocketEngine implements EngineInterface
         $result = [
             'ids' => $ids,
             'total_candidates' => is_int($data['total_candidates'] ?? null) ? $data['total_candidates'] : count($ids),
+            'count_mode' => is_string($data['count_mode'] ?? null) ? $data['count_mode'] : $countMode,
+            'total_is_exact' => is_bool($data['total_is_exact'] ?? null) ? $data['total_is_exact'] : ($countMode === 'exact'),
+            'has_more' => is_bool($data['has_more'] ?? null) ? $data['has_more'] : false,
             'truncated' => false,
         ];
 

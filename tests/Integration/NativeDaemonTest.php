@@ -506,6 +506,54 @@ final class NativeDaemonTest extends TestCase
         $this->sendShutdown();
     }
 
+    public function test_counting_strategies_distinguish_exact_bounded_and_page_only_counts(): void
+    {
+        $engine = new SocketEngine(new SocketConnection($this->socketPath, 5000));
+
+        $docs = [];
+        for ($i = 1; $i <= 10; $i++) {
+            $docs[] = [
+                'id' => (string) $i,
+                'fields' => ['name' => "Wireless Router {$i}"],
+                'stored' => ['id' => $i, 'name' => "Wireless Router {$i}"],
+            ];
+        }
+        $engine->indexBatch('count_products', $docs);
+        $engine->commit('count_products');
+
+        // 1. Exact count (default)
+        $exact = (new DirectSearchBuilder($engine, 'count_products'))
+            ->search('wireless')
+            ->paginate(3, 1);
+        $this->assertSame('exact', $exact->countMode());
+        $this->assertTrue($exact->totalIsExact());
+        $this->assertSame(10, $exact->total());
+        $this->assertTrue($exact->hasMore());
+        $this->assertCount(3, $exact->hits());
+
+        // 2. Bounded count (limit = 4 < 10)
+        $bounded = (new DirectSearchBuilder($engine, 'count_products'))
+            ->search('wireless')
+            ->countBounded(4)
+            ->paginate(3, 1);
+        $this->assertSame('bounded', $bounded->countMode());
+        $this->assertFalse($bounded->totalIsExact());
+        $this->assertSame(4, $bounded->total());
+        $this->assertTrue($bounded->hasMore());
+        $this->assertCount(3, $bounded->hits());
+
+        // 3. Page-only / count-free (simplePaginate)
+        $simple = (new DirectSearchBuilder($engine, 'count_products'))
+            ->search('wireless')
+            ->simplePaginate(3, 1);
+        $this->assertSame('none', $simple->countMode());
+        $this->assertFalse($simple->totalIsExact());
+        $this->assertTrue($simple->hasMore());
+        $this->assertCount(3, $simple->hits());
+
+        $this->sendShutdown();
+    }
+
     private function startDaemon(string $binary): void
     {
         if (file_exists($this->socketPath)) {

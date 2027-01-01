@@ -6,6 +6,7 @@ namespace DevRavik\FastSearch\Tests\Integration;
 
 use DevRavik\FastSearch\Connections\SocketConnection;
 use DevRavik\FastSearch\Engines\SocketEngine;
+use DevRavik\FastSearch\Exceptions\FastSearchException;
 use PHPUnit\Framework\TestCase;
 
 final class ConcurrentDaemonTest extends TestCase
@@ -196,6 +197,43 @@ final class ConcurrentDaemonTest extends TestCase
         $stats = $engine->stats('async_products');
         $this->assertSame(1, $stats['active_docs']);
         $this->assertSame(0, $stats['tombstones']);
+    }
+
+    public function test_async_job_durability_handles_duplicates_missing_jobs_and_restart(): void
+    {
+        $engine = new SocketEngine(new SocketConnection($this->socketPath, 5000));
+
+        $engine->indexBatch('durability_products', [
+            ['id' => '1', 'fields' => ['name' => 'Durable Widget 1']],
+            ['id' => '2', 'fields' => ['name' => 'Durable Widget 2']],
+        ]);
+        $engine->commit('durability_products');
+
+        // Duplicate async compact submissions must all complete safely with distinct job_ids
+        $j1 = $engine->compactAsync('durability_products');
+        $j2 = $engine->compactAsync('durability_products');
+        $this->assertNotSame($j1['job_id'], $j2['job_id']);
+
+        $r1 = $engine->waitForJob('durability_products', $j1['job_id'], timeoutSeconds: 10, pollIntervalMs: 20);
+        $r2 = $engine->waitForJob('durability_products', $j2['job_id'], timeoutSeconds: 10, pollIntervalMs: 20);
+        $this->assertSame('succeeded', $r1['status']);
+        $this->assertSame('succeeded', $r2['status']);
+
+        // Missing job_id returns JOB_NOT_FOUND cleanly
+        try {
+            $engine->jobStatus('durability_products', 'job-nonexistent-999');
+            $this->fail('Expected JOB_NOT_FOUND exception.');
+        } catch (FastSearchException $e) {
+            $this->assertStringContainsString('not found', strtolower($e->getMessage()));
+        }
+
+        // Daemon restart preserves committed generation cleanly
+        $this->stopDaemon();
+        $binary = (string) getenv('FASTSEARCH_BINARY');
+        $this->startDaemon($binary);
+
+        $restarted = new SocketEngine(new SocketConnection($this->socketPath, 5000));
+        $this->assertSame(2, $restarted->stats('durability_products')['active_docs']);
     }
 
     private function startDaemon(string $binary): void

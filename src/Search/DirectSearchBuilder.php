@@ -35,6 +35,10 @@ final class DirectSearchBuilder
 
     private bool $rank = false;
 
+    private string $countMode = 'exact';
+
+    private int $countLimit = 1000;
+
     /** @var array<string, mixed>|null */
     private ?array $tenantFilter = null;
 
@@ -218,9 +222,25 @@ final class DirectSearchBuilder
         return $this;
     }
 
+    public function countExact(): self
+    {
+        $this->countMode = 'exact';
+        $this->countLimit = 0;
+
+        return $this;
+    }
+
+    public function countBounded(int $limit = 1000): self
+    {
+        $this->countMode = 'bounded';
+        $this->countLimit = max(1, $limit);
+
+        return $this;
+    }
+
     public function get(int $limit = 5000): SearchResult
     {
-        return $this->execute($limit, 0, 1, false);
+        return $this->execute($limit, 0, 1, false, $this->countMode, $this->countLimit);
     }
 
     public function paginate(int $perPage = 20, int $page = 1): SearchResult
@@ -229,10 +249,19 @@ final class DirectSearchBuilder
         $page = max(1, $page);
         $offset = ($page - 1) * $perPage;
 
-        return $this->execute($perPage, $offset, $page, true);
+        return $this->execute($perPage, $offset, $page, true, $this->countMode, $this->countLimit);
     }
 
-    private function execute(int $limit, int $offset, int $page, bool $paginate): SearchResult
+    public function simplePaginate(int $perPage = 20, int $page = 1): SearchResult
+    {
+        $perPage = max(1, $perPage);
+        $page = max(1, $page);
+        $offset = ($page - 1) * $perPage;
+
+        return $this->execute($perPage, $offset, $page, true, 'none', 0);
+    }
+
+    private function execute(int $limit, int $offset, int $page, bool $paginate, string $countMode, int $countLimit): SearchResult
     {
         $filterAst = $this->buildAuthorizedFilterAst();
         $useRank = $this->rank || $this->sorts === [];
@@ -250,6 +279,8 @@ final class DirectSearchBuilder
             $paginate,
             $useRank,
             $this->facets,
+            $countMode,
+            $countLimit,
         );
 
         $scores = $res['scores'] ?? [];
@@ -280,6 +311,9 @@ final class DirectSearchBuilder
             $res['latency_us'] ?? 0,
             $res['generation'] ?? null,
             $res['facets'] ?? [],
+            $res['count_mode'] ?? $countMode,
+            $res['total_is_exact'] ?? ($countMode === 'exact'),
+            $res['has_more'] ?? null,
         );
     }
 

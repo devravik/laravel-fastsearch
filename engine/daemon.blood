@@ -2809,6 +2809,18 @@ priv fn handle_search_snapshot(
             facet_fields.push(move fname)
         }
     }
+    let count_mode_str = payload.str_or("count_mode", "exact") catch {
+        std.json.Bad { .. } => { release_snapshot(move snap); return json_error("BAD_REQUEST", "Invalid count_mode.") }
+    }
+    let count_mode: u8 = match count_mode_str {
+        "exact" => COUNT_MODE_EXACT,
+        "bounded" => COUNT_MODE_BOUNDED,
+        "none" => COUNT_MODE_NONE,
+        _ => { release_snapshot(move snap); return json_error("BAD_REQUEST", "Unsupported count_mode.") }
+    }
+    let count_limit = payload.u64_or("count_limit", 1000) catch {
+        std.json.Bad { .. } => { release_snapshot(move snap); return json_error("BAD_REQUEST", "Invalid count_limit.") }
+    }
     let req = SearchRequest {
         query: query,
         mode: mode,
@@ -2819,6 +2831,8 @@ priv fn handle_search_snapshot(
         paginate: paginate,
         include_stored: include_stored,
         rank: rank,
+        count_mode: count_mode,
+        count_limit: count_limit,
     }
     let t0 = std.perf.now_ns()
     let (result, gen) = std.sync.Shared.with_mutex(snap, |mut seg| (seg.search_native(req, filter_opt, sort_specs.view_of(), offset, opts, facet_fields.view_of()), seg.generation))
@@ -2895,6 +2909,12 @@ priv fn handle_search_snapshot(
         d.push_str("],\"total_candidates\":")
     }
     d.push_u64(result.total_candidates)
+    d.push_str(",\"count_mode\":")
+    std.json.push_str(mut d, count_mode_str)
+    d.push_str(",\"total_is_exact\":")
+    d.push_str(if result.count_is_exact { "true" } else { "false" })
+    d.push_str(",\"has_more\":")
+    d.push_str(if result.has_more { "true" } else { "false" })
     d.push_str(",\"truncated\":")
     d.push_str(if result.truncated { "true" } else { "false" })
     d.push_str(",\"generation\":")

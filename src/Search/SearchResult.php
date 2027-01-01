@@ -27,7 +27,29 @@ final readonly class SearchResult implements Countable, IteratorAggregate
         private int $latencyUs = 0,
         private ?int $generation = null,
         private array $facets = [],
+        private string $countMode = 'exact',
+        private bool $totalIsExact = true,
+        private ?bool $hasMore = null,
     ) {}
+
+    public function countMode(): string
+    {
+        return $this->countMode;
+    }
+
+    public function totalIsExact(): bool
+    {
+        return $this->totalIsExact;
+    }
+
+    public function hasMore(): bool
+    {
+        if ($this->hasMore !== null) {
+            return $this->hasMore;
+        }
+
+        return ($this->currentPage * $this->perPage) < $this->total;
+    }
 
     /**
      * @return array<string, array<string, int>>

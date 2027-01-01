@@ -91,7 +91,9 @@ final class FakeEngine implements EngineInterface
         int $offset = 0,
         bool $paginate = false,
         bool $rank = false,
-        array $facets = []
+        array $facets = [],
+        string $countMode = 'exact',
+        int $countLimit = 1000
     ): array {
         $this->searchCount++;
 

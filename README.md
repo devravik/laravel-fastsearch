@@ -24,18 +24,19 @@ Product::fastSearch('iphone')
 ```
 
 > [!NOTE]
-> **Active Alpha Development (`M00`–`M08` core complete)**: `G00`–`G04` gates have passed natively (`blood 0.0.28`, `fastsearchd`, `mmap_ro`, atomic `manifest.json`, `0600` peer-UID Unix socket daemon), and the Laravel package (`FastSearchable`, `QueryPlanner`, `SearchBuilder`, outbox sync, 13 Artisan commands) is tested on `PHP 8.5.4`, `Laravel 13.50`, SQLite `:memory:`, and `11.8.6-MariaDB`. See [`docs/development/PROGRESS.md`](docs/development/PROGRESS.md) for verified status and remaining work (including Oracle MySQL `8.0`/`8.4` CI runs and `M12` streaming indexing).
+> **Active Development (`G00`–`G04`, `G08`, `G09`, `G14`, `G15` Passed)**: The native Blood `0.0.28` engine (`fastsearchd`, `FSS1` v2 `mmap_ro`, bounded streaming external merge, concurrent reader snapshots, persistent typed filters, stored docs, native ranking/sorting/pagination, and faceted search) and the Laravel package (Mode A Eloquent `FastSearchable`, Mode B `SCOUT_DRIVER=fastsearch`, Mode C `FastSearch::index()`, outbox sync, 13 Artisan commands) are verified on `PHP 8.5.4`, `Laravel 13.50`, SQLite, and `11.8.6-MariaDB`. See [`docs/development/PROGRESS.md`](docs/development/PROGRESS.md) and [`docs/development/RELEASE_GATES.md`](docs/development/RELEASE_GATES.md) for verified status and remaining work (10M `FS-130`, `50K/s` `FS-131`, and remote GitHub Actions CI `FS-092`).
 
 ---
 
 ## Why Laravel FastSearch?
 
-- **Three search modes (Eloquent, Scout, Direct)**:
-  - **Eloquent Search (`FastSearchable`)**: Accelerates Eloquent `fastSearch()` queries while preserving scopes, soft deletes, relationships, and model hydration.
-  - **Laravel Scout Driver (`SCOUT_DRIVER=fastsearch`, planned `M15`)**: First-class Scout driver for migrating existing `Searchable` models from Meilisearch, Algolia, or Typesense without requiring `FastSearchable`.
-  - **Direct Index Search (`FastSearch::index(...)`, planned `M15`)**: Executes search, filtering, ranking, sorting, and pagination directly in Blood with stored documents—no SQL query required.
+- **Three search modes (Eloquent, Scout, Direct)** sharing the same Blood engine:
+  - **Mode A — Eloquent Search (`FastSearchable`)**: Accelerates Eloquent `fastSearch()` queries with hybrid filter pushdown while preserving scopes, soft deletes, relationships, and model hydration.
+  - **Mode B — Laravel Scout Driver (`SCOUT_DRIVER=fastsearch`)**: First-class Scout driver for migrating existing `Searchable` models from Meilisearch, Algolia, or Typesense without requiring `FastSearchable`.
+  - **Mode C — Direct Index Search (`FastSearch::index(...)`)**: Executes search, filtering, ranking, sorting, pagination, and faceted aggregation directly in Blood with stored documents and tenant/authorizer enforcement—zero SQL queries required.
 - **Zero extra infrastructure**: Runs as a lightweight local daemon on the same application server over a Unix domain socket—no separate Elasticsearch, OpenSearch, or Meilisearch cluster to host.
-- **Native-first with configurable SQL policies**: Blood handles text search by default (`native` policy planned in `M15`, with opt-in `verified` and `fallback` policies); SQL remains authoritative for Eloquent model hydration, scopes, and tenant isolation.
+- **Native-first with configurable SQL policies**: Blood handles text search by default (`native` policy, with opt-in `verified` and `fallback` policies); SQL remains authoritative for Eloquent model hydration, scopes, and tenant isolation.
+- **Memory-bounded & low-residency**: Configurable streaming indexing memory budgets (`--memory-budget-mb`), sparse `mmap_ro` index blocks, and verified 1M-record operation inside a strict `256 MiB` cgroup v2 memory cap (`1.52–3.86 MiB` `RssAnon`).
 - **Modern compatibility**: Single shared PHP `8.2+` codebase supporting **Laravel 11.x, 12.x, and 13.x**, backed by an engine independent of PHP and Laravel versions.
 
 ---
@@ -53,19 +54,19 @@ See [`docs/compatibility.md`](docs/compatibility.md) for the full 10-combination
 
 ## Documentation
 
-- [`docs/installation.md`](docs/installation.md) — Building `fastsearchd`, SHA-256 verified install, setup
+- [`docs/installation.md`](docs/installation.md) — Building `fastsearchd`, SHA-256 & ELF verified local/remote install, setup
+- [`docs/migration-from-scout.md`](docs/migration-from-scout.md) — 5-minute migration from Meilisearch, Algolia, or Typesense (`SCOUT_DRIVER=fastsearch`)
 - [`docs/eloquent.md`](docs/eloquent.md) — `FastSearchable`, search modes, fallback rules, autocomplete & fuzzy
 - [`docs/synchronization.md`](docs/synchronization.md) — `manual` and `outbox` sync, rollback safety, bulk updates
-- [`docs/security.md`](docs/security.md) — SQL authority, socket/peer-UID hardening, bounds, checksums
-- [`docs/performance.md`](docs/performance.md) — Measured 100k 4-way benchmarks (`4,443×` vs MariaDB `LIKE`, `810×` vs SQLite `LIKE`, `2.06×` vs SQLite FTS5 trigram)
+- [`docs/security.md`](docs/security.md) — SQL authority, socket/peer-UID hardening, bounds, checksums, direct-search tenant isolation
+- [`docs/performance.md`](docs/performance.md) & [`docs/benchmarks-m16.md`](docs/benchmarks-m16.md) — Measured 100k 4-way benchmarks, M14 concurrency, M15/M16 mode & workload matrices
+- [`docs/streaming-indexing.md`](docs/streaming-indexing.md) — Memory-bounded external merge indexing & `256 MiB` cgroup validation
 - [`docs/upgrade-guide.md`](docs/upgrade-guide.md) & [`CHANGELOG.md`](CHANGELOG.md) — Versioning, upgrade steps, and unreleased notes
-- [`docs/engine-protocol.md`](docs/engine-protocol.md) & [`docs/index-format.md`](docs/index-format.md) — Wire protocol and `FSS1` binary format specs
+- [`docs/engine-protocol.md`](docs/engine-protocol.md) & [`docs/index-format.md`](docs/index-format.md) — Wire protocol and `FSS1` v1/v2 binary format specs
 
 ---
 
-## Planned Installation
-
-> The installation flow below describes the target `v0.1.0-alpha` setup.
+## Installation
 
 1. Require the package via Composer:
 
@@ -73,7 +74,7 @@ See [`docs/compatibility.md`](docs/compatibility.md) for the full 10-combination
 composer require devravik/laravel-fastsearch
 ```
 
-2. Run the installer to publish configuration, verify/fetch the local engine binary, and prepare index storage:
+2. Run the installer to publish configuration, verify/install the local or HTTPS remote engine binary (`--binary` / `--url` + `--sha256` or `--checksums-url`), and prepare index storage:
 
 ```bash
 php artisan fastsearch:install
@@ -81,9 +82,7 @@ php artisan fastsearch:install
 
 ---
 
-## Planned Usage
-
-> All code examples below reflect the proposed API in [`PROJECT_PLAN.md`](PROJECT_PLAN.md) (`M05` / `v0.1.0-alpha`).
+## Usage
 
 ### 1. Prepare Your Model
 
@@ -160,18 +159,43 @@ Product::active()
     ->paginate(20);
 ```
 
-### 4. Planned Artisan Commands
+### 4. Direct Index Search & Laravel Scout
+
+```php
+// Mode B — Existing Laravel Scout models (SCOUT_DRIVER=fastsearch)
+Product::search('wireless')
+    ->where('category_id', 10)
+    ->orderBy('price', 'asc')
+    ->paginate(20);
+
+// Mode C — Direct Index Search (zero SQL queries, with facets & tenant isolation)
+use DevRavik\FastSearch\Facades\FastSearch;
+
+$results = FastSearch::index('products')
+    ->forTenant(auth()->user()->tenant_id)
+    ->search('wireless')
+    ->where('category_id', 10)
+    ->whereBetween('price', [100, 2000])
+    ->orderBy('price', 'asc')
+    ->facets(['category_id', 'status'])
+    ->paginate(20);
+```
+
+### 5. Artisan Commands
 
 | Command | Purpose |
 | --- | --- |
-| `fastsearch:install` | Install/verify the native engine binary and publish config |
+| `fastsearch:install` | Prepare storage, publish config, and verify/install `fastsearchd` (local or HTTPS) |
 | `fastsearch:index` | Build indexes for a model or `--all` models |
 | `fastsearch:reindex` | Rebuild and atomically swap an index generation |
 | `fastsearch:status` | Show engine health, mode, and index readiness |
+| `fastsearch:doctor` | Run environment, extension, socket, and outbox diagnostics |
 | `fastsearch:stats` | Show index and query statistics |
 | `fastsearch:sync` | Process pending index synchronization changes |
 | `fastsearch:compact` | Merge immutable index segments |
 | `fastsearch:verify` | Verify index integrity |
+| `fastsearch:drop` | Drop a model's index |
+| `fastsearch:benchmark` | Run local search benchmark against SQL `LIKE` |
 | `fastsearch:start` / `fastsearch:stop` | Manage the local engine daemon |
 
 ---

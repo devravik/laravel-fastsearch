@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace DevRavik\FastSearch\Synchronization;
 
 use DevRavik\FastSearch\Contracts\EngineInterface;
+use DevRavik\FastSearch\Engines\SocketEngine;
 use DevRavik\FastSearch\Exceptions\FastSearchException;
 use DevRavik\FastSearch\Indexing\DocumentMapper;
 use DevRavik\FastSearch\Indexing\ModelRegistry;
@@ -106,7 +107,11 @@ final readonly class SyncWorker
                     $this->engine->deleteBatch($indexName, $deleteIds);
                 }
 
-                $this->engine->commit($indexName);
+                if ($this->engine instanceof SocketEngine) {
+                    $this->engine->commitAndConfirm($indexName);
+                } else {
+                    $this->engine->commit($indexName);
+                }
                 $this->changes->acknowledge($changeIds);
 
                 $processed += count($changeIds);

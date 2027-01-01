@@ -1,0 +1,498 @@
+<?php
+
+declare(strict_types=1);
+
+namespace DevRavik\FastSearch\Tests\Integration;
+
+use DevRavik\FastSearch\Connections\SocketConnection;
+use DevRavik\FastSearch\Engines\EngineLifecycle;
+use DevRavik\FastSearch\Engines\SocketEngine;
+use DevRavik\FastSearch\Exceptions\FastSearchException;
+use DevRavik\FastSearch\Indexing\DocumentMapper;
+use DevRavik\FastSearch\Indexing\ModelRegistry;
+use DevRavik\FastSearch\Scout\FastSearchScoutEngine;
+use DevRavik\FastSearch\Scout\ScoutIndexSettings;
+use DevRavik\FastSearch\Scout\ScoutModelMapper;
+use DevRavik\FastSearch\Scout\ScoutQueryMapper;
+use DevRavik\FastSearch\Scout\TenantContext;
+use DevRavik\FastSearch\Synchronization\ChangeRepository;
+use DevRavik\FastSearch\Synchronization\IndexReconciler;
+use DevRavik\FastSearch\Synchronization\SyncCoordinator;
+use DevRavik\FastSearch\Synchronization\TriggerManager;
+use DevRavik\FastSearch\Tests\Fixtures\Product;
+use DevRavik\FastSearch\Tests\TestCase;
+use Illuminate\Database\Eloquent\Collection as EloquentCollection;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+use Laravel\Scout\Builder as ScoutBuilder;
+
+final class ProductionSyncAndV2Test extends TestCase
+{
+    private string $tempDir = '';
+
+    private ?EngineLifecycle $lifecycle = null;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        $this->tempDir = sys_get_temp_dir().'/fastsearch-m21-'.bin2hex(random_bytes(5));
+        mkdir($this->tempDir.'/indexes', 0700, true);
+        mkdir($this->tempDir.'/sockets', 0700, true);
+        mkdir($this->tempDir.'/logs', 0700, true);
+
+        Schema::dropIfExists('products');
+        Schema::create('products', function ($table): void {
+            $table->id();
+            $table->unsignedBigInteger('tenant_id')->default(1);
+            $table->string('name');
+            $table->string('sku')->nullable();
+            $table->timestamps();
+            $table->softDeletes();
+        });
+        $this->artisan('migrate');
+    }
+
+    protected function tearDown(): void
+    {
+        TenantContext::reset();
+
+        if ($this->lifecycle !== null) {
+            $this->lifecycle->stop();
+        }
+
+        $this->removeDirectory($this->tempDir);
+
+        parent::tearDown();
+    }
+
+    public function test_v2_metadata_survives_delete_incremental_commit_compact_and_daemon_restart(): void
+    {
+        $binary = getenv('FASTSEARCH_BINARY');
+        if (! is_string($binary) || $binary === '' || ! is_file($binary)) {
+            $this->markTestSkipped('Set FASTSEARCH_BINARY to a built fastsearchd binary to run v2 lifecycle tests.');
+        }
+
+        $socketPath = $this->tempDir.'/sockets/engine.sock';
+        $indexPath = $this->tempDir.'/indexes';
+        $this->lifecycle = new EngineLifecycle(
+            $binary,
+            $socketPath,
+            $indexPath,
+            $this->tempDir.'/sockets/fastsearchd.pid',
+            $this->tempDir.'/logs/engine.log',
+        );
+        $this->lifecycle->start();
+        $this->waitForDaemon($this->lifecycle);
+
+        $engine = new SocketEngine(new SocketConnection($socketPath, 500, 16_777_216, 1000), [
+            'search_ms' => 500,
+            'write_ms' => 10000,
+            'maintenance_ms' => 30000,
+            'job_poll_ms' => 25,
+        ]);
+
+        $filterSchema = ['category_id' => 'integer', 'price' => 'integer', 'status' => 'string'];
+        $sortSchema = ['price' => 'integer'];
+
+        $engine->indexBatch('products_v2', [
+            [
+                'id' => '1',
+                'fields' => ['name' => 'iPhone 15 Pro', 'description' => 'Titanium phone'],
+                'filters' => ['category_id' => 10, 'price' => 99900, 'status' => 'active'],
+                'sorts' => ['price' => 99900],
+                'stored' => ['name' => 'iPhone 15 Pro', 'category_id' => 10, 'price' => 99900, 'status' => 'active'],
+            ],
+            [
+                'id' => '2',
+                'fields' => ['name' => 'iPhone 15', 'description' => 'Standard phone'],
+                'filters' => ['category_id' => 10, 'price' => 79900, 'status' => 'active'],
+                'sorts' => ['price' => 79900],
+                'stored' => ['name' => 'iPhone 15', 'category_id' => 10, 'price' => 79900, 'status' => 'active'],
+            ],
+            [
+                'id' => '3',
+                'fields' => ['name' => 'iPhone Case', 'description' => 'Silicone case'],
+                'filters' => ['category_id' => 20, 'price' => 4900, 'status' => 'active'],
+                'sorts' => ['price' => 4900],
+                'stored' => ['name' => 'iPhone Case', 'category_id' => 20, 'price' => 4900, 'status' => 'active'],
+            ],
+        ], $filterSchema, $sortSchema);
+        $engine->commitAndConfirm('products_v2');
+
+        // Delete doc 1 WITHOUT calling compact() (FS-169)
+        $del = $engine->deleteBatch('products_v2', ['1']);
+        $this->assertSame(1, $del['deleted']);
+
+        $afterDelete = $engine->search(
+            'products_v2',
+            'iphone',
+            'contains',
+            [],
+            20,
+            ['field' => 'category_id', 'op' => 'eq', 'value' => 10],
+            true,
+            [['field' => 'price', 'direction' => 'asc']],
+            0,
+            true,
+            false,
+            ['status'],
+        );
+        $this->assertSame(['2'], $afterDelete['ids']);
+        $this->assertSame(1, $afterDelete['total_candidates']);
+        $this->assertSame('iPhone 15', $afterDelete['hits'][0]['document']['name'] ?? null);
+
+        // Incremental L0 commit (FS-144) adds doc 4 without rewriting base
+        $engine->indexBatch('products_v2', [
+            [
+                'id' => '4',
+                'fields' => ['name' => 'iPhone SE', 'description' => 'Compact phone'],
+                'filters' => ['category_id' => 10, 'price' => 42900, 'status' => 'active'],
+                'sorts' => ['price' => 42900],
+                'stored' => ['name' => 'iPhone SE', 'category_id' => 10, 'price' => 42900, 'status' => 'active'],
+            ],
+        ], $filterSchema, $sortSchema);
+        $engine->commitAndConfirm('products_v2');
+
+        $afterIncremental = $engine->search(
+            'products_v2',
+            'iphone',
+            'contains',
+            [],
+            20,
+            ['field' => 'category_id', 'op' => 'eq', 'value' => 10],
+            true,
+            [['field' => 'price', 'direction' => 'asc']],
+            0,
+            true,
+            false,
+            ['status'],
+        );
+        $this->assertSame(2, $afterIncremental['total_candidates']);
+        $this->assertContains('2', $afterIncremental['ids']);
+        $this->assertContains('4', $afterIncremental['ids']);
+        $this->assertNotContains('1', $afterIncremental['ids']);
+
+        // Compact (FS-168): must preserve v2 filterable, sortable, stored, and facet metadata
+        $engine->compactAndConfirm('products_v2');
+
+        // Restart daemon and repeat all checks
+        $this->lifecycle->stop();
+        usleep(100_000);
+        $this->lifecycle->start();
+        $this->waitForDaemon($this->lifecycle);
+
+        $afterRestart = $engine->search(
+            'products_v2',
+            'iphone',
+            'contains',
+            [],
+            20,
+            [
+                'op' => 'and',
+                'clauses' => [
+                    ['field' => 'category_id', 'op' => 'eq', 'value' => 10],
+                    ['field' => 'price', 'op' => 'range', 'min' => 40000, 'max' => 90000],
+                ],
+            ],
+            true,
+            [['field' => 'price', 'direction' => 'asc']],
+            0,
+            true,
+            false,
+            ['status'],
+        );
+        $this->assertSame(['4', '2'], $afterRestart['ids']);
+        $this->assertSame(2, $afterRestart['total_candidates']);
+        $this->assertSame('iPhone SE', $afterRestart['hits'][0]['document']['name'] ?? null);
+        $this->assertSame('iPhone 15', $afterRestart['hits'][1]['document']['name'] ?? null);
+        $this->assertSame(2, $afterRestart['facets']['status']['active'] ?? null);
+    }
+
+    public function test_scout_mandatory_tenant_filter_blocks_missing_context_and_enforces_isolation(): void
+    {
+        $binary = getenv('FASTSEARCH_BINARY');
+        if (! is_string($binary) || $binary === '' || ! is_file($binary)) {
+            $this->markTestSkipped('Set FASTSEARCH_BINARY to run Scout tenant test.');
+        }
+
+        $socketPath = $this->tempDir.'/sockets/tenant.sock';
+        $this->lifecycle = new EngineLifecycle($binary, $socketPath, $this->tempDir.'/indexes');
+        $this->lifecycle->start();
+        $this->waitForDaemon($this->lifecycle);
+
+        $engine = new SocketEngine(new SocketConnection($socketPath, 500, 16_777_216, 1000), [
+            'search_ms' => 500,
+            'write_ms' => 10000,
+            'maintenance_ms' => 30000,
+        ]);
+
+        $settings = new ScoutIndexSettings([
+            'fastsearch' => [
+                'index-settings' => [
+                    'products' => [
+                        'filterable' => ['tenant_id' => 'integer'],
+                        'tenant_column' => 'tenant_id',
+                        'require_tenant' => true,
+                    ],
+                ],
+            ],
+        ]);
+        $scoutEngine = new FastSearchScoutEngine(
+            $engine,
+            $settings,
+            new ScoutModelMapper($settings),
+            new ScoutQueryMapper,
+        );
+
+        $p1 = new Product(['name' => 'Alpha Phone', 'tenant_id' => 1]);
+        $p1->id = 101;
+        $p2 = new Product(['name' => 'Alpha Phone', 'tenant_id' => 2]);
+        $p2->id = 102;
+        $scoutEngine->update(new EloquentCollection([$p1, $p2]));
+
+        $builder = new ScoutBuilder(new Product, 'Alpha');
+
+        // Missing tenant context must fail explicitly
+        try {
+            $scoutEngine->search($builder);
+            $this->fail('Expected FastSearchException when tenant context is missing.');
+        } catch (FastSearchException $e) {
+            $this->assertStringContainsString('Tenant context is required', $e->getMessage());
+        }
+
+        // Trusted tenant context isolates results before pagination/counting
+        TenantContext::resolveUsing(static fn (): int => 1);
+        $res = $scoutEngine->paginate($builder, 20, 1);
+        $this->assertSame(['101'], $res['ids']);
+        $this->assertSame(1, $res['total_candidates']);
+    }
+
+    public function test_index_reconciler_detects_and_repairs_missing_and_obsolete_documents(): void
+    {
+        $binary = getenv('FASTSEARCH_BINARY');
+        if (! is_string($binary) || $binary === '' || ! is_file($binary)) {
+            $this->markTestSkipped('Set FASTSEARCH_BINARY to run IndexReconciler test.');
+        }
+
+        $socketPath = $this->tempDir.'/sockets/reconcile.sock';
+        $this->lifecycle = new EngineLifecycle($binary, $socketPath, $this->tempDir.'/indexes');
+        $this->lifecycle->start();
+        $this->waitForDaemon($this->lifecycle);
+
+        $engine = new SocketEngine(new SocketConnection($socketPath, 500, 16_777_216, 1000), [
+            'search_ms' => 500,
+            'write_ms' => 10000,
+            'maintenance_ms' => 30000,
+        ]);
+
+        $registry = new ModelRegistry([Product::class]);
+        $mapper = new DocumentMapper($registry);
+        $reconciler = new IndexReconciler($engine, $registry, $mapper);
+
+        $p1 = Product::query()->create(['tenant_id' => 1, 'name' => 'In DB Only', 'sku' => 'DB-1']);
+
+        // Seed obsolete doc 999 into engine
+        $engine->indexBatch('products', [
+            ['id' => '999', 'fields' => ['name' => 'Ghost Product', 'sku' => 'GHOST-999']],
+        ]);
+        $engine->commitAndConfirm('products');
+
+        $dryRun = $reconciler->reconcile(Product::class, false);
+        $this->assertSame(1, $dryRun['missing_documents']);
+        $this->assertSame(1, $dryRun['obsolete_documents']);
+        $this->assertFalse($dryRun['repaired']);
+
+        $repaired = $reconciler->reconcile(Product::class, true);
+        $this->assertTrue($repaired['repaired']);
+
+        $verify = $reconciler->reconcile(Product::class, false);
+        $this->assertSame(0, $verify['missing_documents']);
+        $this->assertSame(0, $verify['obsolete_documents']);
+
+        $search = $engine->search('products', 'DB Only', 'contains', [], 10);
+        $this->assertSame([(string) $p1->id], $search['ids']);
+    }
+
+    public function test_sync_coordinator_coalesces_scout_durable_outbox_updates(): void
+    {
+        config()->set('fastsearch.sync.scout_durable_sync', true);
+
+        $changes = new ChangeRepository(DB::connection());
+        $registry = new ModelRegistry([Product::class]);
+        $coordinator = new SyncCoordinator($changes, $registry);
+
+        $p1 = Product::query()->create(['tenant_id' => 1, 'name' => 'Coalesced Item', 'sku' => 'COA-1']);
+        $count = $coordinator->enqueueScoutBatch(new EloquentCollection([$p1, $p1]), 'products', ChangeRepository::OP_UPSERT);
+
+        $this->assertSame(1, $count);
+        $this->assertSame(1, $changes->pendingCount('products'));
+    }
+
+    public function test_mysql_triggers_capture_bulk_updates_and_deletes_via_watch_and_unwatch(): void
+    {
+        $database = getenv('FASTSEARCH_MYSQL_DATABASE');
+        $binary = getenv('FASTSEARCH_BINARY');
+        if (! is_string($database) || $database === '' || ! is_string($binary) || $binary === '') {
+            $this->markTestSkipped('Set FASTSEARCH_MYSQL_DATABASE and FASTSEARCH_BINARY to run MySQL trigger test.');
+        }
+
+        config()->set('database.connections.mysql_testing', [
+            'driver' => 'mysql',
+            'host' => getenv('FASTSEARCH_MYSQL_HOST') ?: '127.0.0.1',
+            'port' => (int) (getenv('FASTSEARCH_MYSQL_PORT') ?: 3306),
+            'database' => $database,
+            'username' => getenv('FASTSEARCH_MYSQL_ROOT_USER') ?: 'root',
+            'password' => getenv('FASTSEARCH_MYSQL_ROOT_PASSWORD') ?: 'root_secret',
+            'charset' => 'utf8mb4',
+            'collation' => 'utf8mb4_unicode_ci',
+        ]);
+        config()->set('database.default', 'mysql_testing');
+        DB::purge('mysql_testing');
+
+        Schema::connection('mysql_testing')->dropIfExists('products');
+        Schema::connection('mysql_testing')->dropIfExists(ChangeRepository::TABLE);
+        Schema::connection('mysql_testing')->create('products', function ($t): void {
+            $t->id();
+            $t->unsignedBigInteger('tenant_id');
+            $t->string('name');
+            $t->string('sku');
+            $t->timestamps();
+            $t->softDeletes();
+        });
+        Schema::connection('mysql_testing')->create(ChangeRepository::TABLE, function ($t): void {
+            $t->bigIncrements('id');
+            $t->string('index_name', 128);
+            $t->string('record_id', 128);
+            $t->string('operation', 16);
+            $t->unsignedInteger('attempts')->default(0);
+            $t->string('last_error', 255)->nullable();
+            $t->timestamp('created_at')->nullable();
+        });
+
+        $registry = new ModelRegistry([Product::class]);
+        $triggers = new TriggerManager($registry);
+
+        try {
+            $installed = $triggers->install(Product::class);
+            $this->assertCount(3, $installed['triggers']);
+
+            // Bulk SQL insert + bulk update + bulk delete without Eloquent events
+            DB::connection('mysql_testing')->table('products')->insert([
+                ['tenant_id' => 1, 'name' => 'Trigger Phone', 'sku' => 'TRG-1'],
+                ['tenant_id' => 1, 'name' => 'Trigger Case', 'sku' => 'TRG-2'],
+            ]);
+            DB::connection('mysql_testing')->table('products')
+                ->where('sku', 'TRG-1')
+                ->update(['name' => 'Trigger Phone Updated']);
+            DB::connection('mysql_testing')->table('products')
+                ->where('sku', 'TRG-2')
+                ->delete();
+
+            $changes = new ChangeRepository(DB::connection('mysql_testing'));
+            $this->assertGreaterThanOrEqual(4, $changes->pendingCount('products'));
+
+            $inspected = $triggers->inspect(Product::class);
+            $this->assertSame([], $inspected['missing']);
+            $this->assertCount(3, $inspected['installed']);
+        } finally {
+            $triggers->remove(Product::class);
+            Schema::connection('mysql_testing')->dropIfExists('products');
+            Schema::connection('mysql_testing')->dropIfExists(ChangeRepository::TABLE);
+        }
+    }
+
+    public function test_scout_direct_sync_defers_until_commit_and_ignores_rolled_back_transactions(): void
+    {
+        $binary = getenv('FASTSEARCH_BINARY');
+        if (! is_string($binary) || $binary === '' || ! is_file($binary)) {
+            $this->markTestSkipped('Set FASTSEARCH_BINARY to run Scout transaction safety test.');
+        }
+
+        $socketPath = $this->tempDir.'/sockets/txn.sock';
+        $this->lifecycle = new EngineLifecycle($binary, $socketPath, $this->tempDir.'/indexes');
+        $this->lifecycle->start();
+        $this->waitForDaemon($this->lifecycle);
+
+        $engine = new SocketEngine(new SocketConnection($socketPath, 500, 16_777_216, 1000), [
+            'search_ms' => 500,
+            'write_ms' => 10000,
+            'maintenance_ms' => 30000,
+        ]);
+
+        $settings = new ScoutIndexSettings([
+            'products' => [
+                'searchable' => ['name', 'sku'],
+            ],
+        ]);
+        $scoutEngine = new FastSearchScoutEngine(
+            $engine,
+            $settings,
+            new ScoutModelMapper($settings),
+            new ScoutQueryMapper($settings),
+        );
+
+        try {
+            DB::transaction(function () use ($scoutEngine): void {
+                $p1 = Product::query()->create(['tenant_id' => 1, 'name' => 'Rolled Back Item', 'sku' => 'RB-1']);
+                $scoutEngine->update(new EloquentCollection([$p1]));
+                throw new \RuntimeException('Simulated rollback');
+            });
+        } catch (\RuntimeException) {
+            // Expected rollback
+        }
+
+        // Index should not exist or contain the rolled-back item
+        $this->assertFalse($engine->ping() === false);
+        try {
+            $res = $engine->search('products', 'Rolled Back', 'contains', [], 10);
+            $this->assertSame([], $res['ids']);
+        } catch (FastSearchException) {
+            // INDEX_NOT_FOUND is also expected when no committed writes occurred
+            $this->addToAssertionCount(1);
+        }
+
+        DB::transaction(function () use ($scoutEngine): void {
+            $p2 = Product::query()->create(['tenant_id' => 1, 'name' => 'Committed Item', 'sku' => 'CM-1']);
+            $scoutEngine->update(new EloquentCollection([$p2]));
+        });
+
+        $committed = $engine->search('products', 'Committed', 'contains', [], 10);
+        $this->assertCount(1, $committed['ids']);
+    }
+
+    private function waitForDaemon(EngineLifecycle $lifecycle): void
+    {
+        for ($i = 0; $i < 30; $i++) {
+            if ($lifecycle->isRunning()) {
+                return;
+            }
+            usleep(50_000);
+        }
+
+        $this->fail('fastsearchd did not become ready within 1.5s.');
+    }
+
+    private function removeDirectory(string $dir): void
+    {
+        if (! is_dir($dir)) {
+            return;
+        }
+        $items = scandir($dir);
+        if (! is_array($items)) {
+            return;
+        }
+        foreach ($items as $item) {
+            if ($item === '.' || $item === '..') {
+                continue;
+            }
+            $path = $dir.'/'.$item;
+            if (is_dir($path)) {
+                $this->removeDirectory($path);
+            } else {
+                @unlink($path);
+            }
+        }
+        @rmdir($dir);
+    }
+}

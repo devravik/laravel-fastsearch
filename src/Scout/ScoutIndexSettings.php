@@ -53,6 +53,34 @@ final class ScoutIndexSettings
     }
 
     /**
+     * @return array{require_tenant: bool, tenant_column: string}
+     */
+    public function tenantConfigFor(Model $model, string $indexName): array
+    {
+        if (method_exists($model, 'fastSearchConfiguration')) {
+            /** @var array<string, mixed> $modelCfg */
+            $modelCfg = $model->fastSearchConfiguration();
+            if (array_key_exists('require_tenant', $modelCfg) || array_key_exists('tenant_column', $modelCfg)) {
+                return [
+                    'require_tenant' => (bool) ($modelCfg['require_tenant'] ?? false),
+                    'tenant_column' => is_string($modelCfg['tenant_column'] ?? null) && $modelCfg['tenant_column'] !== ''
+                        ? $modelCfg['tenant_column']
+                        : 'tenant_id',
+                ];
+            }
+        }
+
+        $settings = $this->indexSettingsFor($indexName);
+
+        return [
+            'require_tenant' => (bool) ($settings['require_tenant'] ?? false),
+            'tenant_column' => is_string($settings['tenant_column'] ?? null) && $settings['tenant_column'] !== ''
+                ? $settings['tenant_column']
+                : 'tenant_id',
+        ];
+    }
+
+    /**
      * @return array<string, mixed>
      */
     private function indexSettingsFor(string $indexName): array

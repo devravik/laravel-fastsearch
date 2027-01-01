@@ -30,8 +30,10 @@ final class StatusCommand extends Command
 
         if (Schema::hasTable(ChangeRepository::TABLE)) {
             $pending = $changes->pendingCount();
+            $failed = $changes->failedCount();
             $lag = $changes->lagSeconds();
             $this->line('Pending changes:   '.$pending);
+            $this->line('Failed changes:    '.$failed);
             $this->line('Indexing lag:      '.($lag !== null ? sprintf('%.1f seconds', $lag) : '0.0 seconds'));
         }
 

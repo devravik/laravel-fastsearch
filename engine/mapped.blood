@@ -2400,3 +2400,263 @@ priv fn mmap_doc_matches(
         }
     }
 }
+
+pub struct ExportedDoc {
+    pub external_id: str,
+    pub fields: Map<str, str>,
+    pub filters: Map<str, FilterVal>,
+    pub sorts: Map<str, FilterVal>,
+    pub stored_json: str,
+}
+
+pub struct ExportedFieldSpec {
+    pub name: str,
+    pub ftype: FilterFieldType,
+}
+
+priv fn decode_f64_order_key(ordered: i64) -> f64 {
+    let u = ordered.cast_unsigned()
+    let bits = if (u & 0x8000000000000000) != 0 {
+        u ^ 0x7FFFFFFFFFFFFFFF
+    } else {
+        u
+    }
+    std.f64.from_bits(bits)
+}
+
+priv fn filter_val_from_str(ftype: FilterFieldType, s: str) -> FilterVal {
+    match ftype {
+        .String => .Str { val: s.clone() },
+        .Boolean => .Bool { val: s == "1" || s == "true" },
+        .Integer => {
+            try {
+                FilterVal.Int { val: std.num.parse_i64(s)? }
+            } catch {
+                std.Overflow { .. } => FilterVal.Str { val: s.clone() }
+                std.Malformed { .. } => FilterVal.Str { val: s.clone() }
+            }
+        }
+        .Datetime => {
+            try {
+                FilterVal.Datetime { val: std.num.parse_i64(s)? }
+            } catch {
+                std.Overflow { .. } => FilterVal.Str { val: s.clone() }
+                std.Malformed { .. } => FilterVal.Str { val: s.clone() }
+            }
+        }
+        .Float => {
+            try {
+                FilterVal.Float { val: std.num.parse_f64(s)? }
+            } catch {
+                std.Malformed { .. } => FilterVal.Str { val: s.clone() }
+            }
+        }
+    }
+}
+
+priv fn filter_val_from_order_i64(ftype: FilterFieldType, v: i64) -> FilterVal {
+    match ftype {
+        .Integer => .Int { val: v },
+        .Datetime => .Datetime { val: v },
+        .Boolean => .Bool { val: v != 0 },
+        .Float => .Float { val: decode_f64_order_key(v) },
+        .String => .Null,
+    }
+}
+
+pub fn MappedSegment.export_filter_specs(seg: MappedSegment) -> Vec<ExportedFieldSpec> {
+    let out: Vec<ExportedFieldSpec> = []
+    let seen: Map<str, bool> = Map.new()
+    let bkeys = seg.filter_bitmaps.keys_view()
+    let bi: u64 = 0
+    while bi < bkeys.len() {
+        let k = bkeys[bi]
+        if seg.filter_bitmaps.get_view_str(k) is .Some(fbm) {
+            if !seen.contains(k) {
+                seen.insert(k.clone(), true)
+                out.push(ExportedFieldSpec { name: k.clone(), ftype: fbm.ftype })
+            }
+        }
+        bi += 1
+    }
+    let nkeys = seg.filter_numeric.keys_view()
+    let ni: u64 = 0
+    while ni < nkeys.len() {
+        let k = nkeys[ni]
+        if seg.filter_numeric.get_view_str(k) is .Some(nf) {
+            if !seen.contains(k) {
+                seen.insert(k.clone(), true)
+                out.push(ExportedFieldSpec { name: k.clone(), ftype: nf.ftype })
+            }
+        }
+        ni += 1
+    }
+    out
+}
+
+pub fn MappedSegment.export_sort_specs(seg: MappedSegment) -> Vec<ExportedFieldSpec> {
+    let out: Vec<ExportedFieldSpec> = []
+    let skeys = seg.sort_columns.keys_view()
+    let si: u64 = 0
+    while si < skeys.len() {
+        let k = skeys[si]
+        if seg.sort_columns.get_view_str(k) is .Some(col) {
+            out.push(ExportedFieldSpec { name: k.clone(), ftype: col.ftype })
+        }
+        si += 1
+    }
+    out
+}
+
+pub fn MappedSegment.export_live_docs(
+    seg: MappedSegment,
+    skip_external: view Map<str, bool>,
+) -> Vec<ExportedDoc> fails { StorageError } {
+    let data = seg.map.view_of()
+    let tomb_map: Map<u64, bool> = Map.new()
+    let ti: u64 = 0
+    while ti < seg.tombstones.len() {
+        tomb_map.insert(seg.tombstones[ti], true)
+        ti += 1
+    }
+
+    // Pre-index bitmap filter values by internal_id
+    let doc_filters: Map<u64, Map<str, FilterVal>> = Map.new()
+    let bkeys = seg.filter_bitmaps.keys_view()
+    let bi: u64 = 0
+    while bi < bkeys.len() {
+        let fname = bkeys[bi]
+        if seg.filter_bitmaps.get_view_str(fname) is .Some(fbm) {
+            let vkeys = fbm.values.keys_view()
+            let vi: u64 = 0
+            while vi < vkeys.len() {
+                let vstr = vkeys[vi]
+                if fbm.values.get_view_str(vstr) is .Some(span) {
+                    let ids = mmap_decode_posting(data, span)
+                    let ii: u64 = 0
+                    while ii < ids.len() {
+                        let did = ids[ii]
+                        let fv = filter_val_from_str(fbm.ftype, vstr)
+                        if doc_filters.remove(did) is .Some(m) {
+                            m.insert(fname.clone(), move fv)
+                            doc_filters.insert(did, move m)
+                        } else {
+                            let m: Map<str, FilterVal> = Map.new()
+                            m.insert(fname.clone(), move fv)
+                            doc_filters.insert(did, move m)
+                        }
+                        ii += 1
+                    }
+                }
+                vi += 1
+            }
+        }
+        bi += 1
+    }
+
+    // Pre-index numeric filter values by internal_id
+    let nkeys = seg.filter_numeric.keys_view()
+    let ni: u64 = 0
+    while ni < nkeys.len() {
+        let fname = nkeys[ni]
+        if seg.filter_numeric.get_view_str(fname) is .Some(nf) {
+            let ei: u64 = 0
+            while ei < nf.entry_count {
+                let (v_i64, did) = mmap_read_numeric_entry(data, nf.data_offset, ei)
+                let fv = filter_val_from_order_i64(nf.ftype, v_i64)
+                if doc_filters.remove(did) is .Some(m) {
+                    m.insert(fname.clone(), move fv)
+                    doc_filters.insert(did, move m)
+                } else {
+                    let m: Map<str, FilterVal> = Map.new()
+                    m.insert(fname.clone(), move fv)
+                    doc_filters.insert(did, move m)
+                }
+                ei += 1
+            }
+        }
+        ni += 1
+    }
+
+    // Scan documents sequentially
+    let out: Vec<ExportedDoc> = []
+    let r = std.bytes.Reader.new(data[seg.docs_start..seg.docs_end])
+    let skeys = seg.sort_columns.keys_view()
+    let di: u64 = 0
+    while di < seg.doc_count {
+        let internal_id = r.u64_le() ?? fail StorageError.Malformed
+        let ext_len = (r.u16_le() ?? fail StorageError.Malformed).to_u64()
+        let ext_raw = r.take(ext_len) ?? fail StorageError.Malformed
+        let ext_id = std.text.from_utf8_slice(ext_raw) catch {
+            std.Malformed { .. } => { fail StorageError.Malformed }
+        }
+        let del_byte = r.u8() ?? fail StorageError.Malformed
+        let fcount = (r.u16_le() ?? fail StorageError.Malformed).to_u64()
+        let fields: Map<str, str> = Map.new()
+        let fi: u64 = 0
+        while fi < fcount {
+            let fidx = (r.u16_le() ?? fail StorageError.Malformed).to_u64()
+            let vlen = (r.u32_le() ?? fail StorageError.Malformed).to_u64()
+            let vraw = r.take(vlen) ?? fail StorageError.Malformed
+            if fidx < seg.schema_fields.len() {
+                let fval = std.text.from_utf8_slice(vraw) catch {
+                    std.Malformed { .. } => { fail StorageError.Malformed }
+                }
+                fields.insert(seg.schema_fields[fidx].clone(), move fval)
+            }
+            fi += 1
+        }
+
+        let is_deleted = del_byte == 1 || tomb_map.contains(internal_id) || skip_external.contains(ext_id)
+        if !is_deleted {
+            let filters = match doc_filters.remove(internal_id) {
+                .Some(m) => m,
+                .None => Map.new(),
+            }
+            let sorts: Map<str, FilterVal> = Map.new()
+            let ski: u64 = 0
+            while ski < skeys.len() {
+                let sname = skeys[ski]
+                if seg.sort_columns.get_view_str(sname) is .Some(col) {
+                    if internal_id >= 1 && internal_id <= col.entry_count {
+                        if col.ftype == FilterFieldType.String {
+                            let opos = col.data_offset + (internal_id - 1) * 8
+                            let or = std.bytes.Reader.new(data[opos..opos + 8])
+                            let soff = or.u64_le() ?? 0
+                            if soff > 0 && soff + 2 <= data.len() {
+                                let lr = std.bytes.Reader.new(data[soff..soff + 2])
+                                let slen = (lr.u16_le() ?? 0).to_u64()
+                                if soff + 2 + slen <= data.len() {
+                                    let sstr = std.text.from_utf8_slice(data[soff + 2..soff + 2 + slen]) catch {
+                                        std.Malformed { .. } => { fail StorageError.Malformed }
+                                    }
+                                    sorts.insert(sname.clone(), FilterVal.Str { val: sstr })
+                                }
+                            }
+                        } else {
+                            let ppos = col.data_offset + (internal_id - 1) * 9
+                            let pr = std.bytes.Reader.new(data[ppos..ppos + 9])
+                            let pres = pr.u8() ?? 0
+                            if pres != 0 {
+                                let raw_u64 = pr.u64_le() ?? 0
+                                let sv = filter_val_from_order_i64(col.ftype, raw_u64.cast_signed())
+                                sorts.insert(sname.clone(), move sv)
+                            }
+                        }
+                    }
+                }
+                ski += 1
+            }
+            let stored = seg.read_stored_json(internal_id) ?? ""
+            out.push(ExportedDoc {
+                external_id: ext_id,
+                fields: fields,
+                filters: filters,
+                sorts: sorts,
+                stored_json: stored,
+            })
+        }
+        di += 1
+    }
+    out
+}

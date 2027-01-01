@@ -12,6 +12,8 @@ pub struct Manifest {
     pub tombstone_count: u64,
     pub segment_file: str,
     pub segment_bytes: u64,
+    pub segments: Vec<str>,
+    pub deleted_ids: Vec<str>,
 }
 
 pub fn validate_segment_filename(name: str) -> bool {
@@ -61,8 +63,59 @@ pub fn encode_manifest(m: Manifest) -> Vec<u8> {
     std.json.push_str(mut out, m.segment_file)
     out.push_str(",\"segment_bytes\":")
     out.push_u64(m.segment_bytes)
-    out.push_byte('}')
+    out.push_str(",\"segments\":[")
+    let si: u64 = 0
+    while si < m.segments.len() {
+        if si > 0 {
+            out.push_byte(',')
+        }
+        std.json.push_str(mut out, m.segments[si])
+        si += 1
+    }
+    out.push_str("],\"deleted_ids\":[")
+    let di: u64 = 0
+    while di < m.deleted_ids.len() {
+        if di > 0 {
+            out.push_byte(',')
+        }
+        std.json.push_str(mut out, m.deleted_ids[di])
+        di += 1
+    }
+    out.push_str("]}")
     std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn decode_json_str_array(
+    cur: std.json.Cursor,
+    field_name: str,
+    max_items: u64,
+) -> Option<Vec<str>> fails { StorageError } {
+    let opt = cur.opt_field(field_name) catch {
+        std.json.Bad { .. } => { fail StorageError.Malformed }
+    }
+    let fc = match opt {
+        .Some(c) => c,
+        .None => { return .None }
+    }
+    let items: Vec<str> = []
+    let iter = fc
+    loop {
+        let elem_opt = iter.next_elem() catch {
+            std.json.Bad { .. } => { fail StorageError.Malformed }
+        }
+        let elem = match elem_opt {
+            .Some(e) => e,
+            .None => { break }
+        }
+        let val = elem.as_str() catch {
+            std.json.Bad { .. } => { fail StorageError.Malformed }
+        }
+        if items.len() >= max_items {
+            fail StorageError.LimitExceeded
+        }
+        items.push(move val)
+    }
+    .Some(items)
 }
 
 pub fn decode_manifest(data: [u8]) -> Manifest fails { StorageError } {
@@ -103,29 +156,27 @@ pub fn decode_manifest(data: [u8]) -> Manifest fails { StorageError } {
     let segment_bytes = cur.u64_or("segment_bytes", 0) catch {
         std.json.Bad { .. } => { fail StorageError.Malformed }
     }
-    let fields: Vec<str> = []
-    let fields_opt = cur.opt_field("searchable_fields") catch {
-        std.json.Bad { .. } => { fail StorageError.Malformed }
-    }
-    if fields_opt is .Some(fc) {
-        let iter = fc
-        loop {
-            let elem_opt = iter.next_elem() catch {
-                std.json.Bad { .. } => { fail StorageError.Malformed }
+    let fields = decode_json_str_array(cur, "searchable_fields", MAX_SEGMENT_FIELDS)? ?? []
+    let default_segs: Vec<str> = []
+    default_segs.push(segment_file.clone())
+    let segments = match decode_json_str_array(cur, "segments", 256)? {
+        .Some(list) => {
+            let si: u64 = 0
+            while si < list.len() {
+                if !validate_segment_filename(list[si]) {
+                    fail StorageError.Malformed
+                }
+                si += 1
             }
-            let elem = match elem_opt {
-                .Some(e) => e,
-                .None => { break }
+            if list.len() == 0 {
+                default_segs
+            } else {
+                list
             }
-            let fname = elem.as_str() catch {
-                std.json.Bad { .. } => { fail StorageError.Malformed }
-            }
-            if fields.len() >= MAX_SEGMENT_FIELDS {
-                fail StorageError.LimitExceeded
-            }
-            fields.push(move fname)
         }
+        .None => default_segs,
     }
+    let deleted_ids = decode_json_str_array(cur, "deleted_ids", MAX_SEGMENT_DOCS)? ?? []
 
     Manifest {
         format_version: MANIFEST_FORMAT_VERSION,
@@ -137,6 +188,8 @@ pub fn decode_manifest(data: [u8]) -> Manifest fails { StorageError } {
         tombstone_count: tombstone_count,
         segment_file: segment_file,
         segment_bytes: segment_bytes,
+        segments: segments,
+        deleted_ids: deleted_ids,
     }
 }
 
@@ -146,6 +199,6 @@ pub fn save_manifest_atomic_fs(path: str, m: Manifest) needs { std.sys.Fs } fail
 }
 
 pub fn load_manifest_fs(path: str) -> Manifest needs { std.sys.Fs } fails { StorageError, std.sys.IoError } {
-    let bytes = std.sys.Fs.read_regular_bounded(path, 65536)?
+    let bytes = std.sys.Fs.read_regular_bounded(path, 4194304)?
     decode_manifest(bytes.view_of())?
 }

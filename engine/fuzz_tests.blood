@@ -19,6 +19,8 @@ test "manifest round trip and path traversal rejection" {
         tombstone_count: 5,
         segment_file: "products.gen-7.fss",
         segment_bytes: 4096,
+        segments: ["products.gen-7.fss"],
+        deleted_ids: [],
     }
     let encoded = encode_manifest(m)
     let decoded = decode_manifest(encoded)?

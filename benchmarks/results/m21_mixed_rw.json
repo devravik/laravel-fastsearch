@@ -1,0 +1,20 @@
+{
+    "total_docs": 1000000,
+    "initial_build_sec": 68.484,
+    "initial_docs_per_sec": 14601.9,
+    "update_batches": 10,
+    "total_upserted": 8000,
+    "total_deleted": 2000,
+    "write_phase_sec": 78.802,
+    "compact_sec": 68.744,
+    "compacted_active_docs": 998000,
+    "compacted_generation": 13,
+    "concurrent_readers": 2,
+    "reader_samples": 78326,
+    "reader_errors": 0,
+    "reader_qps": 530.9,
+    "reader_p50_ms": 2.101,
+    "reader_p95_ms": 11.688,
+    "reader_p99_ms": 20.769,
+    "post_compact_v2_hits": 8000
+}

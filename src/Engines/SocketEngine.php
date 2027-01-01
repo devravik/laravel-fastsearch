@@ -17,9 +17,26 @@ use DevRavik\FastSearch\Exceptions\ProtocolException;
  */
 final readonly class SocketEngine implements EngineInterface
 {
+    private int $searchTimeoutMs;
+
+    private int $writeTimeoutMs;
+
+    private int $maintenanceTimeoutMs;
+
+    private int $jobPollMs;
+
+    /**
+     * @param  array{connect_ms?: int, search_ms?: int, write_ms?: int, maintenance_ms?: int, job_poll_ms?: int}  $timeouts
+     */
     public function __construct(
-        private SocketConnection $connection
-    ) {}
+        private SocketConnection $connection,
+        array $timeouts = []
+    ) {
+        $this->searchTimeoutMs = max(1, (int) ($timeouts['search_ms'] ?? 100));
+        $this->writeTimeoutMs = max(1, (int) ($timeouts['write_ms'] ?? 30000));
+        $this->maintenanceTimeoutMs = max(1, (int) ($timeouts['maintenance_ms'] ?? 1800000));
+        $this->jobPollMs = max(10, (int) ($timeouts['job_poll_ms'] ?? 100));
+    }
 
     public function isAvailable(): bool
     {
@@ -274,6 +291,33 @@ final readonly class SocketEngine implements EngineInterface
     }
 
     /**
+     * @return array{ids: array<int, string>, total: int}
+     */
+    public function listIds(string $index, int $offset = 0, int $limit = 1000): array
+    {
+        ProtocolFrame::validateIndexName($index);
+
+        $data = $this->extractData($this->request('list_ids', $index, [
+            'offset' => max(0, $offset),
+            'limit' => max(1, $limit),
+        ]));
+
+        $ids = [];
+        if (is_array($data['ids'] ?? null)) {
+            foreach ($data['ids'] as $id) {
+                if (is_string($id) || is_int($id)) {
+                    $ids[] = (string) $id;
+                }
+            }
+        }
+
+        return [
+            'ids' => $ids,
+            'total' => is_int($data['total'] ?? null) ? $data['total'] : count($ids),
+        ];
+    }
+
+    /**
      * @return array{job_id: string, status: string}
      */
     public function commitAsync(string $index): array
@@ -323,6 +367,26 @@ final readonly class SocketEngine implements EngineInterface
             'error_code' => (string) ($data['error_code'] ?? ''),
             'error_message' => (string) ($data['error_message'] ?? ''),
         ];
+    }
+
+    /**
+     * Submit an async commit and wait for confirmed generation publication.
+     *
+     * @return array<string, mixed>
+     */
+    public function commitAndConfirm(string $index): array
+    {
+        return $this->runConfirmedMaintenance($index, 'commit');
+    }
+
+    /**
+     * Submit an async compaction and wait for confirmed generation publication.
+     *
+     * @return array<string, mixed>
+     */
+    public function compactAndConfirm(string $index): array
+    {
+        return $this->runConfirmedMaintenance($index, 'compact');
     }
 
     /**
@@ -464,7 +528,13 @@ final readonly class SocketEngine implements EngineInterface
             $envelope['index'] = $index;
         }
 
-        $response = $this->connection->send($envelope);
+        $timeoutMs = match ($op) {
+            'index_batch', 'delete_batch' => $this->writeTimeoutMs,
+            'commit', 'compact', 'drop_index' => $this->maintenanceTimeoutMs,
+            default => $this->searchTimeoutMs,
+        };
+
+        $response = $this->connection->send($envelope, $timeoutMs);
 
         if (($response['protocol_version'] ?? null) !== ProtocolFrame::VERSION) {
             throw new ProtocolException('FastSearch engine returned unsupported protocol version.');
@@ -513,5 +583,51 @@ final readonly class SocketEngine implements EngineInterface
 
         /** @var array<string, mixed> $data */
         return $data;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function runConfirmedMaintenance(string $index, string $op): array
+    {
+        ProtocolFrame::validateIndexName($index);
+
+        $previousGen = 0;
+        try {
+            $stats = $this->stats($index);
+            $previousGen = is_int($stats['generation'] ?? null) ? $stats['generation'] : 0;
+        } catch (FastSearchException) {
+            $previousGen = 0;
+        }
+
+        $job = $op === 'compact' ? $this->compactAsync($index) : $this->commitAsync($index);
+        $timeoutSeconds = max(1, intdiv($this->maintenanceTimeoutMs, 1000));
+
+        try {
+            $status = $this->waitForJob($index, $job['job_id'], $timeoutSeconds, $this->jobPollMs);
+            if ($status['status'] !== 'succeeded') {
+                $message = $status['error_message'] !== '' ? $status['error_message'] : "FastSearch {$op} job did not succeed.";
+                throw new FastSearchException($message);
+            }
+
+            return $status;
+        } catch (FastSearchException $e) {
+            if (! str_contains($e->getMessage(), 'JOB_NOT_FOUND')) {
+                throw $e;
+            }
+
+            $after = $this->stats($index);
+            $afterGen = is_int($after['generation'] ?? null) ? $after['generation'] : 0;
+            if ($afterGen > $previousGen) {
+                return [
+                    'status' => 'succeeded',
+                    'generation' => $afterGen,
+                    'active_docs' => is_int($after['active_docs'] ?? null) ? $after['active_docs'] : 0,
+                    'recovered_from_manifest' => true,
+                ];
+            }
+
+            throw new EngineUnavailableException("FastSearch {$op} job was lost before generation publication could be confirmed.", 0, $e);
+        }
     }
 }

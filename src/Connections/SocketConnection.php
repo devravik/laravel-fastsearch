@@ -16,6 +16,8 @@ final class SocketConnection
 
     private int $timeoutMs;
 
+    private int $connectTimeoutMs;
+
     private int $maxFrameBytes;
 
     /** @var resource|null */
@@ -26,10 +28,12 @@ final class SocketConnection
     public function __construct(
         string $socketPath,
         int $timeoutMs = 100,
-        int $maxFrameBytes = ProtocolFrame::MAX_FRAME_BYTES
+        int $maxFrameBytes = ProtocolFrame::MAX_FRAME_BYTES,
+        int $connectTimeoutMs = 1000
     ) {
         $this->socketPath = $socketPath;
         $this->timeoutMs = max(1, $timeoutMs);
+        $this->connectTimeoutMs = max(1, $connectTimeoutMs);
         $this->maxFrameBytes = min(max(1, $maxFrameBytes), ProtocolFrame::MAX_FRAME_BYTES);
     }
 
@@ -58,7 +62,7 @@ final class SocketConnection
             throw new EngineUnavailableException('FastSearch Unix socket does not exist.');
         }
 
-        $timeoutSeconds = $this->timeoutMs / 1000.0;
+        $timeoutSeconds = $this->connectTimeoutMs / 1000.0;
         $errno = 0;
         $errstr = '';
 
@@ -94,9 +98,14 @@ final class SocketConnection
      * @param  array<string, mixed>  $request
      * @return array<string, mixed>
      */
-    public function send(array $request): array
+    public function send(array $request, ?int $timeoutMsOverride = null): array
     {
         $this->connect();
+
+        if ($timeoutMsOverride !== null && is_resource($this->stream)) {
+            $effectiveMs = max(1, $timeoutMsOverride);
+            stream_set_timeout($this->stream, intdiv($effectiveMs, 1000), ($effectiveMs % 1000) * 1000);
+        }
 
         $requestId = $this->nextRequestId;
         $this->nextRequestId = ($this->nextRequestId >= 0x7FFFFFFF) ? 1 : $this->nextRequestId + 1;

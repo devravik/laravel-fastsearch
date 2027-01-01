@@ -87,6 +87,17 @@ final readonly class ChangeRepository
         return (int) $query->count();
     }
 
+    public function failedCount(?string $indexName = null, int $maxAttempts = 5): int
+    {
+        $query = $this->connection->table(self::TABLE)
+            ->where('attempts', '>=', max(1, $maxAttempts));
+        if ($indexName !== null) {
+            $query->where('index_name', $indexName);
+        }
+
+        return (int) $query->count();
+    }
+
     public function lagSeconds(?string $indexName = null): ?float
     {
         $query = $this->connection->table(self::TABLE);

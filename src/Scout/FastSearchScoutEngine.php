@@ -5,9 +5,14 @@ declare(strict_types=1);
 namespace DevRavik\FastSearch\Scout;
 
 use DevRavik\FastSearch\Contracts\EngineInterface;
+use DevRavik\FastSearch\Engines\SocketEngine;
+use DevRavik\FastSearch\Exceptions\FastSearchException;
+use DevRavik\FastSearch\Synchronization\ChangeRepository;
+use DevRavik\FastSearch\Synchronization\SyncCoordinator;
 use Illuminate\Database\Eloquent\Collection as EloquentCollection;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\LazyCollection;
 use Laravel\Scout\Builder;
 use Laravel\Scout\Engines\Engine;
@@ -22,6 +27,7 @@ final class FastSearchScoutEngine extends Engine
         private readonly ScoutIndexSettings $settings,
         private readonly ScoutModelMapper $mapper,
         private readonly ScoutQueryMapper $queryMapper,
+        private readonly ?SyncCoordinator $coordinator = null,
     ) {}
 
     /**
@@ -36,6 +42,13 @@ final class FastSearchScoutEngine extends Engine
         /** @var Model $first */
         $first = $models->first();
         $indexName = $this->settings->indexNameFor($first);
+
+        if ($this->coordinator !== null && $this->coordinator->shouldUseDurableOutboxForScout()) {
+            $this->coordinator->enqueueScoutBatch($models, $indexName, ChangeRepository::OP_UPSERT);
+
+            return;
+        }
+
         $schema = $this->settings->schemaFor($first, $indexName);
 
         $documents = [];
@@ -51,8 +64,24 @@ final class FastSearchScoutEngine extends Engine
         }
 
         $filterSchema = $this->mapper->inferBatchFilterSchema($first, $indexName, $documents);
-        $this->engine->indexBatch($indexName, $documents, $filterSchema, $schema['sort_schema']);
-        $this->engine->commit($indexName);
+        $sortSchema = $schema['sort_schema'];
+
+        $apply = function () use ($indexName, $documents, $filterSchema, $sortSchema): void {
+            $this->engine->indexBatch($indexName, $documents, $filterSchema, $sortSchema);
+            if ($this->engine instanceof SocketEngine) {
+                $this->engine->commitAndConfirm($indexName);
+            } else {
+                $this->engine->commit($indexName);
+            }
+        };
+
+        if (DB::transactionLevel() > 0) {
+            DB::afterCommit($apply);
+
+            return;
+        }
+
+        $apply();
     }
 
     /**
@@ -68,6 +97,12 @@ final class FastSearchScoutEngine extends Engine
         $first = $models->first();
         $indexName = $this->settings->indexNameFor($first);
 
+        if ($this->coordinator !== null && $this->coordinator->shouldUseDurableOutboxForScout()) {
+            $this->coordinator->enqueueScoutBatch($models, $indexName, ChangeRepository::OP_DELETE);
+
+            return;
+        }
+
         $ids = [];
         foreach ($models as $model) {
             $key = method_exists($model, 'getScoutKey')
@@ -79,8 +114,17 @@ final class FastSearchScoutEngine extends Engine
         }
 
         if ($ids !== []) {
-            $this->engine->deleteBatch($indexName, $ids);
-            $this->engine->compact($indexName);
+            $apply = function () use ($indexName, $ids): void {
+                $this->engine->deleteBatch($indexName, $ids);
+            };
+
+            if (DB::transactionLevel() > 0) {
+                DB::afterCommit($apply);
+
+                return;
+            }
+
+            $apply();
         }
     }
 
@@ -92,6 +136,7 @@ final class FastSearchScoutEngine extends Engine
     {
         $indexName = $builder->index ?? $this->settings->indexNameFor($builder->model);
         $params = $this->queryMapper->map($builder);
+        $filters = $this->enforceTenantFilter($builder->model, $indexName, $params['filters']);
 
         return $this->engine->search(
             $indexName,
@@ -99,7 +144,7 @@ final class FastSearchScoutEngine extends Engine
             $params['mode'],
             $params['fields'],
             $params['limit'],
-            $params['filters'],
+            $filters,
             false,
             $params['sort'],
             0,
@@ -121,6 +166,7 @@ final class FastSearchScoutEngine extends Engine
         $page = max(1, (int) $page);
         $offset = ($page - 1) * $perPage;
         $params = $this->queryMapper->map($builder, $perPage);
+        $filters = $this->enforceTenantFilter($builder->model, $indexName, $params['filters']);
 
         return $this->engine->search(
             $indexName,
@@ -128,7 +174,7 @@ final class FastSearchScoutEngine extends Engine
             $params['mode'],
             $params['fields'],
             $perPage,
-            $params['filters'],
+            $filters,
             false,
             $params['sort'],
             $offset,
@@ -237,5 +283,41 @@ final class FastSearchScoutEngine extends Engine
     public function deleteIndex($name): array
     {
         return $this->engine->dropIndex($name);
+    }
+
+    /**
+     * @param  array<string, mixed>  $filters
+     * @return array<string, mixed>
+     */
+    private function enforceTenantFilter(Model $model, string $indexName, array $filters): array
+    {
+        $tenantCfg = $this->settings->tenantConfigFor($model, $indexName);
+        if (! $tenantCfg['require_tenant']) {
+            return $filters;
+        }
+
+        $tenantId = TenantContext::resolve($model);
+        if ($tenantId === null) {
+            throw new FastSearchException(sprintf(
+                'Tenant context is required for Scout searches on index "%s" (column "%s").',
+                $indexName,
+                $tenantCfg['tenant_column'],
+            ));
+        }
+
+        $tenantClause = [
+            'field' => $tenantCfg['tenant_column'],
+            'op' => 'eq',
+            'value' => $tenantId,
+        ];
+
+        if ($filters === []) {
+            return $tenantClause;
+        }
+
+        return [
+            'op' => 'and',
+            'clauses' => [$tenantClause, $filters],
+        ];
     }
 }

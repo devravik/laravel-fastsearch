@@ -27,6 +27,14 @@ return [
 
     'query_timeout_ms' => (int) env('FASTSEARCH_QUERY_TIMEOUT_MS', 100),
 
+    'timeouts' => [
+        'connect_ms' => (int) env('FASTSEARCH_CONNECT_TIMEOUT_MS', 1000),
+        'search_ms' => (int) env('FASTSEARCH_SEARCH_TIMEOUT_MS', (int) env('FASTSEARCH_QUERY_TIMEOUT_MS', 100)),
+        'write_ms' => (int) env('FASTSEARCH_WRITE_TIMEOUT_MS', 30000),
+        'maintenance_ms' => (int) env('FASTSEARCH_MAINTENANCE_TIMEOUT_MS', 1800000),
+        'job_poll_ms' => (int) env('FASTSEARCH_JOB_POLL_MS', 100),
+    ],
+
     'max_index_lag_seconds' => (int) env('FASTSEARCH_MAX_INDEX_LAG_SECONDS', 5),
 
     /**
@@ -40,6 +48,7 @@ return [
         'driver' => env('FASTSEARCH_SYNC_DRIVER', 'manual'),
         'queue' => env('FASTSEARCH_SYNC_QUEUE', 'default'),
         'max_attempts' => 5,
+        'scout_durable_sync' => (bool) env('FASTSEARCH_SCOUT_DURABLE_SYNC', false),
     ],
 
     'search' => [

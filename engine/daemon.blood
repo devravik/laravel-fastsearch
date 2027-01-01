@@ -26,7 +26,9 @@ pub struct JobRecord {
 
 pub linear struct SnapshotEntry {
     pub name: str,
-    pub seg: std.sync.Shared<std.sync.Mutex<MappedSegment>>,
+    pub segs: Vec<std.sync.Shared<std.sync.Mutex<MappedSegment>>>,
+    pub deleted_ids: Vec<str>,
+    pub generation: u64,
 }
 
 pub linear struct SnapshotRegistry {
@@ -46,8 +48,8 @@ pub fn SnapshotRegistry.new() -> SnapshotRegistry {
 pub fn SnapshotRegistry.close(move reg: SnapshotRegistry) {
     let SnapshotRegistry { snapshots, .. } = reg
     let _ = snapshots.drain_with { move entry =>
-        let SnapshotEntry { seg, .. } = entry
-        release_snapshot(move seg)
+        let SnapshotEntry { segs, .. } = entry
+        release_snapshot_list(move segs)
     }
 }
 
@@ -358,6 +360,24 @@ priv fn release_snapshot(move snap: std.sync.Shared<std.sync.Mutex<MappedSegment
     })
 }
 
+priv fn release_snapshot_list(move segs: Vec<std.sync.Shared<std.sync.Mutex<MappedSegment>>>) {
+    let _ = segs.drain_with { move seg =>
+        release_snapshot(move seg)
+    }
+}
+
+priv fn share_snapshot_list(
+    segs: [std.sync.Shared<std.sync.Mutex<MappedSegment>>],
+) -> Vec<std.sync.Shared<std.sync.Mutex<MappedSegment>>> {
+    let out: Vec<std.sync.Shared<std.sync.Mutex<MappedSegment>>> = Vec.new_linear<std.sync.Shared<std.sync.Mutex<MappedSegment>>>()
+    let i: u64 = 0
+    while i < segs.len() {
+        out.push_linear(std.sync.Shared.share(segs[i]))
+        i += 1
+    }
+    out
+}
+
 priv fn find_snapshot_pos(entries: [SnapshotEntry], name: str) -> Option<u64> {
     let i: u64 = 0
     while i < entries.len() {
@@ -369,31 +389,29 @@ priv fn find_snapshot_pos(entries: [SnapshotEntry], name: str) -> Option<u64> {
     .None
 }
 
-priv fn acquire_snapshot(
+priv fn acquire_snapshot_bundle(
     reg_lock: view std.sync.Shared<std.sync.Mutex<SnapshotRegistry>>,
     index_path: str,
     name: str,
-) -> Option<std.sync.Shared<std.sync.Mutex<MappedSegment>>> needs { std.sys.Fs, std.os.Libc } {
-    let existing: Option<std.sync.Shared<std.sync.Mutex<MappedSegment>>> = std.sync.Shared.with_mutex(reg_lock, |mut reg| {
+) -> Option<(Vec<std.sync.Shared<std.sync.Mutex<MappedSegment>>>, Vec<str>, u64)> needs { std.sys.Fs, std.os.Libc } {
+    let existing = std.sync.Shared.with_mutex(reg_lock, |mut reg| {
         if find_snapshot_pos(reg.snapshots.view_of(), name) is .Some(pos) {
-            Option.Some(std.sync.Shared.share(reg.snapshots[pos].seg))
+            let shared_list = share_snapshot_list(reg.snapshots[pos].segs.view_of())
+            let del_copy = reg.snapshots[pos].deleted_ids.clone()
+            let gen = reg.snapshots[pos].generation
+            Option.Some((shared_list, del_copy, gen))
         } else {
             Option.None
         }
     })
     match existing {
-        .Some(snap) => { return .Some(snap) }
+        .Some(bundle) => { return .Some(bundle) }
         .None => {}
     }
 
-    let path_opt = active_segment_path(index_path, name)
-    let path = match path_opt {
-        .Some(p) => p,
-        .None => { return .None }
-    }
-    let gen = read_manifest_generation(index_path, name)
-    let seg_opt: Option<MappedSegment> = try {
-        Option.Some(MappedSegment.open_path(name, path, gen)?)
+    let mpath = manifest_file_path(index_path, name)
+    let m_opt: Option<Manifest> = try {
+        Option.Some(load_manifest_fs(mpath)?)
     } catch {
         StorageError.Truncated => Option.None
         StorageError.BadMagic => Option.None
@@ -402,35 +420,110 @@ priv fn acquire_snapshot(
         StorageError.ChecksumMismatch => Option.None
         StorageError.Malformed => Option.None
         StorageError.LimitExceeded => Option.None
-        std.os.Errno { .. } => Option.None
+        std.sys.IoError { .. } => Option.None
     }
-    let seg = match seg_opt {
-        .Some(s) => s,
-        .None => { return .None }
+
+    let segs = Vec.new_linear<std.sync.Shared<std.sync.Mutex<MappedSegment>>>()
+    let deleted_ids: Vec<str> = []
+    let gen: u64 = 1
+
+    match m_opt {
+        .Some(m) => {
+            gen = m.generation
+            deleted_ids = m.deleted_ids
+            let si: u64 = 0
+            while si < m.segments.len() {
+                let spath = std.path.join(index_path, m.segments[si])
+                let seg_opt: Option<MappedSegment> = try {
+                    Option.Some(MappedSegment.open_path(name, spath, gen)?)
+                } catch {
+                    StorageError.Truncated => Option.None
+                    StorageError.BadMagic => Option.None
+                    StorageError.UnsupportedVersion => Option.None
+                    StorageError.LengthMismatch => Option.None
+                    StorageError.ChecksumMismatch => Option.None
+                    StorageError.Malformed => Option.None
+                    StorageError.LimitExceeded => Option.None
+                    std.os.Errno { .. } => Option.None
+                }
+                match seg_opt {
+                    .Some(s) => { segs.push_linear(std.sync.Shared.new_mutex(move s)) }
+                    .None => {
+                        release_snapshot_list(move segs)
+                        return .None
+                    }
+                }
+                si += 1
+            }
+        }
+        .None => {
+            let legacy = legacy_segment_path(index_path, name)
+            let legacy_exists = std.sys.Fs.exists(legacy) catch {
+                std.sys.IoError { .. } => false
+            }
+            if !legacy_exists {
+                release_snapshot_list(move segs)
+                return .None
+            }
+            let seg_opt: Option<MappedSegment> = try {
+                Option.Some(MappedSegment.open_path(name, legacy, 1)?)
+            } catch {
+                StorageError.Truncated => Option.None
+                StorageError.BadMagic => Option.None
+                StorageError.UnsupportedVersion => Option.None
+                StorageError.LengthMismatch => Option.None
+                StorageError.ChecksumMismatch => Option.None
+                StorageError.Malformed => Option.None
+                StorageError.LimitExceeded => Option.None
+                std.os.Errno { .. } => Option.None
+            }
+            match seg_opt {
+                .Some(s) => { segs.push_linear(std.sync.Shared.new_mutex(move s)) }
+                .None => {
+                    release_snapshot_list(move segs)
+                    return .None
+                }
+            }
+        }
     }
-    let shared_seg = std.sync.Shared.new_mutex(move seg)
-    let (chosen, extra) = std.sync.Shared.with_mutex(reg_lock, |mut reg| {
+
+    if segs.len() == 0 {
+        release_snapshot_list(move segs)
+        return .None
+    }
+
+    let (chosen, extra_segs) = std.sync.Shared.with_mutex(reg_lock, |mut reg| {
         if find_snapshot_pos(reg.snapshots.view_of(), name) is .Some(pos) {
-            (std.sync.Shared.share(reg.snapshots[pos].seg), Option.Some(move shared_seg))
+            let shared_list = share_snapshot_list(reg.snapshots[pos].segs.view_of())
+            let del_copy = reg.snapshots[pos].deleted_ids.clone()
+            let g = reg.snapshots[pos].generation
+            ((shared_list, del_copy, g), Option.Some(move segs))
         } else {
-            let ret = std.sync.Shared.share(shared_seg)
-            reg.snapshots.push_linear(SnapshotEntry { name: name.clone(), seg: move shared_seg })
-            (ret, Option<std.sync.Shared<std.sync.Mutex<MappedSegment>>>.None)
+            let shared_ret = share_snapshot_list(segs.view_of())
+            let del_copy = deleted_ids.clone()
+            reg.snapshots.push_linear(SnapshotEntry {
+                name: name.clone(),
+                segs: move segs,
+                deleted_ids: deleted_ids,
+                generation: gen,
+            })
+            ((shared_ret, del_copy, gen), Option<Vec<std.sync.Shared<std.sync.Mutex<MappedSegment>>>>.None)
         }
     })
-    match extra {
-        .Some(unused) => { release_snapshot(move unused) }
+    match extra_segs {
+        .Some(unused) => { release_snapshot_list(move unused) }
         .None => {}
     }
     .Some(chosen)
 }
 
-priv fn publish_snapshot(
+priv fn publish_snapshot_bundle(
     reg_lock: view std.sync.Shared<std.sync.Mutex<SnapshotRegistry>>,
-    move seg: MappedSegment,
+    name: str,
+    move segs: Vec<std.sync.Shared<std.sync.Mutex<MappedSegment>>>,
+    deleted_ids: Vec<str>,
+    generation: u64,
 ) {
-    let name = seg.name.clone()
-    let shared_seg = std.sync.Shared.new_mutex(move seg)
     let old_list: Vec<SnapshotEntry> = Vec.new_linear<SnapshotEntry>()
     std.sync.Shared.with_mutex(reg_lock, |mut reg| {
         let prev = std.mem.replace(mut reg.snapshots, Vec.new_linear<SnapshotEntry>())
@@ -442,16 +535,32 @@ priv fn publish_snapshot(
                 next.push_linear(move entry)
             }
         }
-        next.push_linear(SnapshotEntry { name: name.clone(), seg: move shared_seg })
+        next.push_linear(SnapshotEntry {
+            name: name.clone(),
+            segs: move segs,
+            deleted_ids: deleted_ids.clone(),
+            generation: generation,
+        })
         let empty = std.mem.replace(mut reg.snapshots, move next)
         let _ = empty.drain_with { move entry =>
             old_list.push_linear(move entry)
         }
     })
     let _ = old_list.drain_with { move entry =>
-        let SnapshotEntry { seg: old_seg, .. } = entry
-        release_snapshot(move old_seg)
+        let SnapshotEntry { segs: old_segs, .. } = entry
+        release_snapshot_list(move old_segs)
     }
+}
+
+priv fn publish_snapshot(
+    reg_lock: view std.sync.Shared<std.sync.Mutex<SnapshotRegistry>>,
+    move seg: MappedSegment,
+) {
+    let name = seg.name.clone()
+    let gen = seg.generation
+    let segs = Vec.new_linear<std.sync.Shared<std.sync.Mutex<MappedSegment>>>()
+    segs.push_linear(std.sync.Shared.new_mutex(move seg))
+    publish_snapshot_bundle(reg_lock, name, move segs, [], gen)
 }
 
 priv fn remove_snapshot(
@@ -475,8 +584,8 @@ priv fn remove_snapshot(
         }
     })
     let _ = old_list.drain_with { move entry =>
-        let SnapshotEntry { seg: old_seg, .. } = entry
-        release_snapshot(move old_seg)
+        let SnapshotEntry { segs: old_segs, .. } = entry
+        release_snapshot_list(move old_segs)
     }
 }
 
@@ -489,8 +598,8 @@ priv fn close_all_snapshots(reg_lock: view std.sync.Shared<std.sync.Mutex<Snapsh
         }
     })
     let _ = drained.drain_with { move entry =>
-        let SnapshotEntry { seg, .. } = entry
-        release_snapshot(move seg)
+        let SnapshotEntry { segs: old_segs, .. } = entry
+        release_snapshot_list(move old_segs)
     }
 }
 
@@ -963,6 +1072,8 @@ priv fn persist_generation(index_path: str, name: str, idx: SearchIndex, gen: u6
         return .None
     }
 
+    let seg_list: Vec<str> = []
+    seg_list.push(seg_name.clone())
     let st = idx.stats()
     let manifest = Manifest {
         format_version: MANIFEST_FORMAT_VERSION,
@@ -974,6 +1085,8 @@ priv fn persist_generation(index_path: str, name: str, idx: SearchIndex, gen: u6
         tombstone_count: st.tombstones,
         segment_file: seg_name.clone(),
         segment_bytes: seg_len,
+        segments: seg_list,
+        deleted_ids: [],
     }
     let mpath = manifest_file_path(index_path, name)
     let wrote_manifest = try {
@@ -1119,27 +1232,80 @@ priv fn dispatch_read_request(
                 if !validate_index_name(name) {
                     return json_error("BAD_REQUEST", "Invalid index name.")
                 }
-                let snap = match acquire_snapshot(reg_lock, index_path, name) {
-                    .Some(s) => s,
+                let bundle = match acquire_snapshot_bundle(reg_lock, index_path, name) {
+                    .Some(b) => b,
                     .None => { return json_error("INDEX_NOT_FOUND", "Index not found.") }
                 }
-                let st = std.sync.Shared.with_mutex(snap, |mut seg| seg.stats())
-                release_snapshot(move snap)
+                let (segs, del_ids, gen) = bundle
+                let total_docs: u64 = 0
+                let active_docs: u64 = 0
+                let tombstones: u64 = del_ids.len()
+                let term_count: u64 = 0
+                let trigram_count: u64 = 0
+                let seg_count = segs.len()
+                let si_idx: u64 = 0
+                while si_idx < seg_count {
+                    let st = std.sync.Shared.with_mutex(segs[si_idx], |mut seg| seg.stats())
+                    total_docs += st.total_docs
+                    active_docs += st.active_docs
+                    tombstones += st.tombstones
+                    term_count += st.term_count
+                    trigram_count += st.trigram_count
+                    si_idx += 1
+                }
+                let adj_active = if seg_count == 1 {
+                    release_snapshot_list(move segs)
+                    if active_docs > del_ids.len() { active_docs - del_ids.len() } else { 0 }
+                } else if total_docs <= 50000 {
+                    let skip_ext: Map<str, bool> = Map.new()
+                    let di_s: u64 = 0
+                    while di_s < del_ids.len() {
+                        skip_ext.insert(del_ids[di_s].clone(), true)
+                        di_s += 1
+                    }
+                    let unique_live: u64 = 0
+                    let rev_s = segs.len()
+                    while rev_s > 0 {
+                        rev_s -= 1
+                        let docs_s = std.sync.Shared.with_mutex(segs[rev_s], |mut seg| {
+                            seg.export_live_docs(skip_ext) catch {
+                                StorageError.Truncated => []
+                                StorageError.BadMagic => []
+                                StorageError.UnsupportedVersion => []
+                                StorageError.LengthMismatch => []
+                                StorageError.ChecksumMismatch => []
+                                StorageError.Malformed => []
+                                StorageError.LimitExceeded => []
+                            }
+                        })
+                        let li: u64 = 0
+                        while li < docs_s.len() {
+                            skip_ext.insert(docs_s[li].external_id.clone(), true)
+                            unique_live += 1
+                            li += 1
+                        }
+                    }
+                    release_snapshot_list(move segs)
+                    unique_live
+                } else {
+                    release_snapshot_list(move segs)
+                    if active_docs > del_ids.len() { active_docs - del_ids.len() } else { 0 }
+                }
                 let d = std.bytes.Bytes.new()
                 d.push_str("{\"index\":")
                 std.json.push_str(mut d, name)
                 d.push_str(",\"total_docs\":")
-                d.push_u64(st.total_docs)
+                d.push_u64(total_docs)
                 d.push_str(",\"active_docs\":")
-                d.push_u64(st.active_docs)
+                d.push_u64(adj_active)
                 d.push_str(",\"tombstones\":")
-                d.push_u64(st.tombstones)
+                d.push_u64(tombstones)
                 d.push_str(",\"term_count\":")
-                d.push_u64(st.term_count)
+                d.push_u64(term_count)
                 d.push_str(",\"trigram_count\":")
-                d.push_u64(st.trigram_count)
+                d.push_u64(trigram_count)
                 d.push_str(",\"generation\":")
-                d.push_u64(st.generation)
+                d.push_u64(gen)
                 d.push_byte('}')
                 return json_ok_raw(d.view_of())
             }
@@ -1175,6 +1341,71 @@ priv fn dispatch_read_request(
         d.push_u64(res.0)
         d.push_str(",\"payload_bytes\":")
         d.push_u64(res.1)
+        d.push_byte('}')
+        return json_ok_raw(d.view_of())
+    }
+
+    if op == "list_ids" {
+        let p = match payload_opt {
+            .Some(c) => c,
+            .None => std.json.Cursor.new(b"{}"),
+        }
+        let offset = p.u64_or("offset", 0) catch {
+            std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Invalid offset.") }
+        }
+        let limit = p.u64_or("limit", 1000) catch {
+            std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Invalid limit.") }
+        }
+        let bundle = match acquire_snapshot_bundle(reg_lock, index_path, name) {
+            .Some(b) => b,
+            .None => { return json_error("INDEX_NOT_FOUND", "Index not found.") }
+        }
+        let (segs, del_ids, _gen) = bundle
+        let skip_ext: Map<str, bool> = Map.new()
+        let di: u64 = 0
+        while di < del_ids.len() {
+            skip_ext.insert(del_ids[di].clone(), true)
+            di += 1
+        }
+        let all_ids: Vec<str> = []
+        let rev = segs.len()
+        while rev > 0 {
+            rev -= 1
+            let docs = std.sync.Shared.with_mutex(segs[rev], |mut seg| {
+                seg.export_live_docs(skip_ext) catch {
+                    StorageError.Truncated => []
+                    StorageError.BadMagic => []
+                    StorageError.UnsupportedVersion => []
+                    StorageError.LengthMismatch => []
+                    StorageError.ChecksumMismatch => []
+                    StorageError.Malformed => []
+                    StorageError.LimitExceeded => []
+                }
+            })
+            let li: u64 = 0
+            while li < docs.len() {
+                let eid = docs[li].external_id
+                skip_ext.insert(eid.clone(), true)
+                all_ids.push(eid.clone())
+                li += 1
+            }
+        }
+        release_snapshot_list(move segs)
+
+        let total = all_ids.len()
+        let end = if offset + limit < total { offset + limit } else { total }
+        let d = std.bytes.Bytes.new()
+        d.push_str("{\"ids\":[")
+        let idx = offset
+        while idx < end {
+            if idx > offset {
+                d.push_byte(',')
+            }
+            std.json.push_str(mut d, all_ids[idx])
+            idx += 1
+        }
+        d.push_str("],\"total\":")
+        d.push_u64(total)
         d.push_byte('}')
         return json_ok_raw(d.view_of())
     }
@@ -1258,7 +1489,7 @@ priv fn dispatch_write_request(
             .Some(c) => c,
             .None => { return json_error("BAD_REQUEST", "Missing payload.") }
         }
-        return handle_delete_batch(mut state, name, p)
+        return handle_delete_batch_snapshot(mut state, reg_lock, name, p)
     }
 
     if op == "commit" {
@@ -1409,6 +1640,8 @@ priv fn dispatch_request(mut state: DaemonState, body: [u8]) -> std.bytes.Bytes 
         return json_ok_raw(d.view_of())
     }
 
+
+
     if op == "index_batch" {
         let p = match payload_opt {
             .Some(c) => c,
@@ -1468,6 +1701,8 @@ priv fn dispatch_request(mut state: DaemonState, body: [u8]) -> std.bytes.Bytes 
                     return json_error("INTERNAL_ERROR", "Streaming build encountered I/O error.")
                 }
             }
+            let seg_list: Vec<str> = []
+            seg_list.push(seg_name.clone())
             let manifest = Manifest {
                 format_version: MANIFEST_FORMAT_VERSION,
                 index_name: name.clone(),
@@ -1478,6 +1713,8 @@ priv fn dispatch_request(mut state: DaemonState, body: [u8]) -> std.bytes.Bytes 
                 tombstone_count: 0,
                 segment_file: seg_name.clone(),
                 segment_bytes: st.final_segment_bytes,
+                segments: seg_list,
+                deleted_ids: [],
             }
             let mpath = manifest_file_path(state.index_path, name)
             let wrote_manifest = try {
@@ -1581,6 +1818,8 @@ priv fn dispatch_request(mut state: DaemonState, body: [u8]) -> std.bytes.Bytes 
         return json_ok_raw(d.view_of())
     }
 
+
+
     if op == "compact" {
         if !promote_to_writable(mut state, name) {
             return json_error("INDEX_NOT_FOUND", "Index not found.")
@@ -1627,6 +1866,8 @@ priv fn dispatch_request(mut state: DaemonState, body: [u8]) -> std.bytes.Bytes 
         d.push_byte('}')
         return json_ok_raw(d.view_of())
     }
+
+
 
     if op == "search" {
         let p = match payload_opt {
@@ -1692,33 +1933,6 @@ priv fn handle_index_batch(mut state: DaemonState, name: str, payload: std.json.
                     StreamError.ChecksumMismatch => { return json_error("INTERNAL_ERROR", "Failed to initialize streaming builder.") }
                     StreamError.Malformed => { return json_error("INTERNAL_ERROR", "Failed to initialize streaming builder.") }
                     StreamError.Io => { return json_error("INTERNAL_ERROR", "Failed to initialize streaming builder.") }
-                }
-                if active_segment_path(state.index_path, name) is .Some(existing_seg_path) {
-                    let seeded = try {
-                        seed_streaming_builder_from_segment(mut new_sb, name, existing_seg_path)?
-                        true
-                    } catch {
-                        StreamError.TempLimitExceeded => {
-                            new_sb.abort()
-                            return json_error("TEMP_LIMIT_EXCEEDED", "Temporary disk limit exceeded.")
-                        }
-                        StreamError.InsufficientDisk => {
-                            new_sb.abort()
-                            return json_error("INSUFFICIENT_DISK", "Insufficient disk space.")
-                        }
-                        StreamError.LimitExceeded => {
-                            new_sb.abort()
-                            return json_error("PAYLOAD_TOO_LARGE", "Index limit exceeded.")
-                        }
-                        StreamError.Truncated => false
-                        StreamError.BadMagic => false
-                        StreamError.UnsupportedVersion => false
-                        StreamError.LengthMismatch => false
-                        StreamError.ChecksumMismatch => false
-                        StreamError.Malformed => false
-                        StreamError.Io => false
-                    }
-                    let _ = seeded
                 }
                 new_sb
             }
@@ -2044,6 +2258,8 @@ priv fn handle_index_batch(mut state: DaemonState, name: str, payload: std.json.
         return json_ok_raw(d.view_of())
     }
 
+
+
     let _ = promote_to_writable(mut state, name)
     let idx = match state.indexes.remove(name) {
         .Some(i) => i,
@@ -2123,6 +2339,197 @@ priv fn handle_index_batch(mut state: DaemonState, name: str, payload: std.json.
     let d = std.bytes.Bytes.new()
     d.push_str("{\"indexed\":")
     d.push_u64(count)
+    d.push_byte('}')
+    json_ok_raw(d.view_of())
+}
+
+priv fn handle_delete_batch_snapshot(
+    mut state: DaemonState,
+    reg_lock: view std.sync.Shared<std.sync.Mutex<SnapshotRegistry>>,
+    name: str,
+    payload: std.json.Cursor,
+) -> std.bytes.Bytes needs { std.sys.Fs, std.os.Libc } {
+    if state.indexes.contains(name) {
+        return handle_delete_batch(mut state, name, payload)
+    }
+
+    let ids_cur = payload.field("ids") catch {
+        std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Missing ids array.") }
+    }
+    let incoming_ids: Vec<str> = []
+    let seen_in: u64 = 0
+    loop {
+        if seen_in >= MAX_BATCH_DELETE_IDS {
+            return json_error("PAYLOAD_TOO_LARGE", "Delete batch exceeded maximum ID count.")
+        }
+        let elem_opt = ids_cur.next_elem() catch {
+            std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Invalid id element.") }
+        }
+        let elem = match elem_opt {
+            .Some(e) => e,
+            .None => { break }
+        }
+        let ext_id = elem.as_str() catch {
+            std.json.Bad { .. } => { continue }
+        }
+        if !ext_id.is_empty() {
+            incoming_ids.push(move ext_id)
+        }
+        seen_in += 1
+    }
+
+    let builder_deleted: u64 = 0
+    if state.builders.remove(name) is .Some(sb) {
+        let bi: u64 = 0
+        while bi < incoming_ids.len() {
+            let ok = try {
+                sb.delete(incoming_ids[bi])?
+                true
+            } catch {
+                StreamError.TempLimitExceeded => { return json_error("TEMP_LIMIT_EXCEEDED", "Streaming build exceeded temporary disk limit.") }
+                StreamError.InsufficientDisk => { return json_error("INSUFFICIENT_DISK", "Insufficient disk space.") }
+                StreamError.LimitExceeded => { sb.abort(); return json_error("PAYLOAD_TOO_LARGE", "Delete exceeded streaming limits.") }
+                StreamError.Malformed => { sb.abort(); return json_error("BAD_REQUEST", "Invalid document id.") }
+                StreamError.Truncated => { sb.abort(); return json_error("INTERNAL_ERROR", "Streaming build error.") }
+                StreamError.BadMagic => { sb.abort(); return json_error("INTERNAL_ERROR", "Streaming build error.") }
+                StreamError.UnsupportedVersion => { sb.abort(); return json_error("INTERNAL_ERROR", "Streaming build error.") }
+                StreamError.LengthMismatch => { sb.abort(); return json_error("INTERNAL_ERROR", "Streaming build error.") }
+                StreamError.ChecksumMismatch => { sb.abort(); return json_error("INTERNAL_ERROR", "Streaming build error.") }
+                StreamError.Io => { sb.abort(); return json_error("INTERNAL_ERROR", "Streaming build I/O error.") }
+            }
+            if ok {
+                builder_deleted += 1
+            }
+            bi += 1
+        }
+        state.builders.insert(name.clone(), move sb)
+    }
+
+    let mpath = manifest_file_path(state.index_path, name)
+    let old_m_opt: Option<Manifest> = try {
+        Option.Some(load_manifest_fs(mpath)?)
+    } catch {
+        StorageError.Truncated => Option.None
+        StorageError.BadMagic => Option.None
+        StorageError.UnsupportedVersion => Option.None
+        StorageError.LengthMismatch => Option.None
+        StorageError.ChecksumMismatch => Option.None
+        StorageError.Malformed => Option.None
+        StorageError.LimitExceeded => Option.None
+        std.sys.IoError { .. } => Option.None
+    }
+    let old_m = match old_m_opt {
+        .Some(m) => m,
+        .None => {
+            if state.builders.contains(name) {
+                let d = std.bytes.Bytes.new()
+                d.push_str("{\"deleted\":")
+                d.push_u64(builder_deleted)
+                d.push_byte('}')
+                return json_ok_raw(d.view_of())
+            }
+            return json_error("INDEX_NOT_FOUND", "Index not found.")
+        }
+    }
+
+    let del_set: Map<str, bool> = Map.new()
+    let updated_del: Vec<str> = []
+    let oi: u64 = 0
+    while oi < old_m.deleted_ids.len() {
+        let did = old_m.deleted_ids[oi]
+        if !del_set.contains(did) {
+            del_set.insert(did.clone(), true)
+            updated_del.push(did.clone())
+        }
+        oi += 1
+    }
+
+    let added: u64 = 0
+    let ii: u64 = 0
+    while ii < incoming_ids.len() {
+        let ext_id = incoming_ids[ii]
+        if !del_set.contains(ext_id) {
+            del_set.insert(ext_id.clone(), true)
+            updated_del.push(ext_id.clone())
+            added += 1
+        }
+        ii += 1
+    }
+
+    if added == 0 {
+        let d = std.bytes.Bytes.new()
+        d.push_str("{\"deleted\":")
+        d.push_u64(builder_deleted)
+        d.push_str(",\"generation\":")
+        d.push_u64(old_m.generation)
+        d.push_byte('}')
+        return json_ok_raw(d.view_of())
+    }
+
+    let new_gen = old_m.generation
+    let adj_active = if old_m.document_count > updated_del.len() {
+        old_m.document_count - updated_del.len()
+    } else {
+        0
+    }
+    let seg_names_copy = old_m.segments.clone()
+    let del_copy = updated_del.clone()
+    let new_manifest = Manifest {
+        format_version: MANIFEST_FORMAT_VERSION,
+        index_name: name.clone(),
+        generation: new_gen,
+        searchable_fields: old_m.searchable_fields,
+        document_count: old_m.document_count,
+        active_document_count: adj_active,
+        tombstone_count: updated_del.len(),
+        segment_file: old_m.segment_file,
+        segment_bytes: old_m.segment_bytes,
+        segments: old_m.segments,
+        deleted_ids: updated_del,
+    }
+    let wrote = try {
+        save_manifest_atomic_fs(mpath, new_manifest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote {
+        return json_error("INTERNAL_ERROR", "Failed to persist deletion manifest.")
+    }
+
+    // Re-publish updated snapshot bundle with new deleted_ids
+    let segs = Vec.new_linear<std.sync.Shared<std.sync.Mutex<MappedSegment>>>()
+    let si: u64 = 0
+    while si < seg_names_copy.len() {
+        let spath = std.path.join(state.index_path, seg_names_copy[si])
+        let seg_opt: Option<MappedSegment> = try {
+            Option.Some(MappedSegment.open_path(name, spath, new_gen)?)
+        } catch {
+            StorageError.Truncated => Option.None
+            StorageError.BadMagic => Option.None
+            StorageError.UnsupportedVersion => Option.None
+            StorageError.LengthMismatch => Option.None
+            StorageError.ChecksumMismatch => Option.None
+            StorageError.Malformed => Option.None
+            StorageError.LimitExceeded => Option.None
+            std.os.Errno { .. } => Option.None
+        }
+        match seg_opt {
+            .Some(s) => { segs.push_linear(std.sync.Shared.new_mutex(move s)) }
+            .None => {
+                release_snapshot_list(move segs)
+                return json_error("INTERNAL_ERROR", "Failed to open segment after deletion.")
+            }
+        }
+        si += 1
+    }
+    publish_snapshot_bundle(reg_lock, name, move segs, del_copy, new_gen)
+
+    let d = std.bytes.Bytes.new()
+    d.push_str("{\"deleted\":")
+    d.push_u64(added)
+    d.push_str(",\"generation\":")
+    d.push_u64(new_gen)
     d.push_byte('}')
     json_ok_raw(d.view_of())
 }
@@ -2207,6 +2614,8 @@ priv fn handle_delete_batch(mut state: DaemonState, name: str, payload: std.json
         d.push_byte('}')
         return json_ok_raw(d.view_of())
     }
+
+
     if !promote_to_writable(mut state, name) {
         return json_ok_raw(b"{\"deleted\":0}")
     }
@@ -2502,34 +2911,23 @@ priv fn handle_commit_op(
                 return json_error("INTERNAL_ERROR", "Streaming build encountered I/O error.")
             }
         }
-        let manifest = Manifest {
-            format_version: MANIFEST_FORMAT_VERSION,
-            index_name: name.clone(),
-            generation: gen,
-            searchable_fields: schema_copy,
-            document_count: st.final_active_docs,
-            active_document_count: st.final_active_docs,
-            tombstone_count: 0,
-            segment_file: seg_name.clone(),
-            segment_bytes: st.final_segment_bytes,
-        }
+        let seg_list: Vec<str> = []
+        seg_list.push(seg_name.clone())
         let mpath = manifest_file_path(state.index_path, name)
-        let wrote_manifest = try {
-            save_manifest_atomic_fs(mpath, manifest)?
-            true
+        let old_m_opt: Option<Manifest> = try {
+            Option.Some(load_manifest_fs(mpath)?)
         } catch {
-            std.sys.IoError { .. } => false
+            StorageError.Truncated => Option.None
+            StorageError.BadMagic => Option.None
+            StorageError.UnsupportedVersion => Option.None
+            StorageError.LengthMismatch => Option.None
+            StorageError.ChecksumMismatch => Option.None
+            StorageError.Malformed => Option.None
+            StorageError.LimitExceeded => Option.None
+            std.sys.IoError { .. } => Option.None
         }
-        if !wrote_manifest {
-            remove_file_quiet(seg_path)
-            return json_error("INTERNAL_ERROR", "Failed to publish index manifest.")
-        }
-        if old_seg_opt is .Some(old_path) {
-            if old_path != seg_path {
-                remove_file_quiet(old_path)
-            }
-        }
-        let seg_opt: Option<MappedSegment> = try {
+
+        let new_seg_opt: Option<MappedSegment> = try {
             Option.Some(MappedSegment.open_path(name, seg_path, gen)?)
         } catch {
             StorageError.Truncated => Option.None
@@ -2541,13 +2939,114 @@ priv fn handle_commit_op(
             StorageError.LimitExceeded => Option.None
             std.os.Errno { .. } => Option.None
         }
-        match seg_opt {
-            .Some(seg) => {
-                publish_snapshot(reg_lock, move seg)
-            }
+        let new_seg = match new_seg_opt {
+            .Some(s) => s,
             .None => {
+                remove_file_quiet(seg_path)
                 return json_error("INTERNAL_ERROR", "Failed to open committed index segment.")
             }
+        }
+
+        let seg_list: Vec<str> = []
+        let total_docs_sum: u64 = st.final_active_docs
+        let del_list: Vec<str> = []
+
+        if old_m_opt is .Some(om) {
+            let oi: u64 = 0
+            while oi < om.segments.len() {
+                seg_list.push(om.segments[oi].clone())
+                oi += 1
+            }
+            total_docs_sum += om.document_count
+            // Strip any deleted_ids that were re-upserted in this new segment
+            let empty_skip: Map<str, bool> = Map.new()
+            let new_docs = new_seg.export_live_docs(empty_skip) catch {
+                StorageError.Truncated => []
+                StorageError.BadMagic => []
+                StorageError.UnsupportedVersion => []
+                StorageError.LengthMismatch => []
+                StorageError.ChecksumMismatch => []
+                StorageError.Malformed => []
+                StorageError.LimitExceeded => []
+            }
+            let upserted_set: Map<str, bool> = Map.new()
+            let ui: u64 = 0
+            while ui < new_docs.len() {
+                upserted_set.insert(new_docs[ui].external_id.clone(), true)
+                ui += 1
+            }
+            let di: u64 = 0
+            while di < om.deleted_ids.len() {
+                if !upserted_set.contains(om.deleted_ids[di]) {
+                    del_list.push(om.deleted_ids[di].clone())
+                }
+                di += 1
+            }
+        }
+        seg_list.push(seg_name.clone())
+
+        let adj_active = if total_docs_sum > del_list.len() { total_docs_sum - del_list.len() } else { 0 }
+        let seg_names_copy = seg_list.clone()
+        let del_copy = del_list.clone()
+        let manifest = Manifest {
+            format_version: MANIFEST_FORMAT_VERSION,
+            index_name: name.clone(),
+            generation: gen,
+            searchable_fields: schema_copy,
+            document_count: total_docs_sum,
+            active_document_count: adj_active,
+            tombstone_count: del_list.len(),
+            segment_file: seg_name.clone(),
+            segment_bytes: st.final_segment_bytes,
+            segments: seg_list,
+            deleted_ids: del_list,
+        }
+        let wrote_manifest = try {
+            save_manifest_atomic_fs(mpath, manifest)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !wrote_manifest {
+            let _ = MappedSegment.close(move new_seg)
+            remove_file_quiet(seg_path)
+            return json_error("INTERNAL_ERROR", "Failed to publish index manifest.")
+        }
+
+        // Open all segments (reusing new_seg for the last entry)
+        let bundle_segs = Vec.new_linear<std.sync.Shared<std.sync.Mutex<MappedSegment>>>()
+        let si: u64 = 0
+        let last_idx = seg_names_copy.len() - 1
+        while si < last_idx {
+            let spath = std.path.join(state.index_path, seg_names_copy[si])
+            let s_opt: Option<MappedSegment> = try {
+                Option.Some(MappedSegment.open_path(name, spath, gen)?)
+            } catch {
+                StorageError.Truncated => Option.None
+                StorageError.BadMagic => Option.None
+                StorageError.UnsupportedVersion => Option.None
+                StorageError.LengthMismatch => Option.None
+                StorageError.ChecksumMismatch => Option.None
+                StorageError.Malformed => Option.None
+                StorageError.LimitExceeded => Option.None
+                std.os.Errno { .. } => Option.None
+            }
+            match s_opt {
+                .Some(s) => { bundle_segs.push_linear(std.sync.Shared.new_mutex(move s)) }
+                .None => {
+                    release_snapshot_list(move bundle_segs)
+                    let _ = MappedSegment.close(move new_seg)
+                    return json_error("INTERNAL_ERROR", "Failed to open existing segment.")
+                }
+            }
+            si += 1
+        }
+        bundle_segs.push_linear(std.sync.Shared.new_mutex(move new_seg))
+        publish_snapshot_bundle(reg_lock, name, move bundle_segs, del_copy, gen)
+
+        // Tiered compaction (FS-145): merge L0 segments automatically when >= 8 segments accumulate
+        if seg_names_copy.len() >= 8 {
+            let _ = compact_manifest_v2(mut state, reg_lock, name)
         }
         let d = std.bytes.Bytes.new()
         d.push_str("{\"generation\":")
@@ -2565,10 +3064,12 @@ priv fn handle_commit_op(
         d.push_byte('}')
         return json_ok_raw(d.view_of())
     }
+
+
     if !state.indexes.contains(name) {
-        if acquire_snapshot(reg_lock, state.index_path, name) is .Some(snap) {
-            release_snapshot(move snap)
-            let st_gen = read_manifest_generation(state.index_path, name)
+        if acquire_snapshot_bundle(reg_lock, state.index_path, name) is .Some(bundle) {
+            let (segs, _del, st_gen) = bundle
+            release_snapshot_list(move segs)
             let d = std.bytes.Bytes.new()
             d.push_str("{\"generation\":")
             d.push_u64(st_gen)
@@ -2617,11 +3118,271 @@ priv fn handle_commit_op(
     json_ok_raw(d.view_of())
 }
 
+priv fn compact_manifest_v2(
+    mut state: DaemonState,
+    reg_lock: view std.sync.Shared<std.sync.Mutex<SnapshotRegistry>>,
+    name: str,
+) -> Option<(u64, u64)> needs { std.sys.Fs, std.os.Libc } {
+    let mpath = manifest_file_path(state.index_path, name)
+    let m = load_manifest_fs(mpath) catch {
+        StorageError.Truncated => { return .None }
+        StorageError.BadMagic => { return .None }
+        StorageError.UnsupportedVersion => { return .None }
+        StorageError.LengthMismatch => { return .None }
+        StorageError.ChecksumMismatch => { return .None }
+        StorageError.Malformed => { return .None }
+        StorageError.LimitExceeded => { return .None }
+        std.sys.IoError { .. } => { return .None }
+    }
+    if m.segments.is_empty() {
+        return .None
+    }
+
+    let skip_external: Map<str, bool> = Map.new()
+    let di: u64 = 0
+    while di < m.deleted_ids.len() {
+        skip_external.insert(m.deleted_ids[di].clone(), true)
+        di += 1
+    }
+
+    let bid = "${state.next_build_id}"
+    state.next_build_id += 1
+    let sb = StreamingBuilder.new(name, state.index_path, bid, m.searchable_fields, state.streaming_config) catch {
+        StreamError.TempLimitExceeded => { return .None }
+        StreamError.InsufficientDisk => { return .None }
+        StreamError.LimitExceeded => { return .None }
+        StreamError.Truncated => { return .None }
+        StreamError.BadMagic => { return .None }
+        StreamError.UnsupportedVersion => { return .None }
+        StreamError.LengthMismatch => { return .None }
+        StreamError.ChecksumMismatch => { return .None }
+        StreamError.Malformed => { return .None }
+        StreamError.Io => { return .None }
+    }
+
+    // Iterate newest -> oldest so newer document versions supersede older ones
+    let idx_rev = m.segments.len()
+    while idx_rev > 0 {
+        idx_rev -= 1
+        let spath = std.path.join(state.index_path, m.segments[idx_rev])
+        let seg_opt: Option<MappedSegment> = try {
+            Option.Some(MappedSegment.open_path(name, spath, m.generation)?)
+        } catch {
+            StorageError.Truncated => Option.None
+            StorageError.BadMagic => Option.None
+            StorageError.UnsupportedVersion => Option.None
+            StorageError.LengthMismatch => Option.None
+            StorageError.ChecksumMismatch => Option.None
+            StorageError.Malformed => Option.None
+            StorageError.LimitExceeded => Option.None
+            std.os.Errno { .. } => Option.None
+        }
+        let seg = match seg_opt {
+            .Some(s) => s,
+            .None => {
+                sb.abort()
+                return .None
+            }
+        }
+        if seg.format_version != SEGMENT_FORMAT_VERSION_V2 && m.segments.len() == 1 && m.deleted_ids.is_empty() {
+            let _ = MappedSegment.close(move seg)
+            sb.abort()
+            return .None
+        }
+
+        let fspecs = seg.export_filter_specs()
+        let fi: u64 = 0
+        while fi < fspecs.len() {
+            let f_ok = try {
+                sb.declare_filter_field(fspecs[fi].name, fspecs[fi].ftype)?
+                true
+            } catch {
+                StreamError.TempLimitExceeded => false
+                StreamError.InsufficientDisk => false
+                StreamError.LimitExceeded => false
+                StreamError.Truncated => false
+                StreamError.BadMagic => false
+                StreamError.UnsupportedVersion => false
+                StreamError.LengthMismatch => false
+                StreamError.ChecksumMismatch => false
+                StreamError.Malformed => false
+                StreamError.Io => false
+            }
+            if !f_ok {
+                let _ = MappedSegment.close(move seg)
+                sb.abort()
+                return .None
+            }
+            fi += 1
+        }
+        let sspecs = seg.export_sort_specs()
+        let si: u64 = 0
+        while si < sspecs.len() {
+            let s_ok = try {
+                sb.declare_sort_field(sspecs[si].name, sspecs[si].ftype)?
+                true
+            } catch {
+                StreamError.TempLimitExceeded => false
+                StreamError.InsufficientDisk => false
+                StreamError.LimitExceeded => false
+                StreamError.Truncated => false
+                StreamError.BadMagic => false
+                StreamError.UnsupportedVersion => false
+                StreamError.LengthMismatch => false
+                StreamError.ChecksumMismatch => false
+                StreamError.Malformed => false
+                StreamError.Io => false
+            }
+            if !s_ok {
+                let _ = MappedSegment.close(move seg)
+                sb.abort()
+                return .None
+            }
+            si += 1
+        }
+
+        let docs_opt: Option<Vec<ExportedDoc>> = try {
+            Option.Some(seg.export_live_docs(skip_external)?)
+        } catch {
+            StorageError.Truncated => Option.None
+            StorageError.BadMagic => Option.None
+            StorageError.UnsupportedVersion => Option.None
+            StorageError.LengthMismatch => Option.None
+            StorageError.ChecksumMismatch => Option.None
+            StorageError.Malformed => Option.None
+            StorageError.LimitExceeded => Option.None
+        }
+        let _ = MappedSegment.close(move seg)
+        let docs = match docs_opt {
+            .Some(d) => d,
+            .None => {
+                sb.abort()
+                return .None
+            }
+        }
+        let dci: u64 = 0
+        while dci < docs.len() {
+            let doc = docs[dci]
+            skip_external.insert(doc.external_id.clone(), true)
+            let ok = try {
+                sb.upsert_complete(doc.external_id, doc.fields, doc.filters, doc.sorts, doc.stored_json)?
+                true
+            } catch {
+                StreamError.TempLimitExceeded => false
+                StreamError.InsufficientDisk => false
+                StreamError.LimitExceeded => false
+                StreamError.Truncated => false
+                StreamError.BadMagic => false
+                StreamError.UnsupportedVersion => false
+                StreamError.LengthMismatch => false
+                StreamError.ChecksumMismatch => false
+                StreamError.Malformed => false
+                StreamError.Io => false
+            }
+            if !ok {
+                sb.abort()
+                return .None
+            }
+            dci += 1
+        }
+    }
+
+    let new_gen = m.generation + 1
+    let new_seg_name = generation_segment_filename(name, new_gen)
+    let new_seg_path = std.path.join(state.index_path, new_seg_name)
+    let schema_copy = sb.buf.schema_fields.clone()
+    let st_opt: Option<StreamingStats> = try {
+        Option.Some(sb.finalize(new_seg_path)?)
+    } catch {
+        StreamError.TempLimitExceeded => Option.None
+        StreamError.InsufficientDisk => Option.None
+        StreamError.LimitExceeded => Option.None
+        StreamError.Truncated => Option.None
+        StreamError.BadMagic => Option.None
+        StreamError.UnsupportedVersion => Option.None
+        StreamError.LengthMismatch => Option.None
+        StreamError.ChecksumMismatch => Option.None
+        StreamError.Malformed => Option.None
+        StreamError.Io => Option.None
+    }
+    let st = match st_opt {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+
+    let new_seg_list: Vec<str> = []
+    new_seg_list.push(new_seg_name.clone())
+    let new_manifest = Manifest {
+        format_version: MANIFEST_FORMAT_VERSION,
+        index_name: name.clone(),
+        generation: new_gen,
+        searchable_fields: schema_copy,
+        document_count: st.final_active_docs,
+        active_document_count: st.final_active_docs,
+        tombstone_count: 0,
+        segment_file: new_seg_name.clone(),
+        segment_bytes: st.final_segment_bytes,
+        segments: new_seg_list,
+        deleted_ids: [],
+    }
+    let wrote = try {
+        save_manifest_atomic_fs(mpath, new_manifest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote {
+        remove_file_quiet(new_seg_path)
+        return .None
+    }
+
+    // Remove superseded segment files
+    let rmi: u64 = 0
+    while rmi < m.segments.len() {
+        let old_p = std.path.join(state.index_path, m.segments[rmi])
+        if old_p != new_seg_path {
+            remove_file_quiet(old_p)
+        }
+        rmi += 1
+    }
+
+    let seg_opt: Option<MappedSegment> = try {
+        Option.Some(MappedSegment.open_path(name, new_seg_path, new_gen)?)
+    } catch {
+        StorageError.Truncated => Option.None
+        StorageError.BadMagic => Option.None
+        StorageError.UnsupportedVersion => Option.None
+        StorageError.LengthMismatch => Option.None
+        StorageError.ChecksumMismatch => Option.None
+        StorageError.Malformed => Option.None
+        StorageError.LimitExceeded => Option.None
+        std.os.Errno { .. } => Option.None
+    }
+    match seg_opt {
+        .Some(new_seg) => {
+            publish_snapshot(reg_lock, move new_seg)
+        }
+        .None => {}
+    }
+    .Some((st.final_active_docs, new_gen))
+}
+
 priv fn handle_compact_op(
     mut state: DaemonState,
     reg_lock: view std.sync.Shared<std.sync.Mutex<SnapshotRegistry>>,
     name: str,
 ) -> std.bytes.Bytes needs { std.sys.Fs, std.os.Libc } {
+    if !state.indexes.contains(name) {
+        if compact_manifest_v2(mut state, reg_lock, name) is .Some((active_docs, gen)) {
+            let d = std.bytes.Bytes.new()
+            d.push_str("{\"compacted\":true,\"active_docs\":")
+            d.push_u64(active_docs)
+            d.push_str(",\"generation\":")
+            d.push_u64(gen)
+            d.push_byte('}')
+            return json_ok_raw(d.view_of())
+        }
+    }
     if !promote_to_writable(mut state, name) {
         return json_error("INDEX_NOT_FOUND", "Index not found.")
     }
@@ -2674,34 +3435,35 @@ priv fn handle_search_snapshot(
     name: str,
     payload: std.json.Cursor,
 ) -> std.bytes.Bytes needs { std.sys.Fs, std.os.Libc } {
-    let snap = match acquire_snapshot(reg_lock, index_path, name) {
-        .Some(s) => s,
+    let bundle = match acquire_snapshot_bundle(reg_lock, index_path, name) {
+        .Some(b) => b,
         .None => { return json_error("INDEX_NOT_FOUND", "Index not found.") }
     }
+    let (segs, del_ids, gen) = bundle
     let query = payload.str_or("query", "") catch {
-        std.json.Bad { .. } => { release_snapshot(move snap); return json_error("BAD_REQUEST", "Invalid query string.") }
+        std.json.Bad { .. } => { release_snapshot_list(move segs); return json_error("BAD_REQUEST", "Invalid query string.") }
     }
     if query.len() > MAX_QUERY_BYTES {
-        release_snapshot(move snap)
+        release_snapshot_list(move segs)
         return json_error("PAYLOAD_TOO_LARGE", "Query exceeded maximum length.")
     }
     let mode_str = payload.str_or("mode", "contains") catch {
-        std.json.Bad { .. } => { release_snapshot(move snap); return json_error("BAD_REQUEST", "Invalid search mode.") }
+        std.json.Bad { .. } => { release_snapshot_list(move segs); return json_error("BAD_REQUEST", "Invalid search mode.") }
     }
     let mode = match parse_mode(mode_str) {
         .Some(m) => m,
-        .None => { release_snapshot(move snap); return json_error("BAD_REQUEST", "Unsupported search mode.") }
+        .None => { release_snapshot_list(move segs); return json_error("BAD_REQUEST", "Unsupported search mode.") }
     }
     let raw_limit = payload.u64_or("limit", 5000) catch {
-        std.json.Bad { .. } => { release_snapshot(move snap); return json_error("BAD_REQUEST", "Invalid limit.") }
+        std.json.Bad { .. } => { release_snapshot_list(move segs); return json_error("BAD_REQUEST", "Invalid limit.") }
     }
     if raw_limit > MAX_CANDIDATE_LIMIT {
-        release_snapshot(move snap)
+        release_snapshot_list(move segs)
         return json_error("CANDIDATE_LIMIT_EXCEEDED", "Requested limit exceeded maximum allowed candidates.")
     }
     let fields: Vec<str> = []
     let fields_opt = payload.opt_field("fields") catch {
-        std.json.Bad { .. } => { release_snapshot(move snap); return json_error("BAD_REQUEST", "Invalid fields array.") }
+        std.json.Bad { .. } => { release_snapshot_list(move segs); return json_error("BAD_REQUEST", "Invalid fields array.") }
     }
     if fields_opt is .Some(fc) {
         let cur = fc
@@ -2723,12 +3485,12 @@ priv fn handle_search_snapshot(
         }
     }
     let filter_cur_opt = payload.opt_field("filter") catch {
-        std.json.Bad { .. } => { release_snapshot(move snap); return json_error("BAD_REQUEST", "Invalid filter object.") }
+        std.json.Bad { .. } => { release_snapshot_list(move segs); return json_error("BAD_REQUEST", "Invalid filter object.") }
     }
     let filter_opt: Option<FilterExpr> = match filter_cur_opt {
         .None => .None,
         .Some(fc) => {
-            let parsed_opt: Option<FilterExpr> = std.sync.Shared.with_mutex(snap, |mut seg| {
+            let parsed_opt: Option<FilterExpr> = std.sync.Shared.with_mutex(segs[segs.len() - 1], |mut seg| {
                 let res: Option<FilterExpr> = try {
                     parse_filter_expr(fc, seg)?
                 } catch {
@@ -2739,27 +3501,27 @@ priv fn handle_search_snapshot(
             match parsed_opt {
                 .Some(fe) => .Some(fe),
                 .None => {
-                    release_snapshot(move snap)
+                    release_snapshot_list(move segs)
                     return json_error("BAD_REQUEST", "Invalid filter expression.")
                 }
             }
         }
     }
     let include_stored = payload.bool_or("include_stored", false) catch {
-        std.json.Bad { .. } => { release_snapshot(move snap); return json_error("BAD_REQUEST", "Invalid include_stored flag.") }
+        std.json.Bad { .. } => { release_snapshot_list(move segs); return json_error("BAD_REQUEST", "Invalid include_stored flag.") }
     }
     let paginate = payload.bool_or("paginate", false) catch {
-        std.json.Bad { .. } => { release_snapshot(move snap); return json_error("BAD_REQUEST", "Invalid paginate flag.") }
+        std.json.Bad { .. } => { release_snapshot_list(move segs); return json_error("BAD_REQUEST", "Invalid paginate flag.") }
     }
     let rank = payload.bool_or("rank", false) catch {
-        std.json.Bad { .. } => { release_snapshot(move snap); return json_error("BAD_REQUEST", "Invalid rank flag.") }
+        std.json.Bad { .. } => { release_snapshot_list(move segs); return json_error("BAD_REQUEST", "Invalid rank flag.") }
     }
     let offset = payload.u64_or("offset", 0) catch {
-        std.json.Bad { .. } => { release_snapshot(move snap); return json_error("BAD_REQUEST", "Invalid offset.") }
+        std.json.Bad { .. } => { release_snapshot_list(move segs); return json_error("BAD_REQUEST", "Invalid offset.") }
     }
     let sort_specs: Vec<SortSpec> = []
     let sort_opt = payload.opt_field("sort") catch {
-        std.json.Bad { .. } => { release_snapshot(move snap); return json_error("BAD_REQUEST", "Invalid sort array.") }
+        std.json.Bad { .. } => { release_snapshot_list(move segs); return json_error("BAD_REQUEST", "Invalid sort array.") }
     }
     if sort_opt is .Some(sc) {
         let cur = sc
@@ -2788,7 +3550,7 @@ priv fn handle_search_snapshot(
     }
     let facet_fields: Vec<str> = []
     let facets_opt = payload.opt_field("facets") catch {
-        std.json.Bad { .. } => { release_snapshot(move snap); return json_error("BAD_REQUEST", "Invalid facets array.") }
+        std.json.Bad { .. } => { release_snapshot_list(move segs); return json_error("BAD_REQUEST", "Invalid facets array.") }
     }
     if facets_opt is .Some(fcur) {
         let cur = fcur
@@ -2810,34 +3572,155 @@ priv fn handle_search_snapshot(
         }
     }
     let count_mode_str = payload.str_or("count_mode", "exact") catch {
-        std.json.Bad { .. } => { release_snapshot(move snap); return json_error("BAD_REQUEST", "Invalid count_mode.") }
+        std.json.Bad { .. } => { release_snapshot_list(move segs); return json_error("BAD_REQUEST", "Invalid count_mode.") }
     }
     let count_mode: u8 = match count_mode_str {
         "exact" => COUNT_MODE_EXACT,
         "bounded" => COUNT_MODE_BOUNDED,
         "none" => COUNT_MODE_NONE,
-        _ => { release_snapshot(move snap); return json_error("BAD_REQUEST", "Unsupported count_mode.") }
+        _ => { release_snapshot_list(move segs); return json_error("BAD_REQUEST", "Unsupported count_mode.") }
     }
     let count_limit = payload.u64_or("count_limit", 1000) catch {
-        std.json.Bad { .. } => { release_snapshot(move snap); return json_error("BAD_REQUEST", "Invalid count_limit.") }
+        std.json.Bad { .. } => { release_snapshot_list(move segs); return json_error("BAD_REQUEST", "Invalid count_limit.") }
     }
-    let req = SearchRequest {
-        query: query,
-        mode: mode,
-        fields: fields,
-        limit: if raw_limit == 0 { 1 } else { raw_limit },
-    }
-    let opts = SearchOptions {
-        paginate: paginate,
-        include_stored: include_stored,
-        rank: rank,
-        count_mode: count_mode,
-        count_limit: count_limit,
-    }
+    let eff_limit = if raw_limit == 0 { 1 } else { raw_limit }
     let t0 = std.perf.now_ns()
-    let (result, gen) = std.sync.Shared.with_mutex(snap, |mut seg| (seg.search_native(req, filter_opt, sort_specs.view_of(), offset, opts, facet_fields.view_of()), seg.generation))
+
+    let result: NativeSearchResult = if segs.len() == 1 && del_ids.is_empty() {
+        let req = SearchRequest {
+            query: query,
+            mode: mode,
+            fields: fields,
+            limit: eff_limit,
+        }
+        let opts = SearchOptions {
+            paginate: paginate,
+            include_stored: include_stored,
+            rank: rank,
+            count_mode: count_mode,
+            count_limit: count_limit,
+        }
+        let r = std.sync.Shared.with_mutex(segs[0], |mut seg| seg.search_native(req, filter_opt, sort_specs.view_of(), offset, opts, facet_fields.view_of()))
+        release_snapshot_list(move segs)
+        r
+    } else {
+        let skip: Map<str, bool> = Map.new()
+        let di: u64 = 0
+        while di < del_ids.len() {
+            skip.insert(del_ids[di].clone(), true)
+            di += 1
+        }
+        let all_ids: Vec<str> = []
+        let all_stored: Vec<str> = []
+        let all_scores: Vec<u64> = []
+        let facet_acc: Map<str, Map<str, u64>> = Map.new()
+        let any_truncated = false
+
+        let rev = segs.len()
+        while rev > 0 {
+            rev -= 1
+            let seg_req = SearchRequest {
+                query: query.clone(),
+                mode: mode,
+                fields: fields.clone(),
+                limit: MAX_CANDIDATE_LIMIT,
+            }
+            let seg_opts = SearchOptions {
+                paginate: false,
+                include_stored: include_stored,
+                rank: rank,
+                count_mode: COUNT_MODE_EXACT,
+                count_limit: MAX_CANDIDATE_LIMIT,
+            }
+            let seg_res = std.sync.Shared.with_mutex(segs[rev], |mut seg| seg.search_native(seg_req, filter_opt.clone(), sort_specs.view_of(), 0, seg_opts, facet_fields.view_of()))
+            if seg_res.truncated {
+                any_truncated = true
+            }
+            let ri: u64 = 0
+            while ri < seg_res.ids.len() {
+                let doc_id = seg_res.ids[ri]
+                if !skip.contains(doc_id) {
+                    skip.insert(doc_id.clone(), true)
+                    all_ids.push(doc_id.clone())
+                    if ri < seg_res.scores.len() {
+                        all_scores.push(seg_res.scores[ri])
+                    }
+                    if ri < seg_res.stored.len() {
+                        all_stored.push(seg_res.stored[ri].clone())
+                    }
+                }
+                ri += 1
+            }
+            let fgi: u64 = 0
+            while fgi < seg_res.facets.len() {
+                let fg = seg_res.facets[fgi]
+                let fbi: u64 = 0
+                while fbi < fg.buckets.len() {
+                    let b = fg.buckets[fbi]
+                    if facet_acc.remove(fg.field) is .Some(m) {
+                        let prev = m.lookup(b.value) ?? 0
+                        m.insert(b.value.clone(), prev + b.count)
+                        facet_acc.insert(fg.field.clone(), move m)
+                    } else {
+                        let m: Map<str, u64> = Map.new()
+                        m.insert(b.value.clone(), b.count)
+                        facet_acc.insert(fg.field.clone(), move m)
+                    }
+                    fbi += 1
+                }
+                fgi += 1
+            }
+        }
+        release_snapshot_list(move segs)
+
+        let total_matches = all_ids.len()
+        let out_ids: Vec<str> = []
+        let out_stored: Vec<str> = []
+        let out_scores: Vec<u64> = []
+        let start = if paginate { offset } else { 0 }
+        let end = if start + eff_limit < total_matches { start + eff_limit } else { total_matches }
+        let oi = start
+        while oi < end {
+            out_ids.push(all_ids[oi].clone())
+            if oi < all_scores.len() {
+                out_scores.push(all_scores[oi])
+            }
+            if oi < all_stored.len() {
+                out_stored.push(all_stored[oi].clone())
+            }
+            oi += 1
+        }
+        let out_facets: Vec<FacetGroup> = []
+        let fki: u64 = 0
+        while fki < facet_fields.len() {
+            let fnm = facet_fields[fki]
+            if facet_acc.get_view_str(fnm) is .Some(bm) {
+                let buckets: Vec<FacetBucket> = []
+                let bkeys = bm.keys_view()
+                let bki: u64 = 0
+                while bki < bkeys.len() {
+                    let bk = bkeys[bki]
+                    buckets.push(FacetBucket { value: bk.clone(), count: bm.lookup(bk) ?? 0 })
+                    bki += 1
+                }
+                out_facets.push(FacetGroup { field: fnm.clone(), buckets: buckets })
+            }
+            fki += 1
+        }
+        let count_is_exact = count_mode == COUNT_MODE_EXACT && !any_truncated
+        let has_more = end < total_matches
+        NativeSearchResult {
+            ids: out_ids,
+            stored: out_stored,
+            scores: out_scores,
+            facets: out_facets,
+            total_candidates: total_matches,
+            truncated: any_truncated,
+            count_is_exact: count_is_exact,
+            has_more: has_more,
+        }
+    }
     let elapsed_us = (std.perf.now_ns() - t0) / 1000
-    release_snapshot(move snap)
 
     let d = std.bytes.Bytes.new()
     d.push_str("{\"ids\":[")
@@ -2931,24 +3814,37 @@ priv fn handle_suggest_snapshot(
     name: str,
     payload: std.json.Cursor,
 ) -> std.bytes.Bytes needs { std.sys.Fs, std.os.Libc } {
-    let snap = match acquire_snapshot(reg_lock, index_path, name) {
-        .Some(s) => s,
-        .None => { return json_error("INDEX_NOT_FOUND", "Index not found.") }
-    }
     let prefix = payload.str_or("prefix", "") catch {
-        std.json.Bad { .. } => { release_snapshot(move snap); return json_error("BAD_REQUEST", "Invalid prefix string.") }
+        std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Invalid prefix string.") }
     }
     if prefix.len() > MAX_QUERY_BYTES {
-        release_snapshot(move snap)
         return json_error("PAYLOAD_TOO_LARGE", "Prefix exceeded maximum length.")
     }
     let limit = payload.u64_or("limit", 10) catch {
-        std.json.Bad { .. } => { release_snapshot(move snap); return json_error("BAD_REQUEST", "Invalid limit.") }
+        std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Invalid limit.") }
     }
+    let bundle = match acquire_snapshot_bundle(reg_lock, index_path, name) {
+        .Some(b) => b,
+        .None => { return json_error("INDEX_NOT_FOUND", "Index not found.") }
+    }
+    let (segs, _del, gen) = bundle
     let t0 = std.perf.now_ns()
-    let (terms, gen) = std.sync.Shared.with_mutex(snap, |mut seg| (seg.suggest(prefix, limit), seg.generation))
+    let terms: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    let _ = segs.drain_with { move snap =>
+        let seg_terms = std.sync.Shared.with_mutex(snap, |mut seg| seg.suggest(prefix.clone(), limit))
+        let si: u64 = 0
+        while si < seg_terms.len() && terms.len() < limit {
+            let t = seg_terms[si]
+            if !seen.contains(t) {
+                seen.insert(t.clone(), true)
+                terms.push(t.clone())
+            }
+            si += 1
+        }
+        release_snapshot(move snap)
+    }
     let elapsed_us = (std.perf.now_ns() - t0) / 1000
-    release_snapshot(move snap)
 
     let d = std.bytes.Bytes.new()
     d.push_str("{\"terms\":[")
@@ -2974,30 +3870,24 @@ priv fn handle_fuzzy_snapshot(
     name: str,
     payload: std.json.Cursor,
 ) -> std.bytes.Bytes needs { std.sys.Fs, std.os.Libc } {
-    let snap = match acquire_snapshot(reg_lock, index_path, name) {
-        .Some(s) => s,
-        .None => { return json_error("INDEX_NOT_FOUND", "Index not found.") }
-    }
     let query = payload.str_or("query", "") catch {
-        std.json.Bad { .. } => { release_snapshot(move snap); return json_error("BAD_REQUEST", "Invalid query string.") }
+        std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Invalid query string.") }
     }
     if query.len() > MAX_QUERY_BYTES {
-        release_snapshot(move snap)
         return json_error("PAYLOAD_TOO_LARGE", "Query exceeded maximum length.")
     }
     let max_distance = payload.u64_or("max_distance", 1) catch {
-        std.json.Bad { .. } => { release_snapshot(move snap); return json_error("BAD_REQUEST", "Invalid max_distance.") }
+        std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Invalid max_distance.") }
     }
     let raw_limit = payload.u64_or("limit", 50) catch {
-        std.json.Bad { .. } => { release_snapshot(move snap); return json_error("BAD_REQUEST", "Invalid limit.") }
+        std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Invalid limit.") }
     }
     if raw_limit > MAX_CANDIDATE_LIMIT {
-        release_snapshot(move snap)
         return json_error("CANDIDATE_LIMIT_EXCEEDED", "Requested limit exceeded maximum allowed candidates.")
     }
     let fields: Vec<str> = []
     let fields_opt = payload.opt_field("fields") catch {
-        std.json.Bad { .. } => { release_snapshot(move snap); return json_error("BAD_REQUEST", "Invalid fields array.") }
+        std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Invalid fields array.") }
     }
     if fields_opt is .Some(fc) {
         let cur = fc
@@ -3018,11 +3908,56 @@ priv fn handle_fuzzy_snapshot(
             fields.push(move fname)
         }
     }
+    let bundle = match acquire_snapshot_bundle(reg_lock, index_path, name) {
+        .Some(b) => b,
+        .None => { return json_error("INDEX_NOT_FOUND", "Index not found.") }
+    }
+    let (segs, del_ids, gen) = bundle
     let capped_limit = if raw_limit == 0 { 1 } else { raw_limit }
     let t0 = std.perf.now_ns()
-    let (result, gen) = std.sync.Shared.with_mutex(snap, |mut seg| (seg.search_fuzzy(query, fields, max_distance, capped_limit), seg.generation))
+    let result: RankedSearchResult = if segs.len() == 1 && del_ids.is_empty() {
+        let r = std.sync.Shared.with_mutex(segs[0], |mut seg| seg.search_fuzzy(query, fields, max_distance, capped_limit))
+        release_snapshot_list(move segs)
+        r
+    } else {
+        let skip: Map<str, bool> = Map.new()
+        let di: u64 = 0
+        while di < del_ids.len() {
+            skip.insert(del_ids[di].clone(), true)
+            di += 1
+        }
+        let out_ids: Vec<str> = []
+        let out_scores: Vec<u64> = []
+        let any_truncated = false
+        let rev = segs.len()
+        while rev > 0 {
+            rev -= 1
+            let sr = std.sync.Shared.with_mutex(segs[rev], |mut seg| seg.search_fuzzy(query.clone(), fields.clone(), max_distance, capped_limit))
+            if sr.truncated {
+                any_truncated = true
+            }
+            let ri: u64 = 0
+            while ri < sr.ids.len() && out_ids.len() < capped_limit {
+                let doc_id = sr.ids[ri]
+                if !skip.contains(doc_id) {
+                    skip.insert(doc_id.clone(), true)
+                    out_ids.push(doc_id.clone())
+                    if ri < sr.scores.len() {
+                        out_scores.push(sr.scores[ri])
+                    }
+                }
+                ri += 1
+            }
+        }
+        release_snapshot_list(move segs)
+        RankedSearchResult {
+            ids: out_ids.clone(),
+            scores: out_scores,
+            total_candidates: out_ids.len(),
+            truncated: any_truncated,
+        }
+    }
     let elapsed_us = (std.perf.now_ns() - t0) / 1000
-    release_snapshot(move snap)
 
     let d = std.bytes.Bytes.new()
     d.push_str("{\"ids\":[")

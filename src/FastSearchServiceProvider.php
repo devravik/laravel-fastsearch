@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DevRavik\FastSearch;
 
+use DevRavik\FastSearch\Connections\ProtocolFrame;
 use DevRavik\FastSearch\Connections\SocketConnection;
 use DevRavik\FastSearch\Console\BenchmarkCommand;
 use DevRavik\FastSearch\Console\CompactCommand;
@@ -11,13 +12,16 @@ use DevRavik\FastSearch\Console\DoctorCommand;
 use DevRavik\FastSearch\Console\DropCommand;
 use DevRavik\FastSearch\Console\IndexCommand;
 use DevRavik\FastSearch\Console\InstallCommand;
+use DevRavik\FastSearch\Console\ReconcileCommand;
 use DevRavik\FastSearch\Console\ReindexCommand;
 use DevRavik\FastSearch\Console\StartCommand;
 use DevRavik\FastSearch\Console\StatsCommand;
 use DevRavik\FastSearch\Console\StatusCommand;
 use DevRavik\FastSearch\Console\StopCommand;
 use DevRavik\FastSearch\Console\SyncCommand;
+use DevRavik\FastSearch\Console\UnwatchCommand;
 use DevRavik\FastSearch\Console\VerifyCommand;
+use DevRavik\FastSearch\Console\WatchCommand;
 use DevRavik\FastSearch\Contracts\EngineInterface;
 use DevRavik\FastSearch\Engines\EngineLifecycle;
 use DevRavik\FastSearch\Engines\SocketEngine;
@@ -34,8 +38,11 @@ use DevRavik\FastSearch\Scout\ScoutModelMapper;
 use DevRavik\FastSearch\Scout\ScoutQueryMapper;
 use DevRavik\FastSearch\Support\BinaryVerifier;
 use DevRavik\FastSearch\Synchronization\ChangeRepository;
+use DevRavik\FastSearch\Synchronization\IndexReconciler;
 use DevRavik\FastSearch\Synchronization\ModelObserver;
+use DevRavik\FastSearch\Synchronization\SyncCoordinator;
 use DevRavik\FastSearch\Synchronization\SyncWorker;
+use DevRavik\FastSearch\Synchronization\TriggerManager;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
 use Illuminate\Contracts\Foundation\Application;
 use Illuminate\Database\DatabaseManager;
@@ -54,13 +61,27 @@ final class FastSearchServiceProvider extends ServiceProvider
             /** @var array<string, mixed> $config */
             $config = $configRepo->get('fastsearch', []);
             $socket = is_string($config['socket'] ?? null) ? $config['socket'] : '';
-            $timeoutMs = is_int($config['query_timeout_ms'] ?? null) ? $config['query_timeout_ms'] : 100;
+            $timeouts = is_array($config['timeouts'] ?? null) ? $config['timeouts'] : [];
+            $searchMs = is_int($timeouts['search_ms'] ?? null)
+                ? $timeouts['search_ms']
+                : (is_int($config['query_timeout_ms'] ?? null) ? $config['query_timeout_ms'] : 100);
+            $connectMs = is_int($timeouts['connect_ms'] ?? null) ? $timeouts['connect_ms'] : 1000;
 
-            return new SocketConnection($socket, $timeoutMs);
+            return new SocketConnection($socket, $searchMs, ProtocolFrame::MAX_FRAME_BYTES, $connectMs);
         });
 
         $this->app->singleton(EngineInterface::class, function (Application $app): EngineInterface {
-            return new SocketEngine($app->make(SocketConnection::class));
+            /** @var ConfigRepository $configRepo */
+            $configRepo = $app->make('config');
+            /** @var array<string, mixed> $config */
+            $config = $configRepo->get('fastsearch', []);
+            /** @var array{connect_ms?: int, search_ms?: int, write_ms?: int, maintenance_ms?: int, job_poll_ms?: int} $timeouts */
+            $timeouts = is_array($config['timeouts'] ?? null) ? $config['timeouts'] : [];
+            if (! isset($timeouts['search_ms']) && is_int($config['query_timeout_ms'] ?? null)) {
+                $timeouts['search_ms'] = $config['query_timeout_ms'];
+            }
+
+            return new SocketEngine($app->make(SocketConnection::class), $timeouts);
         });
 
         $this->app->singleton(EngineLifecycle::class, function (Application $app): EngineLifecycle {
@@ -199,12 +220,32 @@ final class FastSearchServiceProvider extends ServiceProvider
 
         $this->app->singleton(ScoutQueryMapper::class, static fn (): ScoutQueryMapper => new ScoutQueryMapper);
 
+        $this->app->singleton(SyncCoordinator::class, static function (Application $app): SyncCoordinator {
+            return new SyncCoordinator(
+                $app->make(ChangeRepository::class),
+                $app->make(ModelRegistry::class),
+            );
+        });
+
+        $this->app->singleton(TriggerManager::class, static function (Application $app): TriggerManager {
+            return new TriggerManager($app->make(ModelRegistry::class));
+        });
+
+        $this->app->singleton(IndexReconciler::class, static function (Application $app): IndexReconciler {
+            return new IndexReconciler(
+                $app->make(EngineInterface::class),
+                $app->make(ModelRegistry::class),
+                $app->make(DocumentMapper::class),
+            );
+        });
+
         $this->app->singleton(FastSearchScoutEngine::class, static function (Application $app): FastSearchScoutEngine {
             return new FastSearchScoutEngine(
                 $app->make(EngineInterface::class),
                 $app->make(ScoutIndexSettings::class),
                 $app->make(ScoutModelMapper::class),
                 $app->make(ScoutQueryMapper::class),
+                $app->make(SyncCoordinator::class),
             );
         });
     }
@@ -234,6 +275,9 @@ final class FastSearchServiceProvider extends ServiceProvider
                 StartCommand::class,
                 StopCommand::class,
                 DoctorCommand::class,
+                WatchCommand::class,
+                UnwatchCommand::class,
+                ReconcileCommand::class,
             ]);
         }
 

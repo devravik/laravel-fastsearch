@@ -2959,28 +2959,30 @@ priv fn handle_commit_op(
             }
             total_docs_sum += om.document_count
             // Strip any deleted_ids that were re-upserted in this new segment
-            let empty_skip: Map<str, bool> = Map.new()
-            let new_docs = new_seg.export_live_docs(empty_skip) catch {
-                StorageError.Truncated => []
-                StorageError.BadMagic => []
-                StorageError.UnsupportedVersion => []
-                StorageError.LengthMismatch => []
-                StorageError.ChecksumMismatch => []
-                StorageError.Malformed => []
-                StorageError.LimitExceeded => []
-            }
-            let upserted_set: Map<str, bool> = Map.new()
-            let ui: u64 = 0
-            while ui < new_docs.len() {
-                upserted_set.insert(new_docs[ui].external_id.clone(), true)
-                ui += 1
-            }
-            let di: u64 = 0
-            while di < om.deleted_ids.len() {
-                if !upserted_set.contains(om.deleted_ids[di]) {
-                    del_list.push(om.deleted_ids[di].clone())
+            if !om.deleted_ids.is_empty() {
+                let empty_skip: Map<str, bool> = Map.new()
+                let new_docs = new_seg.export_live_docs(empty_skip) catch {
+                    StorageError.Truncated => []
+                    StorageError.BadMagic => []
+                    StorageError.UnsupportedVersion => []
+                    StorageError.LengthMismatch => []
+                    StorageError.ChecksumMismatch => []
+                    StorageError.Malformed => []
+                    StorageError.LimitExceeded => []
                 }
-                di += 1
+                let upserted_set: Map<str, bool> = Map.new()
+                let ui: u64 = 0
+                while ui < new_docs.len() {
+                    upserted_set.insert(new_docs[ui].external_id.clone(), true)
+                    ui += 1
+                }
+                let di: u64 = 0
+                while di < om.deleted_ids.len() {
+                    if !upserted_set.contains(om.deleted_ids[di]) {
+                        del_list.push(om.deleted_ids[di].clone())
+                    }
+                    di += 1
+                }
             }
         }
         seg_list.push(seg_name.clone())
@@ -3013,44 +3015,68 @@ priv fn handle_commit_op(
             return json_error("INTERNAL_ERROR", "Failed to publish index manifest.")
         }
 
-        // Open all segments (reusing new_seg for the last entry)
-        let bundle_segs = Vec.new_linear<std.sync.Shared<std.sync.Mutex<MappedSegment>>>()
-        let si: u64 = 0
+        // Reuse already-open snapshot segment handles when possible (avoiding O(K) disk re-opens)
         let last_idx = seg_names_copy.len() - 1
-        while si < last_idx {
-            let spath = std.path.join(state.index_path, seg_names_copy[si])
-            let s_opt: Option<MappedSegment> = try {
-                Option.Some(MappedSegment.open_path(name, spath, gen)?)
-            } catch {
-                StorageError.Truncated => Option.None
-                StorageError.BadMagic => Option.None
-                StorageError.UnsupportedVersion => Option.None
-                StorageError.LengthMismatch => Option.None
-                StorageError.ChecksumMismatch => Option.None
-                StorageError.Malformed => Option.None
-                StorageError.LimitExceeded => Option.None
-                std.os.Errno { .. } => Option.None
-            }
-            match s_opt {
-                .Some(s) => { bundle_segs.push_linear(std.sync.Shared.new_mutex(move s)) }
-                .None => {
-                    release_snapshot_list(move bundle_segs)
-                    let _ = MappedSegment.close(move new_seg)
-                    return json_error("INTERNAL_ERROR", "Failed to open existing segment.")
+        let reused_opt: Option<Vec<std.sync.Shared<std.sync.Mutex<MappedSegment>>>> = if last_idx > 0 {
+            std.sync.Shared.with_mutex(reg_lock, |mut reg| {
+                if find_snapshot_pos(reg.snapshots.view_of(), name) is .Some(pos) {
+                    if reg.snapshots[pos].segs.len() == last_idx {
+                        Option.Some(share_snapshot_list(reg.snapshots[pos].segs.view_of()))
+                    } else {
+                        Option.None
+                    }
+                } else {
+                    Option.None
                 }
+            })
+        } else {
+            Option.None
+        }
+        let bundle_segs = match reused_opt {
+            .Some(existing) => existing,
+            .None => {
+                let opened = Vec.new_linear<std.sync.Shared<std.sync.Mutex<MappedSegment>>>()
+                let si: u64 = 0
+                while si < last_idx {
+                    let spath = std.path.join(state.index_path, seg_names_copy[si])
+                    let s_opt: Option<MappedSegment> = try {
+                        Option.Some(MappedSegment.open_path(name, spath, gen)?)
+                    } catch {
+                        StorageError.Truncated => Option.None
+                        StorageError.BadMagic => Option.None
+                        StorageError.UnsupportedVersion => Option.None
+                        StorageError.LengthMismatch => Option.None
+                        StorageError.ChecksumMismatch => Option.None
+                        StorageError.Malformed => Option.None
+                        StorageError.LimitExceeded => Option.None
+                        std.os.Errno { .. } => Option.None
+                    }
+                    match s_opt {
+                        .Some(s) => { opened.push_linear(std.sync.Shared.new_mutex(move s)) }
+                        .None => {
+                            release_snapshot_list(move opened)
+                            let _ = MappedSegment.close(move new_seg)
+                            return json_error("INTERNAL_ERROR", "Failed to open existing segment.")
+                        }
+                    }
+                    si += 1
+                }
+                opened
             }
-            si += 1
         }
         bundle_segs.push_linear(std.sync.Shared.new_mutex(move new_seg))
         publish_snapshot_bundle(reg_lock, name, move bundle_segs, del_copy, gen)
 
-        // Tiered compaction (FS-145): merge L0 segments automatically when >= 8 segments accumulate
+        // Merge L0 segments when >= 8 segments accumulate
+        let ret_gen = gen
         if seg_names_copy.len() >= 8 {
-            let _ = compact_manifest_v2(mut state, reg_lock, name)
+            if compact_manifest_v2(mut state, reg_lock, name) is .Some((_active, cgen)) {
+                ret_gen = cgen
+            }
         }
         let d = std.bytes.Bytes.new()
         d.push_str("{\"generation\":")
-        d.push_u64(gen)
+        d.push_u64(ret_gen)
         d.push_str(",\"runs_flushed\":")
         d.push_u64(st.runs_flushed)
         d.push_str(",\"merge_passes\":")

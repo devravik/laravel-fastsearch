@@ -10,6 +10,7 @@ use DevRavik\FastSearch\Console\BenchmarkCommand;
 use DevRavik\FastSearch\Console\CompactCommand;
 use DevRavik\FastSearch\Console\DoctorCommand;
 use DevRavik\FastSearch\Console\DropCommand;
+use DevRavik\FastSearch\Console\ImportCommand;
 use DevRavik\FastSearch\Console\IndexCommand;
 use DevRavik\FastSearch\Console\InstallCommand;
 use DevRavik\FastSearch\Console\ReconcileCommand;
@@ -278,6 +279,7 @@ final class FastSearchServiceProvider extends ServiceProvider
                 WatchCommand::class,
                 UnwatchCommand::class,
                 ReconcileCommand::class,
+                ImportCommand::class,
             ]);
         }
 

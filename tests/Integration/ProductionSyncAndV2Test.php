@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace DevRavik\FastSearch\Tests\Integration;
 
 use DevRavik\FastSearch\Connections\SocketConnection;
+use DevRavik\FastSearch\Contracts\EngineInterface;
 use DevRavik\FastSearch\Engines\EngineLifecycle;
 use DevRavik\FastSearch\Engines\SocketEngine;
 use DevRavik\FastSearch\Exceptions\FastSearchException;
@@ -669,6 +670,92 @@ final class ProductionSyncAndV2Test extends TestCase
 
         $oldFuzzy = $engine->fuzzy('products_sync', 'CacheCheckAlpha777', [], 1, 10);
         $this->assertSame([], $oldFuzzy['ids']);
+    }
+
+    public function test_fastsearch_import_command_streams_scout_models_in_a_single_commit(): void
+    {
+        $binary = getenv('FASTSEARCH_BINARY');
+        if (! is_string($binary) || $binary === '' || ! is_file($binary)) {
+            $this->markTestSkipped('Set FASTSEARCH_BINARY to run fastsearch:import test.');
+        }
+
+        $socketPath = $this->tempDir.'/sockets/import.sock';
+        $indexPath = $this->tempDir.'/indexes';
+        $this->lifecycle = new EngineLifecycle($binary, $socketPath, $indexPath);
+        $this->lifecycle->start();
+        $this->waitForDaemon($this->lifecycle);
+
+        $engine = new SocketEngine(new SocketConnection($socketPath, 500, 16_777_216, 1000), [
+            'search_ms' => 500,
+            'write_ms' => 10000,
+            'maintenance_ms' => 30000,
+        ]);
+        $this->app->instance(EngineInterface::class, $engine);
+        config()->set('fastsearch.models', []);
+        config()->set('scout.fastsearch.index-settings', [
+            'products' => [
+                'searchable' => ['name', 'sku'],
+                'filterable' => ['tenant_id' => 'integer'],
+                'sortable' => ['id' => 'integer'],
+            ],
+        ]);
+
+        for ($i = 1; $i <= 5; $i++) {
+            Product::query()->create([
+                'tenant_id' => 1,
+                'name' => "Bulk Imported Item {$i}",
+                'sku' => "IMP-{$i}",
+            ]);
+        }
+
+        $this->artisan('fastsearch:import', [
+            'model' => Product::class,
+            '--chunk' => 2,
+            '--fresh' => true,
+        ])->assertExitCode(0);
+
+        $manifest = json_decode((string) file_get_contents($indexPath.'/products.manifest.json'), true);
+        $this->assertIsArray($manifest);
+        $this->assertCount(1, $manifest['segments']);
+        $this->assertSame(5, $manifest['active_document_count']);
+
+        $res = $engine->search('products', 'Bulk Imported', 'contains', [], 10);
+        $this->assertSame(5, $res['total_candidates']);
+    }
+
+    public function test_multi_commit_reuses_snapshot_segments_and_auto_compacts_at_threshold(): void
+    {
+        $binary = getenv('FASTSEARCH_BINARY');
+        if (! is_string($binary) || $binary === '' || ! is_file($binary)) {
+            $this->markTestSkipped('Set FASTSEARCH_BINARY to run multi-commit reuse test.');
+        }
+
+        $socketPath = $this->tempDir.'/sockets/reuse.sock';
+        $indexPath = $this->tempDir.'/indexes';
+        $this->lifecycle = new EngineLifecycle($binary, $socketPath, $indexPath);
+        $this->lifecycle->start();
+        $this->waitForDaemon($this->lifecycle);
+
+        $engine = new SocketEngine(new SocketConnection($socketPath, 500, 16_777_216, 1000), [
+            'search_ms' => 500,
+            'write_ms' => 10000,
+            'maintenance_ms' => 30000,
+        ]);
+
+        for ($i = 1; $i <= 9; $i++) {
+            $engine->indexBatch('multi_reuse', [
+                ['id' => (string) $i, 'fields' => ['name' => "Segment Doc {$i}"]],
+            ]);
+            $engine->commitAndConfirm('multi_reuse');
+        }
+
+        $manifest = json_decode((string) file_get_contents($indexPath.'/multi_reuse.manifest.json'), true);
+        $this->assertIsArray($manifest);
+        $this->assertLessThanOrEqual(2, count($manifest['segments']));
+        $this->assertSame(9, $manifest['active_document_count']);
+
+        $res = $engine->search('multi_reuse', 'Segment Doc', 'contains', [], 20);
+        $this->assertSame(9, $res['total_candidates']);
     }
 
     private function waitForDaemon(EngineLifecycle $lifecycle): void

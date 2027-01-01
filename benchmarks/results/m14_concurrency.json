@@ -1,0 +1,19 @@
+{
+    "timestamp_utc": "2027-01-01T07:31:06Z",
+    "base_docs": 100000,
+    "write_docs": 200000,
+    "idle_samples": 200,
+    "idle_p50_ms": 0.026,
+    "idle_p95_ms": 0.033,
+    "idle_p99_ms": 0.074,
+    "during_index_elapsed_ms": 5639.1,
+    "during_index_samples": 2672,
+    "during_index_p50_ms": 0.05,
+    "during_index_p95_ms": 0.092,
+    "during_index_p99_ms": 0.142,
+    "during_compact_elapsed_ms": 4406.55,
+    "during_compact_samples": 2048,
+    "during_compact_p50_ms": 0.089,
+    "during_compact_p95_ms": 0.156,
+    "during_compact_p99_ms": 0.21
+}

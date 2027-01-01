@@ -70,7 +70,9 @@ pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } fail
             merge_fan_in: fan_in,
             max_temp_bytes: max_temp_bytes,
         }
-        run_daemon_with_config(socket_path, index_path, cfg)?
+        provide { std.tasks.PoolTasks } {
+            run_daemon_with_config(socket_path, index_path, cfg)?
+        }
         return
     }
     std.sys.Stdio.write_out(greet())?

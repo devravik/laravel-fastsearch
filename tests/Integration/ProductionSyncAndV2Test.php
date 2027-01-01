@@ -337,13 +337,25 @@ final class ProductionSyncAndV2Test extends TestCase
             $this->markTestSkipped('Set FASTSEARCH_MYSQL_DATABASE and FASTSEARCH_BINARY to run MySQL trigger test.');
         }
 
+        $username = getenv('FASTSEARCH_MYSQL_USERNAME');
+        if ($username === false || $username === '') {
+            $username = getenv('FASTSEARCH_MYSQL_ROOT_USER') ?: 'root';
+        }
+        $password = getenv('FASTSEARCH_MYSQL_PASSWORD');
+        if ($password === false) {
+            $password = getenv('FASTSEARCH_MYSQL_ROOT_PASSWORD');
+        }
+        if ($password === false) {
+            $password = 'root_secret';
+        }
+
         config()->set('database.connections.mysql_testing', [
             'driver' => 'mysql',
             'host' => getenv('FASTSEARCH_MYSQL_HOST') ?: '127.0.0.1',
             'port' => (int) (getenv('FASTSEARCH_MYSQL_PORT') ?: 3306),
             'database' => $database,
-            'username' => getenv('FASTSEARCH_MYSQL_ROOT_USER') ?: 'root',
-            'password' => getenv('FASTSEARCH_MYSQL_ROOT_PASSWORD') ?: 'root_secret',
+            'username' => $username,
+            'password' => $password,
             'charset' => 'utf8mb4',
             'collation' => 'utf8mb4_unicode_ci',
         ]);

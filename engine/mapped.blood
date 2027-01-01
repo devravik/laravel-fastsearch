@@ -2660,3 +2660,66 @@ pub fn MappedSegment.export_live_docs(
     }
     out
 }
+
+priv fn mmap_doc_ext_bytes(data: [u8], doc_off: u64) -> [u8] {
+    if doc_off + 10 > data.len() {
+        return []
+    }
+    let lr = std.bytes.Reader.new(data[doc_off + 8..doc_off + 10])
+    let ext_len = (lr.u16_le() ?? 0).to_u64()
+    if doc_off + 10 + ext_len > data.len() {
+        return []
+    }
+    data[doc_off + 10..doc_off + 10 + ext_len]
+}
+
+pub fn MappedSegment.contains_ext_id(seg: MappedSegment, ext_id: str) -> bool {
+    let blocks = seg.doc_blocks.view_of()
+    if blocks.is_empty() || ext_id.is_empty() {
+        return false
+    }
+    let data = seg.map.view_of()
+    let target_vec = std.bytes.of_str(ext_id)
+    let target = target_vec.view_of()
+    let first_ext = mmap_doc_ext_bytes(data, blocks[0].offset)
+    if cmp_byte_slices(target, first_ext) == Ordering.Less {
+        return false
+    }
+    let lo: u64 = 0
+    let hi = blocks.len()
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        let mid_ext = mmap_doc_ext_bytes(data, blocks[mid].offset)
+        if cmp_byte_slices(mid_ext, target) != Ordering.Greater {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let blk = blocks[lo]
+    let r = std.bytes.Reader.new(data[blk.offset..seg.docs_end])
+    let i: u64 = 0
+    while i < blk.count {
+        let _ = r.u64_le() ?? return false
+        let ext_len = (r.u16_le() ?? return false).to_u64()
+        let cur_ext = r.take(ext_len) ?? return false
+        let ord = cmp_byte_slices(cur_ext, target)
+        if ord == Ordering.Equal {
+            return true
+        }
+        if ord == Ordering.Greater {
+            return false
+        }
+        let _ = r.u8() ?? return false
+        let fcount = (r.u16_le() ?? return false).to_u64()
+        let fi: u64 = 0
+        while fi < fcount {
+            let _ = r.u16_le() ?? return false
+            let vlen = (r.u32_le() ?? return false).to_u64()
+            let _ = r.skip(vlen) ?? return false
+            fi += 1
+        }
+        i += 1
+    }
+    false
+}

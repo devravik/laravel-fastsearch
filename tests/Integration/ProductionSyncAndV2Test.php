@@ -627,6 +627,50 @@ final class ProductionSyncAndV2Test extends TestCase
         config()->set('database.default', 'testing');
     }
 
+    public function test_multi_segment_update_supersedes_old_term_even_after_prior_search(): void
+    {
+        $binary = getenv('FASTSEARCH_BINARY');
+        if (! is_string($binary) || $binary === '' || ! is_file($binary)) {
+            $this->markTestSkipped('Set FASTSEARCH_BINARY to run multi-segment superseding test.');
+        }
+
+        $socketPath = $this->tempDir.'/sockets/supersede.sock';
+        $this->lifecycle = new EngineLifecycle($binary, $socketPath, $this->tempDir.'/indexes');
+        $this->lifecycle->start();
+        $this->waitForDaemon($this->lifecycle);
+
+        $engine = new SocketEngine(new SocketConnection($socketPath, 500, 16_777_216, 1000), [
+            'search_ms' => 500,
+            'write_ms' => 10000,
+            'maintenance_ms' => 30000,
+        ]);
+
+        // Step 1: Index initial name and search it before updating
+        $engine->indexBatch('products_sync', [
+            ['id' => '10015', 'fields' => ['name' => 'CacheCheckAlpha777']],
+        ]);
+        $engine->commitAndConfirm('products_sync');
+
+        $initial = $engine->search('products_sync', 'CacheCheckAlpha777', 'contains', [], 10);
+        $this->assertSame(['10015'], $initial['ids']);
+
+        // Step 2: Update name to CacheCheckBeta888 in a new incremental segment (no compact)
+        $engine->indexBatch('products_sync', [
+            ['id' => '10015', 'fields' => ['name' => 'CacheCheckBeta888']],
+        ]);
+        $engine->commitAndConfirm('products_sync');
+
+        $newSearch = $engine->search('products_sync', 'CacheCheckBeta888', 'contains', [], 10);
+        $this->assertSame(['10015'], $newSearch['ids']);
+
+        // Old term must NOT return superseded doc 10015 in contains or fuzzy search
+        $oldSearch = $engine->search('products_sync', 'CacheCheckAlpha777', 'contains', [], 10);
+        $this->assertSame([], $oldSearch['ids']);
+
+        $oldFuzzy = $engine->fuzzy('products_sync', 'CacheCheckAlpha777', [], 1, 10);
+        $this->assertSame([], $oldFuzzy['ids']);
+    }
+
     private function waitForDaemon(EngineLifecycle $lifecycle): void
     {
         for ($i = 0; $i < 30; $i++) {

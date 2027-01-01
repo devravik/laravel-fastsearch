@@ -3641,12 +3641,14 @@ priv fn handle_search_snapshot(
                 let doc_id = seg_res.ids[ri]
                 if !skip.contains(doc_id) {
                     skip.insert(doc_id.clone(), true)
-                    all_ids.push(doc_id.clone())
-                    if ri < seg_res.scores.len() {
-                        all_scores.push(seg_res.scores[ri])
-                    }
-                    if ri < seg_res.stored.len() {
-                        all_stored.push(seg_res.stored[ri].clone())
+                    if !is_doc_superseded(segs.view_of(), rev, doc_id) {
+                        all_ids.push(doc_id.clone())
+                        if ri < seg_res.scores.len() {
+                            all_scores.push(seg_res.scores[ri])
+                        }
+                        if ri < seg_res.stored.len() {
+                            all_stored.push(seg_res.stored[ri].clone())
+                        }
                     }
                 }
                 ri += 1
@@ -3864,6 +3866,22 @@ priv fn handle_suggest_snapshot(
     json_ok_raw(d.view_of())
 }
 
+priv fn is_doc_superseded(
+    segs: [std.sync.Shared<std.sync.Mutex<MappedSegment>>],
+    current_idx: u64,
+    doc_id: str,
+) -> bool {
+    let ni = current_idx + 1
+    while ni < segs.len() {
+        let found = std.sync.Shared.with_mutex(segs[ni], |mut nseg| nseg.contains_ext_id(doc_id))
+        if found {
+            return true
+        }
+        ni += 1
+    }
+    false
+}
+
 priv fn handle_fuzzy_snapshot(
     reg_lock: view std.sync.Shared<std.sync.Mutex<SnapshotRegistry>>,
     index_path: str,
@@ -3941,9 +3959,11 @@ priv fn handle_fuzzy_snapshot(
                 let doc_id = sr.ids[ri]
                 if !skip.contains(doc_id) {
                     skip.insert(doc_id.clone(), true)
-                    out_ids.push(doc_id.clone())
-                    if ri < sr.scores.len() {
-                        out_scores.push(sr.scores[ri])
+                    if !is_doc_superseded(segs.view_of(), rev, doc_id) {
+                        out_ids.push(doc_id.clone())
+                        if ri < sr.scores.len() {
+                            out_scores.push(sr.scores[ri])
+                        }
                     }
                 }
                 ri += 1

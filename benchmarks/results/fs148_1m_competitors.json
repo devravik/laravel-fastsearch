@@ -1,0 +1,183 @@
+{
+    "benchmark": "M18 Docker Competitor Comparison (MySQL 8.4.4, Meilisearch v1.12.8, Typesense 27.1, FastSearch)",
+    "timestamp": "2027-01-01T12:41:53+00:00",
+    "environment": {
+        "docs": 1000000,
+        "iterations": 50,
+        "warmup": 5,
+        "versions": {
+            "mysql": "mysql:8.4.4",
+            "meilisearch": "getmeili/meilisearch:v1.12.8",
+            "typesense": "typesense/typesense:27.1",
+            "php": "8.5.4",
+            "laravel": "13.50.0"
+        },
+        "fastsearch_memory": {
+            "vm_rss_kb": 1705760,
+            "rss_anon_kb": 1150128
+        },
+        "docker_memory": [
+            "fastsearch-bench-mysql84: 338.7MiB / 14.86GiB",
+            "fastsearch-bench-meilisearch: 1.291GiB / 14.86GiB",
+            "fastsearch-bench-typesense: 576.1MiB / 14.86GiB"
+        ]
+    },
+    "indexing": {
+        "mysql_docs_per_sec": 2887.8,
+        "fastsearch_docs_per_sec": 14553.1,
+        "meilisearch_docs_per_sec": 1662.4,
+        "typesense_docs_per_sec": 11043.1,
+        "raw_ms": {
+            "mysql_ms": 346287.77,
+            "fastsearch_ms": 68714.07,
+            "meilisearch_ms": 601544.85,
+            "typesense_ms": 90554.59
+        }
+    },
+    "matrix": [
+        {
+            "workload": "filtered_sorted_paginated",
+            "engine": "mysql_like",
+            "p50_ms": 1687.056,
+            "p95_ms": 2748.888,
+            "p99_ms": 2908.194,
+            "qps": 0.5,
+            "total_hits": 4985
+        },
+        {
+            "workload": "filtered_sorted_paginated",
+            "engine": "mysql_fulltext",
+            "p50_ms": 3271.638,
+            "p95_ms": 4752.205,
+            "p99_ms": 6621.568,
+            "qps": 0.3,
+            "total_hits": 4985
+        },
+        {
+            "workload": "filtered_sorted_paginated",
+            "engine": "meilisearch",
+            "p50_ms": 0.876,
+            "p95_ms": 2.04,
+            "p99_ms": 2.353,
+            "qps": 901.5,
+            "total_hits": 1000
+        },
+        {
+            "workload": "filtered_sorted_paginated",
+            "engine": "typesense",
+            "p50_ms": 31.341,
+            "p95_ms": 33.512,
+            "p99_ms": 33.746,
+            "qps": 32.3,
+            "total_hits": 4985
+        },
+        {
+            "workload": "filtered_sorted_paginated",
+            "engine": "fastsearch_mode_c",
+            "p50_ms": 9.562,
+            "p95_ms": 15.183,
+            "p99_ms": 15.505,
+            "qps": 101.4,
+            "total_hits": 4985
+        },
+        {
+            "workload": "filtered_sorted_paginated",
+            "engine": "fastsearch_mode_b_scout",
+            "p50_ms": 7.097,
+            "p95_ms": 14.499,
+            "p99_ms": 16.082,
+            "qps": 114.1,
+            "total_hits": 4985
+        },
+        {
+            "workload": "faceted_search",
+            "engine": "meilisearch",
+            "p50_ms": 1.184,
+            "p95_ms": 1.346,
+            "p99_ms": 1.381,
+            "qps": 830.4,
+            "total_hits": 1000
+        },
+        {
+            "workload": "faceted_search",
+            "engine": "typesense",
+            "p50_ms": 11.932,
+            "p95_ms": 25.888,
+            "p99_ms": 28.694,
+            "qps": 42.6,
+            "total_hits": 4985
+        },
+        {
+            "workload": "faceted_search",
+            "engine": "fastsearch_mode_c",
+            "p50_ms": 9.244,
+            "p95_ms": 13.225,
+            "p99_ms": 13.587,
+            "qps": 104.5,
+            "total_hits": 4985
+        },
+        {
+            "workload": "broad_contains",
+            "engine": "mysql_fulltext",
+            "p50_ms": 121.349,
+            "p95_ms": 124.096,
+            "p99_ms": 125.121,
+            "qps": 8.2,
+            "total_hits": 99611
+        },
+        {
+            "workload": "broad_contains",
+            "engine": "meilisearch",
+            "p50_ms": 0.852,
+            "p95_ms": 0.969,
+            "p99_ms": 0.976,
+            "qps": 1153.9,
+            "total_hits": 1000
+        },
+        {
+            "workload": "broad_contains",
+            "engine": "typesense",
+            "p50_ms": 17.624,
+            "p95_ms": 20.994,
+            "p99_ms": 21.621,
+            "qps": 55.3,
+            "total_hits": 99611
+        },
+        {
+            "workload": "broad_contains",
+            "engine": "fastsearch_mode_c",
+            "p50_ms": 2.341,
+            "p95_ms": 5.237,
+            "p99_ms": 7.462,
+            "qps": 331.1,
+            "total_hits": 99611
+        },
+        {
+            "workload": "fuzzy_typo",
+            "engine": "meilisearch",
+            "p50_ms": 0.461,
+            "p95_ms": 0.87,
+            "p99_ms": 1.028,
+            "qps": 1873.2,
+            "total_hits": 7
+        },
+        {
+            "workload": "fuzzy_typo",
+            "engine": "typesense",
+            "p50_ms": 0.724,
+            "p95_ms": 1.334,
+            "p99_ms": 1.38,
+            "qps": 1163.7,
+            "total_hits": 7
+        },
+        {
+            "workload": "fuzzy_typo",
+            "engine": "fastsearch_fuzzy",
+            "p50_ms": 22.161,
+            "p95_ms": 22.759,
+            "p99_ms": 23.005,
+            "qps": 45.2,
+            "total_hits": 7
+        }
+    ]
+}

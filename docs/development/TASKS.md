@@ -219,8 +219,8 @@
 - `FS-145` - Implement incremental / tiered compaction to reduce write amplification
 - `FS-146` - Native async rebuild & compaction job protocol (`job_id`, `job_status`, bounded job table) (DONE: `JobRecord` / `MAX_TRACKED_JOBS = 128` in `engine/daemon.blood`, `"async": true` on `commit`/`compact`, `"job_status"` read op)
 - `FS-147` - PHP `SocketEngine` / `IndexManager` async job client & timeout-resilient polling (DONE: `SocketEngine::commitAsync()`, `compactAsync()`, `jobStatus()`, `waitForJob()` verified in `ConcurrentDaemonTest`)
-- `FS-148` - 1M-record competitor benchmark (`mysql:8.4.4`, `meilisearch:v1.12.8`, `typesense:27.1`, FastSearch)
-- `FS-149` - 10M-record merge pipeline re-benchmark against `736.4 s` baseline
+- `FS-148` - 1M-record competitor benchmark (`mysql:8.4.4`, `meilisearch:v1.12.8`, `typesense:27.1`, FastSearch) (DONE: `benchmarks/results/fs148_1m_competitors.json` & `docs/benchmarks-m19.md` — FastSearch indexed fastest at `14,553 docs/s` [`8.75×` Meilisearch, `1.32×` Typesense, `5.04×` MySQL 8.4.4]; `broad_contains` `2.341 ms` vs Typesense `17.624 ms` & MySQL FULLTEXT `121.349 ms`; `filtered_sorted_paginated` `7.097–9.562 ms` vs Typesense `31.341 ms` & MySQL `1,687–3,272 ms`; Meilisearch `0.85–0.88 ms` capped at 1,000 hits; FastSearch fuzzy `22.161 ms` vs Meilisearch `0.461 ms` noted honestly)
+- `FS-149` - 10M-record merge pipeline re-benchmark against `736.4 s` baseline (`M19` multi-segment `FS-143`–`FS-145` pending)
 - `FS-150` - Verify `FS-092` & `FS-108` (`ci.yml`, `release.yml`, MySQL `8.0` & `8.4`, PHP `8.2`–`8.5`) (DONE for local Docker scope: `MySqlIntegrationTest` `23/23` assertions passed on both `mysql:8.0.41` and `mysql:8.4.4`; remote GitHub Actions ARM64/10-combo runner execution awaits push/CI)
-- `FS-151` - Dedicated test-application production deployment validation
-- `FS-152` - Pre-beta release gate & documentation reconciliation
+- `FS-151` - Dedicated test-application production deployment validation (DONE: `docs/production-validation.md` consolidating Laravel 11–13 installs, MySQL `8.0.41` & `8.4.4`, `256M` cgroup, 10M scale, disk-limit & outage fault injection, and soak testing)
+- `FS-152` - Pre-beta release gate & documentation reconciliation (DONE: `TASKS.md`, `PROGRESS.md`, `RELEASE_GATES.md`, `KNOWN_ISSUES.md` reconciled with zero skipped tests)

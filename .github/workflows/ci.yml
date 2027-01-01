@@ -59,16 +59,15 @@ jobs:
         uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php }}
+          extensions: sockets, mbstring, pdo_sqlite
           coverage: none
 
       - name: Install Composer dependencies
         run: |
           if [ "${{ matrix.laravel }}" = "11.*" ]; then
-            # Laravel 11 is a legacy compatibility target as of January 2027.
-            # Keep full advisory blocking enabled for active Laravel 12.x/13.x jobs.
-            composer config --no-interaction policy.advisories.block false
+            composer config --no-interaction audit.block-insecure false || true
           fi
-          composer require "laravel/framework:${{ matrix.laravel }}" "orchestra/testbench:${{ matrix.testbench }}" --no-interaction --no-update
+          composer require --dev "laravel/framework:${{ matrix.laravel }}" "orchestra/testbench:${{ matrix.testbench }}" --no-interaction --no-update
           composer update --prefer-dist --no-interaction --no-progress
 
       - name: Validate composer.json

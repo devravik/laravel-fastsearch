@@ -358,7 +358,7 @@ pub fn MappedSegment.search_native(
             }
             .None => active_candidates,
         }
-        let all_fields_single_word = req.fields.is_empty() && q_toks.len() == 1 && q_toks[0] == norm_query
+        let all_fields_single_word = (req.fields.is_empty() || fields_cover_all_schema(req.fields, seg.schema_fields.view_of())) && q_toks.len() == 1 && q_toks[0] == norm_query
         let broad_ranked_fast = need_score && sort_specs.is_empty() && filtered_candidates.len() > 256
         if (!need_score || broad_ranked_fast) && paginate && all_fields_single_word && (req.mode is .Prefix || req.mode is .Exact) {
             return mmap_paginate_sorted_ids(seg, data, mut filtered_candidates, sort_specs, offset, req.limit, include_stored, facet_fields, broad_ranked_fast, opts.count_mode, opts.count_limit)
@@ -2098,6 +2098,30 @@ priv fn mmap_decode_posting(data: [u8], span: SliceSpan) -> Vec<u64> {
     decode_postings(data[span.offset..span.offset + span.len], MAX_SEGMENT_POSTINGS) catch {
         std.Malformed { .. } => []
     }
+}
+
+priv fn fields_cover_all_schema(req_fields: [str], schema_fields: [str]) -> bool {
+    if schema_fields.is_empty() || req_fields.len() < schema_fields.len() {
+        return false
+    }
+    let si: u64 = 0
+    while si < schema_fields.len() {
+        let sf = schema_fields[si]
+        let found = false
+        let ri: u64 = 0
+        while ri < req_fields.len() {
+            if req_fields[ri] == sf {
+                found = true
+                break
+            }
+            ri += 1
+        }
+        if !found {
+            return false
+        }
+        si += 1
+    }
+    true
 }
 
 priv fn mmap_select_candidates(seg: MappedSegment, data: [u8], norm_query: str, mode: SearchMode) -> Vec<u64> {

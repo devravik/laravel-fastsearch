@@ -229,7 +229,7 @@ $results = FastSearch::index('products')
     ->paginate(20);
 ```
 
-See [docs/pagination-and-counting.md](docs/pagination-and-counting.md) for `countExact()`, `countBounded()`, `simplePaginate()`, `maxTotalHits()`, and `totalRelation()` (`'eq'` vs `'gte'`).
+See [docs/pagination-and-counting.md](docs/pagination-and-counting.md) for `countExact()`, `countBounded()`, `simplePaginate()`, `maxTotalHits()`, `totalRelation()` (`'eq'` vs `'gte'`), and performance tips (bounded mode, relevance ranking vs `orderBy`, and `fastsearch:compact`).
 
 When multi-tenant enforcement is enabled (`FASTSEARCH_DIRECT_REQUIRE_TENANT=true`), direct index queries require an explicit tenant filter before returning hits, counts, or facets.
 

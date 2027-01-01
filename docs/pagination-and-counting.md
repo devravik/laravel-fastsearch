@@ -58,3 +58,10 @@ $result = FastSearch::index('products')
 - `SearchResult::toArray()` exposes `total`, `total_relation` (`'eq'` or `'gte'`), `total_is_exact`, `count_mode`, `max_total_hits`, `page`, `per_page`, `has_more`, and `facets`.
 
 > Note: When `facets([...])` are requested, FastSearch still computes complete facet counts over all matching candidates while keeping hit counting governed by `countMode()`.
+
+## Performance Tips
+
+1. **Use `bounded` or `simplePaginate` for customer-facing search**: `countExact()` must count every matching record, whereas `countBounded(1000)` and `simplePaginate(20)` can early-terminate once enough candidates are verified (sub-millisecond at 100K–1M+ records).
+2. **Use relevance ranking when attribute sorting is not required**: Omitting `orderBy(...)` lets FastSearch return top-ranked hits without sorting the entire candidate set.
+3. **Leave `fields` empty when searching all searchable fields**: Passing `null` or `[]` (the default) avoids per-field filtering overhead; passing all configured searchable fields explicitly is also automatically detected and fast-pathed.
+4. **Compact after large incremental updates**: Bulk-import with `php artisan fastsearch:import "App\Models\Product" --chunk=2000 --fresh` (single commit), and run `php artisan fastsearch:compact products` after heavy update bursts to keep queries on a single segment.

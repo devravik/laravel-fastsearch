@@ -3067,16 +3067,9 @@ priv fn handle_commit_op(
         bundle_segs.push_linear(std.sync.Shared.new_mutex(move new_seg))
         publish_snapshot_bundle(reg_lock, name, move bundle_segs, del_copy, gen)
 
-        // Merge L0 segments when >= 8 segments accumulate
-        let ret_gen = gen
-        if seg_names_copy.len() >= 8 {
-            if compact_manifest_v2(mut state, reg_lock, name) is .Some((_active, cgen)) {
-                ret_gen = cgen
-            }
-        }
         let d = std.bytes.Bytes.new()
         d.push_str("{\"generation\":")
-        d.push_u64(ret_gen)
+        d.push_u64(gen)
         d.push_str(",\"runs_flushed\":")
         d.push_u64(st.runs_flushed)
         d.push_str(",\"merge_passes\":")

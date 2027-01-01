@@ -752,7 +752,7 @@ final class ProductionSyncAndV2Test extends TestCase
 
         $manifest = json_decode((string) file_get_contents($indexPath.'/multi_reuse.manifest.json'), true);
         $this->assertIsArray($manifest);
-        $this->assertLessThanOrEqual(2, count($manifest['segments']));
+        $this->assertCount(9, $manifest['segments']);
         $this->assertSame(9, $manifest['active_document_count']);
 
         $res = $engine->search('multi_reuse', 'Segment Doc', 'contains', [], 20);
@@ -769,6 +769,12 @@ final class ProductionSyncAndV2Test extends TestCase
         $this->assertSame('bounded', $boundedMulti['count_mode']);
         $this->assertFalse($boundedMulti['total_is_exact']);
         $this->assertTrue($boundedMulti['has_more']);
+
+        // Explicit compaction consolidates all 10 L0 segments into 1
+        $engine->compactAndConfirm('multi_reuse');
+        $compacted = json_decode((string) file_get_contents($indexPath.'/multi_reuse.manifest.json'), true);
+        $this->assertCount(1, $compacted['segments']);
+        $this->assertSame(10, $compacted['active_document_count']);
     }
 
     public function test_bounded_search_max_total_hits_and_scout_pagination_differential_parity(): void

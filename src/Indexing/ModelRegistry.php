@@ -96,8 +96,10 @@ final class ModelRegistry
         return trim(is_string($normalized) ? $normalized : $table, '_-');
     }
 
+    public const SUPPORTED_FILTER_TYPES = ['string', 'integer', 'float', 'boolean', 'datetime'];
+
     /**
-     * @return array{searchable: array<int, string>, filterable: array<int, string>, sortable: array<int, string>}
+     * @return array{searchable: array<int, string>, filterable: array<int, string>, filterable_types: array<string, string>, sortable: array<int, string>}
      */
     public function configurationFor(Model $model): array
     {
@@ -106,11 +108,46 @@ final class ModelRegistry
             ? $model->fastSearchConfiguration()
             : [];
 
+        $filterableTypes = $this->normalizeTypedColumns($config['filterable'] ?? []);
+
         return [
             'searchable' => $this->normalizeColumns($config['searchable'] ?? []),
-            'filterable' => $this->normalizeColumns($config['filterable'] ?? []),
+            'filterable' => array_keys($filterableTypes),
+            'filterable_types' => $filterableTypes,
             'sortable' => $this->normalizeColumns($config['sortable'] ?? []),
         ];
+    }
+
+    /**
+     * @param  mixed  $columns
+     * @return array<string, string>
+     */
+    private function normalizeTypedColumns($columns): array
+    {
+        if (! is_array($columns)) {
+            return [];
+        }
+
+        $out = [];
+        foreach ($columns as $key => $val) {
+            if (is_int($key) && is_string($val)) {
+                $col = trim($val);
+                if ($col !== '') {
+                    $out[$col] = 'string';
+                }
+            } elseif (is_string($key) && is_string($val)) {
+                $col = trim($key);
+                $type = strtolower(trim($val));
+                if ($col !== '') {
+                    if (! in_array($type, self::SUPPORTED_FILTER_TYPES, true)) {
+                        throw new FastSearchException("Unsupported filterable field type '{$type}' for column '{$col}'.");
+                    }
+                    $out[$col] = $type;
+                }
+            }
+        }
+
+        return $out;
     }
 
     /**

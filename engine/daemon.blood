@@ -1324,6 +1324,9 @@ priv fn handle_index_batch(mut state: DaemonState, name: str, payload: std.json.
     if !exists && total_loaded_indexes(state) >= MAX_INDEXES {
         return json_error("PAYLOAD_TOO_LARGE", "Maximum number of indexes reached.")
     }
+    let filter_schema_opt = payload.opt_field("filter_schema") catch {
+        std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Invalid filter_schema.") }
+    }
     let docs_cur = payload.field("documents") catch {
         std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Missing documents array.") }
     }
@@ -1352,6 +1355,56 @@ priv fn handle_index_batch(mut state: DaemonState, name: str, payload: std.json.
                     StreamError.Malformed => { return json_error("INTERNAL_ERROR", "Failed to initialize streaming builder.") }
                     StreamError.Io => { return json_error("INTERNAL_ERROR", "Failed to initialize streaming builder.") }
                 }
+            }
+        }
+        if filter_schema_opt is .Some(fsc) {
+            let cur = fsc
+            loop {
+                let member_opt = cur.next_field() catch {
+                    std.json.Bad { .. } => {
+                        state.builders.insert(name.clone(), move sb)
+                        return json_error("BAD_REQUEST", "Malformed filter_schema entry.")
+                    }
+                }
+                let member = match member_opt {
+                    .Some(m) => m,
+                    .None => { break }
+                }
+                let fk = std.text.from_utf8_slice(member.key_raw) catch {
+                    std.Malformed { .. } => { continue }
+                }
+                let ft_str = member.value.as_str() catch {
+                    std.json.Bad { .. } => {
+                        state.builders.insert(name.clone(), move sb)
+                        return json_error("BAD_REQUEST", "Invalid filter field type.")
+                    }
+                }
+                let fft = match FilterFieldType.from_str(ft_str) {
+                    .Some(t) => t,
+                    .None => {
+                        state.builders.insert(name.clone(), move sb)
+                        return json_error("BAD_REQUEST", "Unsupported filter field type.")
+                    }
+                }
+                let _decl = try {
+                    sb.declare_filter_field(fk, fft)?
+                    true
+                } catch {
+                    StreamError.LimitExceeded => {
+                        sb.abort()
+                        return json_error("PAYLOAD_TOO_LARGE", "Exceeded maximum filter fields.")
+                    }
+                    StreamError.Truncated => false
+                    StreamError.BadMagic => false
+                    StreamError.UnsupportedVersion => false
+                    StreamError.LengthMismatch => false
+                    StreamError.ChecksumMismatch => false
+                    StreamError.Malformed => false
+                    StreamError.TempLimitExceeded => false
+                    StreamError.InsufficientDisk => false
+                    StreamError.Io => false
+                }
+                let _ = _decl
             }
         }
         let count: u64 = 0
@@ -1418,8 +1471,48 @@ priv fn handle_index_batch(mut state: DaemonState, name: str, payload: std.json.
                     field_count += 1
                 }
             }
+            let filters_opt = elem.opt_field("filters") catch {
+                std.json.Bad { .. } => {
+                    state.builders.insert(name.clone(), move sb)
+                    return json_error("BAD_REQUEST", "Invalid document filters.")
+                }
+            }
+            let filters_map: Map<str, FilterVal> = Map.new()
+            if filters_opt is .Some(fltc) {
+                let fcur = fltc
+                loop {
+                    let fmember_opt = fcur.next_field() catch {
+                        std.json.Bad { .. } => {
+                            state.builders.insert(name.clone(), move sb)
+                            return json_error("BAD_REQUEST", "Malformed filter value entry.")
+                        }
+                    }
+                    let fmember = match fmember_opt {
+                        .Some(m) => m,
+                        .None => { break }
+                    }
+                    let fk = std.text.from_utf8_slice(fmember.key_raw) catch {
+                        std.Malformed { .. } => { continue }
+                    }
+                    let declared_type = sb.buf.filter_types.lookup(fk)
+                    let fval_opt = parse_json_filter_val(fmember.value, declared_type) catch {
+                        std.json.Bad { .. } => {
+                            state.builders.insert(name.clone(), move sb)
+                            return json_error("BAD_REQUEST", "Invalid filter value.")
+                        }
+                    }
+                    let fval = match fval_opt {
+                        .Some(v) => v,
+                        .None => {
+                            state.builders.insert(name.clone(), move sb)
+                            return json_error("BAD_REQUEST", "Unsupported filter value.")
+                        }
+                    }
+                    filters_map.insert(move fk, move fval)
+                }
+            }
             let ok = try {
-                sb.upsert(ext_id, fields_map)?
+                sb.upsert_with_filters(ext_id, fields_map, filters_map)?
                 true
             } catch {
                 StreamError.TempLimitExceeded => {
@@ -2150,6 +2243,29 @@ priv fn handle_search_snapshot(
             fields.push(move fname)
         }
     }
+    let filter_cur_opt = payload.opt_field("filter") catch {
+        std.json.Bad { .. } => { release_snapshot(move snap); return json_error("BAD_REQUEST", "Invalid filter object.") }
+    }
+    let filter_opt: Option<FilterExpr> = match filter_cur_opt {
+        .None => .None,
+        .Some(fc) => {
+            let parsed_opt: Option<FilterExpr> = std.sync.Shared.with_mutex(snap, |mut seg| {
+                let res: Option<FilterExpr> = try {
+                    parse_filter_expr(fc, seg)?
+                } catch {
+                    std.json.Bad { .. } => Option<FilterExpr>.None
+                }
+                res
+            })
+            match parsed_opt {
+                .Some(fe) => .Some(fe),
+                .None => {
+                    release_snapshot(move snap)
+                    return json_error("BAD_REQUEST", "Invalid filter expression.")
+                }
+            }
+        }
+    }
     let req = SearchRequest {
         query: query,
         mode: mode,
@@ -2157,7 +2273,7 @@ priv fn handle_search_snapshot(
         limit: if raw_limit == 0 { 1 } else { raw_limit },
     }
     let t0 = std.perf.now_ns()
-    let (result, gen) = std.sync.Shared.with_mutex(snap, |mut seg| (seg.search(req), seg.generation))
+    let (result, gen) = std.sync.Shared.with_mutex(snap, |mut seg| (seg.search_filtered(req, filter_opt), seg.generation))
     let elapsed_us = (std.perf.now_ns() - t0) / 1000
     release_snapshot(move snap)
 
@@ -2311,6 +2427,197 @@ priv fn handle_fuzzy_snapshot(
     d.push_u64(elapsed_us)
     d.push_byte('}')
     json_ok_raw(d.view_of())
+}
+
+priv fn parse_json_filter_val(c: std.json.Cursor, declared: Option<FilterFieldType>) -> Option<FilterVal> fails { std.json.Bad } {
+    let k = c.kind()?
+    if k == std.json.Kind.Null {
+        return .Some(.Null)
+    }
+    if k == std.json.Kind.Bool {
+        return .Some(.Bool { val: c.as_bool()? })
+    }
+    if k == std.json.Kind.Str {
+        return .Some(.Str { val: c.as_str()? })
+    }
+    if k == std.json.Kind.Number {
+        match declared {
+            .Some(.Float) => {
+                return .Some(.Float { val: c.as_f64()? })
+            }
+            .Some(.Datetime) => {
+                return .Some(.Datetime { val: c.as_i64()? })
+            }
+            .Some(.Integer) => {
+                return .Some(.Int { val: c.as_i64()? })
+            }
+            .Some(.String) => {
+                let n = c.as_i64()?
+                return .Some(.Str { val: "${n}" })
+            }
+            .Some(.Boolean) => {
+                let n = c.as_i64()?
+                return .Some(.Bool { val: n != 0 })
+            }
+            .None => {
+                let raw = c.raw()?
+                let has_dot = false
+                let ri: u64 = 0
+                while ri < raw.len() {
+                    if raw[ri] == '.' || raw[ri] == 'e' || raw[ri] == 'E' {
+                        has_dot = true
+                        break
+                    }
+                    ri += 1
+                }
+                if has_dot {
+                    return .Some(.Float { val: c.as_f64()? })
+                }
+                return .Some(.Int { val: c.as_i64()? })
+            }
+        }
+    }
+    .None
+}
+
+priv fn filter_scalar_to_key(c: std.json.Cursor, ftype: Option<FilterFieldType>) -> Option<str> fails { std.json.Bad } {
+    let k = c.kind()?
+    if k == std.json.Kind.Str {
+        return .Some(c.as_str()?)
+    }
+    if k == std.json.Kind.Bool {
+        return .Some(if c.as_bool()? { "true" } else { "false" })
+    }
+    if k == std.json.Kind.Number {
+        match ftype {
+            .Some(.Float) => {
+                let f = c.as_f64()?
+                if encode_f64_order_key(f) is .Some(key) {
+                    return .Some("${key}")
+                }
+                return .None
+            }
+            _ => {
+                let n = c.as_i64()?
+                return .Some("${n}")
+            }
+        }
+    }
+    .None
+}
+
+priv fn filter_bound_to_i64(c: std.json.Cursor, ftype: Option<FilterFieldType>) -> Option<i64> fails { std.json.Bad } {
+    match ftype {
+        .Some(.Float) => {
+            let f = c.as_f64()?
+            encode_f64_order_key(f)
+        }
+        _ => .Some(c.as_i64()?)
+    }
+}
+
+priv fn mapped_field_type(seg: MappedSegment, field: str) -> Option<FilterFieldType> {
+    if seg.filter_bitmaps.get_view_str(field) is .Some(fbm) {
+        return .Some(fbm.ftype)
+    }
+    if seg.filter_numeric.get_view_str(field) is .Some(nf) {
+        return .Some(nf.ftype)
+    }
+    .None
+}
+
+priv fn parse_filter_expr(c: std.json.Cursor, seg: MappedSegment) -> Option<FilterExpr> fails { std.json.Bad } {
+    let op = c.str_or("op", "eq")?
+    if op == "and" || op == "or" {
+        let clauses_cur = c.field("clauses")?
+        let clauses: Vec<FilterExpr> = []
+        let cur = clauses_cur
+        loop {
+            let elem_opt = cur.next_elem()?
+            let elem = match elem_opt {
+                .Some(e) => e,
+                .None => { break }
+            }
+            let sub = match parse_filter_expr(elem, seg)? {
+                .Some(fe) => fe,
+                .None => { return .None }
+            }
+            clauses.push(move sub)
+        }
+        return if op == "and" {
+            .Some(.And { clauses: clauses })
+        } else {
+            .Some(.Or { clauses: clauses })
+        }
+    }
+
+    let field = c.str_or("field", "")?
+    if field.is_empty() {
+        return .None
+    }
+    let ftype = mapped_field_type(seg, field)
+
+    if op == "is_null" {
+        return .Some(.IsNull { field: field })
+    }
+    if op == "is_not_null" {
+        return .Some(.IsNotNull { field: field })
+    }
+    if op == "eq" {
+        let vc = c.field("value")?
+        if vc.kind()? == std.json.Kind.Null {
+            return .Some(.IsNull { field: field })
+        }
+        let val_key = match filter_scalar_to_key(vc, ftype)? {
+            .Some(s) => s,
+            .None => { return .None }
+        }
+        return .Some(.Eq { field: field, value: val_key })
+    }
+    if op == "in" {
+        let vals_cur = c.field("values")?
+        let values: Vec<str> = []
+        let cur = vals_cur
+        loop {
+            let elem_opt = cur.next_elem()?
+            let elem = match elem_opt {
+                .Some(e) => e,
+                .None => { break }
+            }
+            let vk = match filter_scalar_to_key(elem, ftype)? {
+                .Some(s) => s,
+                .None => { return .None }
+            }
+            values.push(move vk)
+        }
+        return .Some(.In { field: field, values: values })
+    }
+    if op == "range" {
+        let min_val: Option<i64> = match c.opt_field("min")? {
+            .Some(mc) => if mc.kind()? == std.json.Kind.Null {
+                .None
+            } else {
+                match filter_bound_to_i64(mc, ftype)? {
+                    .Some(v) => .Some(v),
+                    .None => { return .None }
+                }
+            },
+            .None => .None,
+        }
+        let max_val: Option<i64> = match c.opt_field("max")? {
+            .Some(xc) => if xc.kind()? == std.json.Kind.Null {
+                .None
+            } else {
+                match filter_bound_to_i64(xc, ftype)? {
+                    .Some(v) => .Some(v),
+                    .None => { return .None }
+                }
+            },
+            .None => .None,
+        }
+        return .Some(.Range { field: field, min_val: min_val, max_val: max_val })
+    }
+    .None
 }
 
 priv fn ensure_schema_field(mut idx: SearchIndex, field: str) {

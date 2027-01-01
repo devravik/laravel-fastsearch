@@ -22,15 +22,29 @@ pub struct SparseDocBlock {
     pub count: u64,
 }
 
-/// Read-only memory-mapped FSS1 segment reader.
+pub struct MappedBitmapField {
+    pub ftype: FilterFieldType,
+    pub present_span: SliceSpan,
+    pub values: Map<str, SliceSpan>,
+}
+
+@derive(Copy)
+pub struct MappedNumericField {
+    pub ftype: FilterFieldType,
+    pub data_offset: u64,
+    pub entry_count: u64,
+}
+
+/// Read-only memory-mapped FSS1 (v1 & v2) segment reader.
 ///
 /// Serves searches directly from the OS page cache via delta-varint decoding
 /// and sparse block indexes (FS-128), avoiding full heap hydration of
-/// document tables, term dictionaries, and posting lists.
+/// document tables, term dictionaries, numeric indexes, and posting lists.
 pub linear struct MappedSegment {
     pub name: str,
     pub map: std.ReadMap,
     pub generation: u64,
+    pub format_version: u16,
     pub schema_fields: Vec<str>,
     pub doc_count: u64,
     pub docs_start: u64,
@@ -42,6 +56,8 @@ pub linear struct MappedSegment {
     pub term_blocks: Vec<SparseTermBlock>,
     pub trigram_offsets: Map<str, SliceSpan>,
     pub tombstones: Vec<u64>,
+    pub filter_bitmaps: Map<str, MappedBitmapField>,
+    pub filter_numeric: Map<str, MappedNumericField>,
 }
 
 pub fn MappedSegment.close(move seg: MappedSegment) -> bool {
@@ -52,8 +68,8 @@ pub fn MappedSegment.close(move seg: MappedSegment) -> bool {
 pub fn MappedSegment.open_path(name: str, path: str, generation: u64) -> MappedSegment needs { std.os.Libc } fails { StorageError, std.os.Errno } {
     let map = std.os.mmap_ro(path)?
     let data = map.view_of()
-    let header_res: Option<(u64, u64)> = try {
-        Option.Some(verify_segment_bundle(data)?)
+    let header_res: Option<(u64, u64, u16)> = try {
+        Option.Some(verify_segment_bundle_any(data)?)
     } catch {
         StorageError.Truncated => Option.None
         StorageError.BadMagic => Option.None
@@ -63,7 +79,7 @@ pub fn MappedSegment.open_path(name: str, path: str, generation: u64) -> MappedS
         StorageError.Malformed => Option.None
         StorageError.LimitExceeded => Option.None
     }
-    let (header_doc_count, payload_len) = match header_res {
+    let (header_doc_count, payload_len, format_version) = match header_res {
         .Some(v) => v,
         .None => {
             let _ = close_map_quiet(move map)
@@ -73,10 +89,14 @@ pub fn MappedSegment.open_path(name: str, path: str, generation: u64) -> MappedS
 
     let payload_start = SEGMENT_HEADER_BYTES
     let payload_end = payload_start + payload_len
-    let r = std.bytes.Reader.new(data[payload_start..payload_end])
 
     let indexed = try {
-        build_mmap_index(data, payload_start, mut r, header_doc_count)?
+        if format_version == SEGMENT_FORMAT_VERSION_V2 {
+            build_mmap_index_v2(data, payload_start, payload_end, header_doc_count)?
+        } else {
+            let r = std.bytes.Reader.new(data[payload_start..payload_end])
+            build_mmap_index(data, payload_start, mut r, header_doc_count)?
+        }
     } catch {
         StorageError.Truncated => {
             let _ = close_map_quiet(move map)
@@ -112,6 +132,7 @@ pub fn MappedSegment.open_path(name: str, path: str, generation: u64) -> MappedS
         name: name.clone(),
         map: map,
         generation: generation,
+        format_version: format_version,
         schema_fields: indexed.schema_fields,
         doc_count: indexed.doc_count,
         docs_start: indexed.docs_start,
@@ -123,6 +144,8 @@ pub fn MappedSegment.open_path(name: str, path: str, generation: u64) -> MappedS
         term_blocks: indexed.term_blocks,
         trigram_offsets: indexed.trigram_offsets,
         tombstones: indexed.tombstones,
+        filter_bitmaps: indexed.filter_bitmaps,
+        filter_numeric: indexed.filter_numeric,
     }
 }
 
@@ -141,8 +164,16 @@ pub fn MappedSegment.stats(seg: MappedSegment) -> IndexStats {
 }
 
 pub fn MappedSegment.search(seg: MappedSegment, req: SearchRequest) -> SearchResult {
+    seg.search_filtered(req, .None)
+}
+
+pub fn MappedSegment.search_filtered(
+    seg: MappedSegment,
+    req: SearchRequest,
+    filter_opt: Option<FilterExpr>,
+) -> SearchResult {
     let norm_query = normalize_text(req.query)
-    if norm_query.is_empty() {
+    if norm_query.is_empty() && filter_opt.is_none() {
         return SearchResult { ids: [], total_candidates: 0, truncated: false }
     }
     let target_fields = if req.fields.is_empty() {
@@ -151,13 +182,45 @@ pub fn MappedSegment.search(seg: MappedSegment, req: SearchRequest) -> SearchRes
         req.fields.clone()
     }
     let data = seg.map.view_of()
+
+    if norm_query.is_empty() {
+        if filter_opt is .Some(expr) {
+            let filter_ids = mmap_evaluate_filter(seg, data, expr)
+            let active_filtered = difference_sorted(filter_ids, seg.tombstones)
+            let matches: Vec<str> = []
+            let total_matches: u64 = 0
+            let i: u64 = 0
+            while i < active_filtered.len() {
+                if mmap_find_doc_offset(seg, data, active_filtered[i]) is .Some(offset) {
+                    if mmap_doc_ext_id_if_active(data, offset) is .Some(ext_id) {
+                        total_matches += 1
+                        if total_matches > req.limit {
+                            return SearchResult { ids: [], total_candidates: total_matches, truncated: true }
+                        }
+                        matches.push(move ext_id)
+                    }
+                }
+                i += 1
+            }
+            return SearchResult { ids: matches, total_candidates: total_matches, truncated: false }
+        }
+        return SearchResult { ids: [], total_candidates: 0, truncated: false }
+    }
+
     let candidates = mmap_select_candidates(seg, data, norm_query, req.mode)
     let active_candidates = difference_sorted(candidates, seg.tombstones)
+    let filtered_candidates = match filter_opt {
+        .Some(expr) => {
+            let filter_ids = mmap_evaluate_filter(seg, data, expr)
+            intersect_sorted(active_candidates, filter_ids)
+        }
+        .None => active_candidates,
+    }
     let matches: Vec<str> = []
     let total_matches: u64 = 0
     let i: u64 = 0
-    while i < active_candidates.len() {
-        let doc_id = active_candidates[i]
+    while i < filtered_candidates.len() {
+        let doc_id = filtered_candidates[i]
         if mmap_find_doc_offset(seg, data, doc_id) is .Some(offset) {
             if mmap_doc_matches(seg, data, offset, target_fields, norm_query, req.mode) is .Some(ext_id) {
                 total_matches += 1
@@ -403,6 +466,8 @@ priv struct MmapIndexData {
     pub term_blocks: Vec<SparseTermBlock>,
     pub trigram_offsets: Map<str, SliceSpan>,
     pub tombstones: Vec<u64>,
+    pub filter_bitmaps: Map<str, MappedBitmapField>,
+    pub filter_numeric: Map<str, MappedNumericField>,
 }
 
 priv fn build_mmap_index(
@@ -580,7 +645,452 @@ priv fn build_mmap_index(
         term_blocks: term_blocks,
         trigram_offsets: trigram_offsets,
         tombstones: tombstones,
+        filter_bitmaps: Map.new(),
+        filter_numeric: Map.new(),
     }
+}
+
+priv fn build_mmap_index_v2(
+    data: [u8],
+    payload_start: u64,
+    payload_end: u64,
+    header_doc_count: u64,
+) -> MmapIndexData fails { StorageError } {
+    let dir_r = std.bytes.Reader.new(data[payload_start..payload_end])
+    let sec_count = (dir_r.u32_le() ?? fail StorageError.Malformed).to_u64()
+    if sec_count == 0 || sec_count > 64 {
+        fail StorageError.Malformed
+    }
+    let sections: Vec<SectionEntry> = Vec.with_capacity(sec_count)
+    let si: u64 = 0
+    while si < sec_count {
+        let sid = dir_r.u16_le() ?? fail StorageError.Truncated
+        let sflags = dir_r.u16_le() ?? fail StorageError.Truncated
+        let _res = dir_r.u32_le() ?? fail StorageError.Truncated
+        let soff = dir_r.u64_le() ?? fail StorageError.Truncated
+        let slen = dir_r.u64_le() ?? fail StorageError.Truncated
+        let scrc = dir_r.u32_le() ?? fail StorageError.Truncated
+        let scnt = dir_r.u32_le() ?? fail StorageError.Truncated
+        if soff < payload_start || soff > payload_end || slen > payload_end - soff {
+            fail StorageError.LengthMismatch
+        }
+        sections.push(SectionEntry {
+            section_id: sid,
+            flags: sflags,
+            offset: soff,
+            length: slen,
+            crc32c: scrc,
+            entry_count: scnt,
+        })
+        si += 1
+    }
+
+    let sec_schema = find_section_entry(sections.view_of(), SECTION_SCHEMA) ?? fail StorageError.Malformed
+    let sec_docs = find_section_entry(sections.view_of(), SECTION_DOCUMENTS) ?? fail StorageError.Malformed
+    let sec_terms = find_section_entry(sections.view_of(), SECTION_TERMS) ?? fail StorageError.Malformed
+    let sec_tris = find_section_entry(sections.view_of(), SECTION_TRIGRAMS) ?? fail StorageError.Malformed
+    let sec_tomb = find_section_entry(sections.view_of(), SECTION_TOMBSTONES) ?? fail StorageError.Malformed
+
+    // 1. Schema
+    let sr = std.bytes.Reader.new(data[sec_schema.offset..sec_schema.offset + sec_schema.length])
+    let schema_count = (sr.u32_le() ?? fail StorageError.Malformed).to_u64()
+    if schema_count > MAX_SEGMENT_FIELDS {
+        fail StorageError.LimitExceeded
+    }
+    let schema_fields: Vec<str> = Vec.with_capacity(schema_count)
+    let sfi: u64 = 0
+    while sfi < schema_count {
+        let flen = (sr.u16_le() ?? fail StorageError.Malformed).to_u64()
+        let fraw = sr.take(flen) ?? fail StorageError.Malformed
+        let fname = std.text.from_utf8_slice(fraw) catch {
+            std.Malformed { .. } => { fail StorageError.Malformed }
+        }
+        schema_fields.push(move fname)
+        sfi += 1
+    }
+
+    // 2. Documents (sparse blocks)
+    let dr = std.bytes.Reader.new(data[sec_docs.offset..sec_docs.offset + sec_docs.length])
+    let doc_count = (dr.u32_le() ?? fail StorageError.Malformed).to_u64()
+    if doc_count != header_doc_count || doc_count > MAX_SEGMENT_DOCS {
+        fail StorageError.Malformed
+    }
+    let docs_start = sec_docs.offset + dr.pos()
+    let doc_blocks: Vec<SparseDocBlock> = Vec.with_capacity((doc_count / DOC_BLOCK_STRIDE) + 1)
+    let prev_internal: u64 = 0
+    let cur_doc_block_id: u64 = 0
+    let cur_doc_block_off: u64 = 0
+    let cur_doc_block_cnt: u64 = 0
+    let di: u64 = 0
+    while di < doc_count {
+        let abs_offset = sec_docs.offset + dr.pos()
+        let internal_id = dr.u64_le() ?? fail StorageError.Malformed
+        if di > 0 && internal_id <= prev_internal {
+            fail StorageError.Malformed
+        }
+        prev_internal = internal_id
+        if cur_doc_block_cnt == 0 {
+            cur_doc_block_id = internal_id
+            cur_doc_block_off = abs_offset
+        }
+        cur_doc_block_cnt += 1
+        if cur_doc_block_cnt == DOC_BLOCK_STRIDE {
+            doc_blocks.push(SparseDocBlock {
+                first_id: cur_doc_block_id,
+                offset: cur_doc_block_off,
+                count: cur_doc_block_cnt,
+            })
+            cur_doc_block_cnt = 0
+        }
+        let ext_len = (dr.u16_le() ?? fail StorageError.Malformed).to_u64()
+        let _ = dr.skip(ext_len) ?? fail StorageError.Malformed
+        let del_byte = dr.u8() ?? fail StorageError.Malformed
+        if del_byte > 1 {
+            fail StorageError.Malformed
+        }
+        let fcount = (dr.u16_le() ?? fail StorageError.Malformed).to_u64()
+        if fcount > MAX_SEGMENT_FIELDS {
+            fail StorageError.LimitExceeded
+        }
+        let fi: u64 = 0
+        while fi < fcount {
+            let fidx = (dr.u16_le() ?? fail StorageError.Malformed).to_u64()
+            if fidx >= schema_fields.len() {
+                fail StorageError.Malformed
+            }
+            let vlen = (dr.u32_le() ?? fail StorageError.Malformed).to_u64()
+            let _ = dr.skip(vlen) ?? fail StorageError.Malformed
+            fi += 1
+        }
+        di += 1
+    }
+    if cur_doc_block_cnt > 0 {
+        doc_blocks.push(SparseDocBlock {
+            first_id: cur_doc_block_id,
+            offset: cur_doc_block_off,
+            count: cur_doc_block_cnt,
+        })
+    }
+    let docs_end = sec_docs.offset + sec_docs.length
+
+    // 3. Terms (sparse blocks)
+    let tr = std.bytes.Reader.new(data[sec_terms.offset..sec_terms.offset + sec_terms.length])
+    let term_count = (tr.u32_le() ?? fail StorageError.Malformed).to_u64()
+    if term_count > MAX_SEGMENT_TERMS {
+        fail StorageError.LimitExceeded
+    }
+    let terms_start = sec_terms.offset + tr.pos()
+    let term_blocks: Vec<SparseTermBlock> = Vec.with_capacity((term_count / TERM_BLOCK_STRIDE) + 1)
+    let cur_term_key = ""
+    let cur_term_off: u64 = 0
+    let cur_term_cnt: u64 = 0
+    let ti: u64 = 0
+    while ti < term_count {
+        let abs_offset = sec_terms.offset + tr.pos()
+        let tlen = (tr.u16_le() ?? fail StorageError.Malformed).to_u64()
+        let traw = tr.take(tlen) ?? fail StorageError.Malformed
+        if cur_term_cnt == 0 {
+            let term = std.text.from_utf8_slice(traw) catch {
+                std.Malformed { .. } => { fail StorageError.Malformed }
+            }
+            cur_term_key = move term
+            cur_term_off = abs_offset
+        } else if !is_valid_utf8_bytes(traw) {
+            fail StorageError.Malformed
+        }
+        let plen = (tr.u32_le() ?? fail StorageError.Malformed).to_u64()
+        let _ = tr.skip(plen) ?? fail StorageError.Malformed
+        cur_term_cnt += 1
+        if cur_term_cnt == TERM_BLOCK_STRIDE {
+            term_blocks.push(SparseTermBlock {
+                key: cur_term_key.clone(),
+                offset: cur_term_off,
+                count: cur_term_cnt,
+            })
+            cur_term_cnt = 0
+        }
+        ti += 1
+    }
+    if cur_term_cnt > 0 {
+        term_blocks.push(SparseTermBlock {
+            key: cur_term_key.clone(),
+            offset: cur_term_off,
+            count: cur_term_cnt,
+        })
+    }
+    let terms_end = sec_terms.offset + sec_terms.length
+
+    // 4. Trigrams
+    let gr = std.bytes.Reader.new(data[sec_tris.offset..sec_tris.offset + sec_tris.length])
+    let tri_count = (gr.u32_le() ?? fail StorageError.Malformed).to_u64()
+    if tri_count > MAX_SEGMENT_TERMS {
+        fail StorageError.LimitExceeded
+    }
+    let trigram_offsets: Map<str, SliceSpan> = Map.new()
+    let gi: u64 = 0
+    while gi < tri_count {
+        let glen = (gr.u16_le() ?? fail StorageError.Malformed).to_u64()
+        let graw = gr.take(glen) ?? fail StorageError.Malformed
+        let tri = std.text.from_utf8_slice(graw) catch {
+            std.Malformed { .. } => { fail StorageError.Malformed }
+        }
+        let plen = (gr.u32_le() ?? fail StorageError.Malformed).to_u64()
+        let p_abs = sec_tris.offset + gr.pos()
+        let _ = gr.skip(plen) ?? fail StorageError.Malformed
+        trigram_offsets.insert(move tri, SliceSpan { offset: p_abs, len: plen })
+        gi += 1
+    }
+
+    // 5. Tombstones
+    let tmr = std.bytes.Reader.new(data[sec_tomb.offset..sec_tomb.offset + sec_tomb.length])
+    let tomb_count = (tmr.u32_le() ?? fail StorageError.Malformed).to_u64()
+    let tombstones: Vec<u64> = []
+    if tomb_count > 0 {
+        let tlen = (tmr.u32_le() ?? fail StorageError.Malformed).to_u64()
+        let t_abs = sec_tomb.offset + tmr.pos()
+        let _ = tmr.skip(tlen) ?? fail StorageError.Malformed
+        tombstones = decode_postings(data[t_abs..t_abs + tlen], MAX_SEGMENT_DOCS) catch {
+            std.Malformed { .. } => { fail StorageError.Malformed }
+        }
+    }
+
+    // 6. Optional Filter Bitmaps (0x0007)
+    let filter_bitmaps: Map<str, MappedBitmapField> = Map.new()
+    if find_section_entry(sections.view_of(), SECTION_FILTER_BITMAPS) is .Some(sec_fbm) {
+        let fr = std.bytes.Reader.new(data[sec_fbm.offset..sec_fbm.offset + sec_fbm.length])
+        let fcount = (fr.u32_le() ?? fail StorageError.Malformed).to_u64()
+        if fcount > MAX_SEGMENT_FIELDS {
+            fail StorageError.LimitExceeded
+        }
+        let fi: u64 = 0
+        while fi < fcount {
+            let fnlen = (fr.u16_le() ?? fail StorageError.Malformed).to_u64()
+            let fnraw = fr.take(fnlen) ?? fail StorageError.Malformed
+            let fname = std.text.from_utf8_slice(fnraw) catch {
+                std.Malformed { .. } => { fail StorageError.Malformed }
+            }
+            let ftype_raw = fr.u8() ?? fail StorageError.Malformed
+            let ftype = FilterFieldType.from_u8(ftype_raw) ?? fail StorageError.Malformed
+            let pres_len = (fr.u32_le() ?? fail StorageError.Malformed).to_u64()
+            let pres_abs = sec_fbm.offset + fr.pos()
+            let _ = fr.skip(pres_len) ?? fail StorageError.Malformed
+
+            let vcount = (fr.u32_le() ?? fail StorageError.Malformed).to_u64()
+            let values: Map<str, SliceSpan> = Map.new()
+            let vi: u64 = 0
+            while vi < vcount {
+                let vlen = (fr.u16_le() ?? fail StorageError.Malformed).to_u64()
+                let vraw = fr.take(vlen) ?? fail StorageError.Malformed
+                let vkey = std.text.from_utf8_slice(vraw) catch {
+                    std.Malformed { .. } => { fail StorageError.Malformed }
+                }
+                let plen = (fr.u32_le() ?? fail StorageError.Malformed).to_u64()
+                let p_abs = sec_fbm.offset + fr.pos()
+                let _ = fr.skip(plen) ?? fail StorageError.Malformed
+                values.insert(move vkey, SliceSpan { offset: p_abs, len: plen })
+                vi += 1
+            }
+            filter_bitmaps.insert(move fname, MappedBitmapField {
+                ftype: ftype,
+                present_span: SliceSpan { offset: pres_abs, len: pres_len },
+                values: values,
+            })
+            fi += 1
+        }
+    }
+
+    // 7. Optional Numeric Index (0x0008) — zero heap entries, binary searched in mmap_ro
+    let filter_numeric: Map<str, MappedNumericField> = Map.new()
+    if find_section_entry(sections.view_of(), SECTION_NUMERIC_INDEX) is .Some(sec_num) {
+        let nr = std.bytes.Reader.new(data[sec_num.offset..sec_num.offset + sec_num.length])
+        let ncount = (nr.u32_le() ?? fail StorageError.Malformed).to_u64()
+        if ncount > MAX_SEGMENT_FIELDS {
+            fail StorageError.LimitExceeded
+        }
+        let ni: u64 = 0
+        while ni < ncount {
+            let fnlen = (nr.u16_le() ?? fail StorageError.Malformed).to_u64()
+            let fnraw = nr.take(fnlen) ?? fail StorageError.Malformed
+            let fname = std.text.from_utf8_slice(fnraw) catch {
+                std.Malformed { .. } => { fail StorageError.Malformed }
+            }
+            let ftype_raw = nr.u8() ?? fail StorageError.Malformed
+            let ftype = FilterFieldType.from_u8(ftype_raw) ?? fail StorageError.Malformed
+            let ecount = (nr.u32_le() ?? fail StorageError.Malformed).to_u64()
+            let data_off = sec_num.offset + nr.pos()
+            let _ = nr.skip(ecount * 16) ?? fail StorageError.Malformed
+            filter_numeric.insert(move fname, MappedNumericField {
+                ftype: ftype,
+                data_offset: data_off,
+                entry_count: ecount,
+            })
+            ni += 1
+        }
+    }
+
+    MmapIndexData {
+        schema_fields: schema_fields,
+        doc_count: doc_count,
+        docs_start: docs_start,
+        docs_end: docs_end,
+        doc_blocks: doc_blocks,
+        term_count: term_count,
+        terms_start: terms_start,
+        terms_end: terms_end,
+        term_blocks: term_blocks,
+        trigram_offsets: trigram_offsets,
+        tombstones: tombstones,
+        filter_bitmaps: filter_bitmaps,
+        filter_numeric: filter_numeric,
+    }
+}
+
+priv fn find_section_entry(entries: [SectionEntry], id: u16) -> Option<SectionEntry> {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].section_id == id {
+            return .Some(entries[i])
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn mmap_evaluate_filter(seg: MappedSegment, data: [u8], expr: FilterExpr) -> Vec<u64> {
+    match expr {
+        .Eq { field, value } => {
+            if seg.filter_bitmaps.get_view_str(field) is .Some(fbm) {
+                if fbm.values.get_view_str(value) is .Some(span) {
+                    return mmap_decode_posting(data, span)
+                }
+            }
+            []
+        }
+        .In { field, values } => {
+            let acc: Vec<u64> = []
+            if seg.filter_bitmaps.get_view_str(field) is .Some(fbm) {
+                let i: u64 = 0
+                while i < values.len() {
+                    if fbm.values.get_view_str(values[i]) is .Some(span) {
+                        acc = union_sorted(acc, mmap_decode_posting(data, span))
+                    }
+                    i += 1
+                }
+            }
+            acc
+        }
+        .Range { field, min_val, max_val } => {
+            mmap_filter_range(seg, data, field, min_val, max_val)
+        }
+        .IsNotNull { field } => {
+            if seg.filter_bitmaps.get_view_str(field) is .Some(fbm) {
+                return mmap_decode_posting(data, fbm.present_span)
+            }
+            []
+        }
+        .IsNull { field } => {
+            let all_ids = mmap_all_doc_ids(seg, data)
+            if seg.filter_bitmaps.get_view_str(field) is .Some(fbm) {
+                let present = mmap_decode_posting(data, fbm.present_span)
+                return difference_sorted(all_ids, present)
+            }
+            all_ids
+        }
+        .And { clauses } => {
+            if clauses.is_empty() {
+                return mmap_all_doc_ids(seg, data)
+            }
+            let acc = mmap_evaluate_filter(seg, data, clauses[0])
+            let i: u64 = 1
+            while i < clauses.len() && !acc.is_empty() {
+                let next = mmap_evaluate_filter(seg, data, clauses[i])
+                acc = intersect_sorted(acc, next)
+                i += 1
+            }
+            acc
+        }
+        .Or { clauses } => {
+            let acc: Vec<u64> = []
+            let i: u64 = 0
+            while i < clauses.len() {
+                let next = mmap_evaluate_filter(seg, data, clauses[i])
+                acc = union_sorted(acc, next)
+                i += 1
+            }
+            acc
+        }
+    }
+}
+
+priv fn mmap_read_numeric_entry(data: [u8], base: u64, idx: u64) -> (i64, u64) {
+    let off = base + idx * 16
+    let r = std.bytes.Reader.new(data[off..off + 16])
+    let val_u = r.u64_le() ?? 0
+    let doc_id = r.u64_le() ?? 0
+    (val_u.cast_signed(), doc_id)
+}
+
+priv fn mmap_filter_range(
+    seg: MappedSegment,
+    data: [u8],
+    field: str,
+    min_val: Option<i64>,
+    max_val: Option<i64>,
+) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let nf = match seg.filter_numeric.get_view_str(field) {
+        .Some(v) => v,
+        .None => { return out }
+    }
+    let n = nf.entry_count
+    if n == 0 {
+        return out
+    }
+    let start_idx: u64 = match min_val {
+        .Some(lo) => {
+            let l: u64 = 0
+            let h = n
+            while l < h {
+                let mid = l + (h - l) / 2
+                let (v, _) = mmap_read_numeric_entry(data, nf.data_offset, mid)
+                if v < lo {
+                    l = mid + 1
+                } else {
+                    h = mid
+                }
+            }
+            l
+        }
+        .None => 0,
+    }
+    let i = start_idx
+    while i < n {
+        let (v, did) = mmap_read_numeric_entry(data, nf.data_offset, i)
+        if max_val is .Some(hi) {
+            if v > hi {
+                break
+            }
+        }
+        out.push(did)
+        i += 1
+    }
+    out.sort()
+    out
+}
+
+priv fn mmap_doc_ext_id_if_active(data: [u8], offset: u64) -> Option<str> {
+    let r = std.bytes.Reader.new(data[offset..data.len()])
+    let _ = r.u64_le() ?? return .None
+    let ext_len = (r.u16_le() ?? return .None).to_u64()
+    let ext_raw = r.take(ext_len) ?? return .None
+    let del_byte = r.u8() ?? return .None
+    if del_byte != 0 {
+        return .None
+    }
+    let ext_id = std.text.from_utf8_slice(ext_raw) catch {
+        std.Malformed { .. } => { return .None }
+    }
+    .Some(ext_id)
 }
 
 priv fn mmap_find_doc_offset(seg: MappedSegment, data: [u8], doc_id: u64) -> Option<u64> {

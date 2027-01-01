@@ -1,8 +1,27 @@
 namespace fastsearch_engine
 
 pub const SEGMENT_FORMAT_VERSION: u16 = 1
+pub const SEGMENT_FORMAT_VERSION_V2: u16 = 2
 pub const SEGMENT_HEADER_BYTES: u64 = 24
 pub const SEGMENT_TRAILER_BYTES: u64 = 4
+pub const SECTION_ENTRY_BYTES: u64 = 32
+pub const SECTION_SCHEMA: u16 = 1
+pub const SECTION_DOCUMENTS: u16 = 2
+pub const SECTION_TERMS: u16 = 3
+pub const SECTION_TRIGRAMS: u16 = 4
+pub const SECTION_TOMBSTONES: u16 = 5
+pub const SECTION_FILTER_BITMAPS: u16 = 7
+pub const SECTION_NUMERIC_INDEX: u16 = 8
+
+@derive(Copy, Eq)
+pub struct SectionEntry {
+    pub section_id: u16,
+    pub flags: u16,
+    pub offset: u64,
+    pub length: u64,
+    pub crc32c: u32,
+    pub entry_count: u32,
+}
 pub const MAX_SEGMENT_DOCS: u64 = 10000000
 pub const MAX_SEGMENT_FIELDS: u64 = 256
 pub const MAX_SEGMENT_TERMS: u64 = 50000000
@@ -109,6 +128,14 @@ pub fn encode_segment_bundle(index: SearchIndex) -> Vec<u8> fails { std.Malforme
 }
 
 pub fn verify_segment_bundle(data: [u8]) -> (u64, u64) fails { StorageError } {
+    let (doc_count, payload_len, version) = verify_segment_bundle_any(data)?
+    if version != SEGMENT_FORMAT_VERSION {
+        fail StorageError.UnsupportedVersion
+    }
+    (doc_count, payload_len)
+}
+
+pub fn verify_segment_bundle_any(data: [u8]) -> (u64, u64, u16) fails { StorageError } {
     if data.len() < SEGMENT_HEADER_BYTES + SEGMENT_TRAILER_BYTES {
         fail StorageError.Truncated
     }
@@ -118,7 +145,7 @@ pub fn verify_segment_bundle(data: [u8]) -> (u64, u64) fails { StorageError } {
     let r = std.bytes.Reader.new(data)
     let _ = r.skip(4) ?? fail StorageError.Truncated
     let version = r.u16_le() ?? fail StorageError.Truncated
-    if version != SEGMENT_FORMAT_VERSION {
+    if version != SEGMENT_FORMAT_VERSION && version != SEGMENT_FORMAT_VERSION_V2 {
         fail StorageError.UnsupportedVersion
     }
     let _flags = r.u16_le() ?? fail StorageError.Truncated
@@ -141,7 +168,80 @@ pub fn verify_segment_bundle(data: [u8]) -> (u64, u64) fails { StorageError } {
     if actual_crc != expected_crc {
         fail StorageError.ChecksumMismatch
     }
-    (doc_count, payload_len)
+    (doc_count, payload_len, version)
+}
+
+pub fn encode_filter_bitmaps_section(fi: FilterIndex) -> Vec<u8> fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let field_keys = sorted_keys(fi.field_types.keys_view())
+    out.push_u32_le(field_keys.len().to_u32())
+    let i: u64 = 0
+    while i < field_keys.len() {
+        let fk = field_keys[i]
+        let ftype = fi.field_types.lookup(fk) ?? FilterFieldType.String
+        push_str_u16(mut out, fk)?
+        out.push_byte(FilterFieldType.to_u8(ftype))
+
+        let pres_enc = std.bytes.Bytes.new()
+        if fi.present.get_view_str(fk) is .Some(pres_ids) {
+            encode_postings(pres_ids.view_of(), mut pres_enc)?
+        } else {
+            encode_postings([], mut pres_enc)?
+        }
+        out.push_u32_le(pres_enc.len().to_u32())
+        out.push_bytes(pres_enc.view_of())
+
+        if fi.exact.get_view_str(fk) is .Some(val_map) {
+            let vkeys = sorted_keys(val_map.keys_view())
+            out.push_u32_le(vkeys.len().to_u32())
+            let vi: u64 = 0
+            while vi < vkeys.len() {
+                let vk = vkeys[vi]
+                push_str_u16(mut out, vk)?
+                let penc = std.bytes.Bytes.new()
+                if val_map.get_view_str(vk) is .Some(plist) {
+                    encode_postings(plist.view_of(), mut penc)?
+                } else {
+                    encode_postings([], mut penc)?
+                }
+                out.push_u32_le(penc.len().to_u32())
+                out.push_bytes(penc.view_of())
+                vi += 1
+            }
+        } else {
+            out.push_u32_le(0)
+        }
+        i += 1
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn encode_numeric_index_section(fi: FilterIndex) -> Vec<u8> fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let num_keys = sorted_keys(fi.numeric.keys_view())
+    out.push_u32_le(num_keys.len().to_u32())
+    let i: u64 = 0
+    while i < num_keys.len() {
+        let fk = num_keys[i]
+        let ftype = fi.field_types.lookup(fk) ?? FilterFieldType.Integer
+        push_str_u16(mut out, fk)?
+        out.push_byte(FilterFieldType.to_u8(ftype))
+        if fi.numeric.get_view_str(fk) is .Some(entries) {
+            let view_slice = entries.view_of()
+            out.push_u32_le(view_slice.len().to_u32())
+            let ei: u64 = 0
+            while ei < view_slice.len() {
+                let e = view_slice[ei]
+                out.push_u64_le(e.value.cast_unsigned())
+                out.push_u64_le(e.doc_id)
+                ei += 1
+            }
+        } else {
+            out.push_u32_le(0)
+        }
+        i += 1
+    }
+    std.bytes.Bytes.into_vec(move out)
 }
 
 pub fn decode_segment_bundle(name: str, data: [u8]) -> SearchIndex fails { StorageError } {

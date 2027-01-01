@@ -171,7 +171,7 @@ final class FakeEngine implements EngineInterface
      * @param  array<int, array{id: string, fields: array<string, string>}>  $documents
      * @return array<string, mixed>
      */
-    public function indexBatch(string $index, array $documents): array
+    public function indexBatch(string $index, array $documents, array $filterSchema = []): array
     {
         if ($this->throwUnavailable) {
             throw new EngineUnavailableException('Fake engine unavailable.');

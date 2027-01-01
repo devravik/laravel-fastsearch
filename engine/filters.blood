@@ -76,6 +76,103 @@ pub fn BitSet.to_sorted_ids(bs: BitSet) -> Vec<u64> {
     out
 }
 
+@derive(Copy, Eq, Show)
+pub enum FilterFieldType {
+    String,
+    Integer,
+    Float,
+    Boolean,
+    Datetime,
+}
+
+pub fn FilterFieldType.to_u8(t: FilterFieldType) -> u8 {
+    match t {
+        .String => 0,
+        .Integer => 1,
+        .Float => 2,
+        .Boolean => 3,
+        .Datetime => 4,
+    }
+}
+
+pub fn FilterFieldType.from_u8(v: u8) -> Option<FilterFieldType> {
+    match v {
+        0 => .Some(.String),
+        1 => .Some(.Integer),
+        2 => .Some(.Float),
+        3 => .Some(.Boolean),
+        4 => .Some(.Datetime),
+        _ => .None,
+    }
+}
+
+pub fn FilterFieldType.from_str(s: str) -> Option<FilterFieldType> {
+    match s {
+        "string" => .Some(.String),
+        "integer" => .Some(.Integer),
+        "float" => .Some(.Float),
+        "boolean" => .Some(.Boolean),
+        "datetime" => .Some(.Datetime),
+        _ => .None,
+    }
+}
+
+pub fn FilterFieldType.is_numeric(t: FilterFieldType) -> bool {
+    match t {
+        .Integer => true,
+        .Float => true,
+        .Datetime => true,
+        .String => false,
+        .Boolean => false,
+    }
+}
+
+pub enum FilterVal {
+    Null,
+    Str { val: str },
+    Int { val: i64 },
+    Float { val: f64 },
+    Bool { val: bool },
+    Datetime { val: i64 },
+}
+
+pub fn FilterVal.duplicate(v: FilterVal) -> FilterVal {
+    match v {
+        .Null => .Null,
+        .Str { val } => .Str { val: val.clone() },
+        .Int { val } => .Int { val: val },
+        .Float { val } => .Float { val: val },
+        .Bool { val } => .Bool { val: val },
+        .Datetime { val } => .Datetime { val: val },
+    }
+}
+
+/// Maps any finite IEEE-754 f64 monotonically to a signed i64 for exact
+/// order-preserving range queries. Rejects NaN and +/-Infinity.
+pub fn encode_f64_order_key(x: f64) -> Option<i64> {
+    let bits = std.f64.to_bits(x)
+    if (bits & 0x7FF0000000000000) == 0x7FF0000000000000 {
+        return .None
+    }
+    let norm_bits = if bits == 0x8000000000000000 { 0u64 } else { bits }
+    let ordered_u64 = if (norm_bits & 0x8000000000000000) != 0 {
+        norm_bits ^ 0x7FFFFFFFFFFFFFFF
+    } else {
+        norm_bits
+    }
+    .Some(ordered_u64.cast_signed())
+}
+
+pub enum FilterExpr {
+    Eq { field: str, value: str },
+    In { field: str, values: Vec<str> },
+    Range { field: str, min_val: Option<i64>, max_val: Option<i64> },
+    IsNull { field: str },
+    IsNotNull { field: str },
+    And { clauses: Vec<FilterExpr> },
+    Or { clauses: Vec<FilterExpr> },
+}
+
 @derive(Copy, Eq)
 pub struct NumericEntry {
     pub value: i64,
@@ -83,18 +180,27 @@ pub struct NumericEntry {
 }
 
 pub struct FilterIndex {
+    pub field_types: Map<str, FilterFieldType>,
+    pub present: Map<str, Vec<u64>>,
     pub exact: Map<str, Map<str, Vec<u64>>>,
     pub numeric: Map<str, Vec<NumericEntry>>,
 }
 
 pub fn FilterIndex.new() -> FilterIndex {
     FilterIndex {
+        field_types: Map.new(),
+        present: Map.new(),
         exact: Map.new(),
         numeric: Map.new(),
     }
 }
 
+pub fn FilterIndex.declare_field(mut fi: FilterIndex, field: str, ftype: FilterFieldType) {
+    fi.field_types.insert(field.clone(), ftype)
+}
+
 pub fn FilterIndex.add_exact(mut fi: FilterIndex, field: str, value: str, doc_id: u64) {
+    add_present_id(mut fi.present, field, doc_id)
     let inner = match fi.exact.remove(field) {
         .Some(m) => m,
         .None => Map.new(),
@@ -104,12 +210,65 @@ pub fn FilterIndex.add_exact(mut fi: FilterIndex, field: str, value: str, doc_id
 }
 
 pub fn FilterIndex.add_numeric(mut fi: FilterIndex, field: str, value: i64, doc_id: u64) {
+    add_present_id(mut fi.present, field, doc_id)
     let entries = match fi.numeric.remove(field) {
         .Some(e) => e,
         .None => [],
     }
     entries.push(NumericEntry { value: value, doc_id: doc_id })
     fi.numeric.insert(field.clone(), move entries)
+}
+
+pub fn FilterIndex.add_value(mut fi: FilterIndex, field: str, ftype: FilterFieldType, val: FilterVal, doc_id: u64) {
+    fi.declare_field(field, ftype)
+    match val {
+        .Null => {}
+        .Str { val: s } => {
+            fi.add_exact(field, s, doc_id)
+        }
+        .Bool { val: b } => {
+            fi.add_exact(field, if b { "true" } else { "false" }, doc_id)
+        }
+        .Int { val: n } => {
+            fi.add_exact(field, "${n}", doc_id)
+            fi.add_numeric(field, n, doc_id)
+        }
+        .Datetime { val: ts } => {
+            fi.add_exact(field, "${ts}", doc_id)
+            fi.add_numeric(field, ts, doc_id)
+        }
+        .Float { val: f } => {
+            if encode_f64_order_key(f) is .Some(key) {
+                fi.add_exact(field, "${key}", doc_id)
+                fi.add_numeric(field, key, doc_id)
+            }
+        }
+    }
+}
+
+pub fn FilterIndex.finalize_sorted(mut fi: FilterIndex) {
+    let keys = fi.numeric.keys()
+    let i: u64 = 0
+    while i < keys.len() {
+        let k = keys[i]
+        if fi.numeric.remove(k) is .Some(entries) {
+            entries.sort_by { a, b =>
+                if a.value < b.value {
+                    Ordering.Less
+                } else if a.value > b.value {
+                    Ordering.Greater
+                } else if a.doc_id < b.doc_id {
+                    Ordering.Less
+                } else if a.doc_id > b.doc_id {
+                    Ordering.Greater
+                } else {
+                    Ordering.Equal
+                }
+            }
+            fi.numeric.insert(k.clone(), move entries)
+        }
+        i += 1
+    }
 }
 
 pub fn FilterIndex.filter_eq(fi: FilterIndex, field: str, value: str) -> Vec<u64> {
@@ -164,11 +323,89 @@ pub fn FilterIndex.filter_range(
     out
 }
 
+pub fn FilterIndex.filter_is_not_null(fi: FilterIndex, field: str) -> Vec<u64> {
+    if fi.present.get_view_str(field) is .Some(ids) {
+        return ids.view_of().to_vec()
+    }
+    []
+}
+
+pub fn FilterIndex.filter_is_null(fi: FilterIndex, field: str, all_active_ids: [u64]) -> Vec<u64> {
+    let present = fi.filter_is_not_null(field)
+    difference_sorted(all_active_ids, present)
+}
+
+pub fn FilterIndex.evaluate(fi: FilterIndex, expr: FilterExpr, all_active_ids: [u64]) -> Vec<u64> {
+    match expr {
+        .Eq { field, value } => fi.filter_eq(field, value),
+        .In { field, values } => fi.filter_in(field, values),
+        .Range { field, min_val, max_val } => fi.filter_range(field, min_val, max_val),
+        .IsNotNull { field } => fi.filter_is_not_null(field),
+        .IsNull { field } => fi.filter_is_null(field, all_active_ids),
+        .And { clauses } => {
+            if clauses.is_empty() {
+                return all_active_ids.to_vec()
+            }
+            let acc = fi.evaluate(clauses[0], all_active_ids)
+            let i: u64 = 1
+            while i < clauses.len() && !acc.is_empty() {
+                let next = fi.evaluate(clauses[i], all_active_ids)
+                acc = intersect_sorted(acc, next)
+                i += 1
+            }
+            acc
+        }
+        .Or { clauses } => {
+            let acc: Vec<u64> = []
+            let i: u64 = 0
+            while i < clauses.len() {
+                let next = fi.evaluate(clauses[i], all_active_ids)
+                acc = union_sorted(acc, next)
+                i += 1
+            }
+            acc
+        }
+    }
+}
+
+priv fn add_present_id(mut present: Map<str, Vec<u64>>, field: str, doc_id: u64) {
+    match present.index_of_str_opt(field) {
+        .Some(idx) => {
+            let existing = present.values_view()[idx]
+            let n = existing.len()
+            if n == 0 || existing[n - 1] != doc_id {
+                if n == 0 || doc_id > existing[n - 1] {
+                    present.push_at(idx, doc_id)
+                } else {
+                    if present.remove(field) is .Some(list) {
+                        posting_insert(mut list, doc_id)
+                        present.insert(field.clone(), move list)
+                    }
+                }
+            }
+        }
+        .None => {
+            let created: Vec<u64> = [doc_id]
+            present.insert(field.clone(), move created)
+        }
+    }
+}
+
 priv fn add_posting_filter(mut map: Map<str, Vec<u64>>, key: str, doc_id: u64) {
-    match map.remove(key) {
-        .Some(list) => {
-            posting_insert(mut list, doc_id)
-            map.insert(key.clone(), move list)
+    match map.index_of_str_opt(key) {
+        .Some(idx) => {
+            let existing = map.values_view()[idx]
+            let n = existing.len()
+            if n == 0 || existing[n - 1] != doc_id {
+                if n == 0 || doc_id > existing[n - 1] {
+                    map.push_at(idx, doc_id)
+                } else {
+                    if map.remove(key) is .Some(list) {
+                        posting_insert(mut list, doc_id)
+                        map.insert(key.clone(), move list)
+                    }
+                }
+            }
         }
         .None => {
             let created: Vec<u64> = [doc_id]

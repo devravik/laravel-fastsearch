@@ -4,11 +4,12 @@ declare(strict_types=1);
 
 namespace DevRavik\FastSearch\Indexing;
 
+use DateTimeInterface;
 use Illuminate\Database\Eloquent\Model;
 
 /**
- * Maps an Eloquent model strictly to its configured searchable columns.
- * Non-searchable columns are never sent to the native engine.
+ * Maps an Eloquent model strictly to its configured searchable and filterable
+ * columns. Unconfigured columns are never sent to the native engine.
  */
 final readonly class DocumentMapper
 {
@@ -17,7 +18,7 @@ final readonly class DocumentMapper
     ) {}
 
     /**
-     * @return array{id: string, fields: array<string, string>}
+     * @return array{id: string, fields: array<string, string>, filters?: array<string, int|float|bool|string|null>}
      */
     public function map(Model $model): array
     {
@@ -40,11 +41,29 @@ final readonly class DocumentMapper
         }
 
         $key = $model->getKey();
-
-        return [
+        $doc = [
             'id' => is_scalar($key) ? (string) $key : '',
             'fields' => $fields,
         ];
+
+        $filterableTypes = $config['filterable_types'];
+        if ($filterableTypes !== []) {
+            $filters = [];
+            foreach ($filterableTypes as $column => $type) {
+                $filters[$column] = $this->coerceFilterValue($model->getAttribute($column), $type);
+            }
+            $doc['filters'] = $filters;
+        }
+
+        return $doc;
+    }
+
+    /**
+     * @return array<string, string>
+     */
+    public function filterSchema(Model $model): array
+    {
+        return $this->registry->configurationFor($model)['filterable_types'];
     }
 
     /**
@@ -53,8 +72,42 @@ final readonly class DocumentMapper
     public function selectableColumns(Model $model): array
     {
         $config = $this->registry->configurationFor($model);
-        $columns = array_merge([$model->getKeyName()], $config['searchable']);
+        $columns = array_merge([$model->getKeyName()], $config['searchable'], $config['filterable']);
 
         return array_values(array_unique($columns));
+    }
+
+    private function coerceFilterValue(mixed $value, string $type): int|float|bool|string|null
+    {
+        if ($value === null) {
+            return null;
+        }
+
+        return match ($type) {
+            'integer' => is_numeric($value) || is_bool($value) ? (int) $value : null,
+            'float' => is_numeric($value) ? (float) $value : null,
+            'boolean' => (bool) $value,
+            'datetime' => $this->coerceDatetime($value),
+            default => is_scalar($value) || (is_object($value) && method_exists($value, '__toString'))
+                ? (string) $value
+                : null,
+        };
+    }
+
+    private function coerceDatetime(mixed $value): ?int
+    {
+        if ($value instanceof DateTimeInterface) {
+            return $value->getTimestamp();
+        }
+        if (is_int($value)) {
+            return $value;
+        }
+        if (is_string($value) && $value !== '') {
+            $ts = strtotime($value);
+
+            return $ts !== false ? $ts : null;
+        }
+
+        return null;
     }
 }

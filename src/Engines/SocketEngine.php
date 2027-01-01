@@ -81,13 +81,17 @@ final readonly class SocketEngine implements EngineInterface
     ): array {
         ProtocolFrame::validateIndexName($index);
 
-        $response = $this->request('search', $index, [
+        $payload = [
             'query' => $query,
             'mode' => $mode,
             'fields' => array_values($fields),
             'limit' => max(1, $limit),
-            'filters' => $filters,
-        ]);
+        ];
+        if ($filters !== []) {
+            $payload['filter'] = $filters;
+        }
+
+        $response = $this->request('search', $index, $payload);
 
         $data = $this->extractData($response);
 
@@ -130,16 +134,22 @@ final readonly class SocketEngine implements EngineInterface
     }
 
     /**
-     * @param  array<int, array{id: string, fields: array<string, string>}>  $documents
+     * @param  array<int, array{id: string, fields: array<string, string>, filters?: array<string, int|float|bool|string|null>}>  $documents
+     * @param  array<string, string>  $filterSchema
      * @return array<string, mixed>
      */
-    public function indexBatch(string $index, array $documents): array
+    public function indexBatch(string $index, array $documents, array $filterSchema = []): array
     {
         ProtocolFrame::validateIndexName($index);
 
-        return $this->extractData($this->request('index_batch', $index, [
+        $payload = [
             'documents' => array_values($documents),
-        ]));
+        ];
+        if ($filterSchema !== []) {
+            $payload['filter_schema'] = $filterSchema;
+        }
+
+        return $this->extractData($this->request('index_batch', $index, $payload));
     }
 
     /**

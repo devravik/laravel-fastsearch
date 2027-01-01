@@ -38,10 +38,11 @@ interface EngineInterface
     ): array;
 
     /**
-     * @param  array<int, array{id: string, fields: array<string, string>}>  $documents
+     * @param  array<int, array{id: string, fields: array<string, string>, filters?: array<string, int|float|bool|string|null>}>  $documents
+     * @param  array<string, string>  $filterSchema
      * @return array<string, mixed>
      */
-    public function indexBatch(string $index, array $documents): array;
+    public function indexBatch(string $index, array $documents, array $filterSchema = []): array;
 
     /**
      * @param  array<int, string>  $ids

@@ -14,7 +14,7 @@ test "streaming FSR1 empty run round-trips and verifies" {
         let path = "/idx/.tmp/t.build-1/run-1.fsr"
         let buf = RunBuffer.new(["name", "description"], 8192)
         let bytes = flush_run_buffer(path, mut buf, 1)?
-        assert bytes == RUN_HEADER_BYTES + 35 + RUN_TRAILER_BYTES
+        assert bytes == RUN_HEADER_BYTES + 37 + RUN_TRAILER_BYTES
 
         let hdr = verify_run_file(path)?
         assert hdr.run_seq == 1
@@ -498,5 +498,132 @@ test "streaming builder enforces max_temp_bytes and preserves existing segment o
         assert !(std.sys.Fs.exists("/idx/.tmp/products.build-b2")?)
         let preserved = std.sys.Fs.read(existing_path)?
         assert preserved == b"PREVIOUS_VALID_SEGMENT".to_vec()
+    }
+}
+
+@tag("native")
+test "streaming FSS2 persistent filters round-trip across multi-run merge and reopen" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = "/tmp/fastsearch-fs054-test"
+        let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.make_dir_all(dir)?
+
+        let cfg = StreamingConfig {
+            memory_budget_bytes: 16384,
+            merge_fan_in: 4,
+            max_temp_bytes: 0,
+        }
+        let sb = StreamingBuilder.new("products", dir, "f1", ["name"], cfg)?
+        sb.declare_filter_field("category_id", .Integer)?
+        sb.declare_filter_field("status", .String)?
+        sb.declare_filter_field("price", .Float)?
+        sb.declare_filter_field("is_active", .Boolean)?
+        sb.declare_filter_field("created_at", .Datetime)?
+
+        let f1: Map<str, str> = Map.new()
+        f1.insert("name", "Apple iPhone 16 Pro")
+        let flt1: Map<str, FilterVal> = Map.new()
+        flt1.insert("category_id", .Int { val: 10 })
+        flt1.insert("status", .Str { val: "active" })
+        flt1.insert("price", .Float { val: 999.50 })
+        flt1.insert("is_active", .Bool { val: true })
+        flt1.insert("created_at", .Datetime { val: 1700000100 })
+        sb.upsert_with_filters("101", f1, flt1)?
+
+        let f2: Map<str, str> = Map.new()
+        f2.insert("name", "Apple iPhone 15")
+        let flt2: Map<str, FilterVal> = Map.new()
+        flt2.insert("category_id", .Int { val: 20 })
+        flt2.insert("status", .Str { val: "archived" })
+        flt2.insert("price", .Float { val: -10.25 })
+        flt2.insert("is_active", .Bool { val: false })
+        flt2.insert("created_at", .Null)
+        sb.upsert_with_filters("102", f2, flt2)?
+
+        let f3: Map<str, str> = Map.new()
+        f3.insert("name", "Apple iPhone 16e")
+        let flt3: Map<str, FilterVal> = Map.new()
+        flt3.insert("category_id", .Int { val: 10 })
+        flt3.insert("status", .Str { val: "active" })
+        flt3.insert("price", .Float { val: 599.00 })
+        flt3.insert("is_active", .Bool { val: true })
+        flt3.insert("created_at", .Datetime { val: 1700000200 })
+        sb.upsert_with_filters("103", f3, flt3)?
+
+        // Update 102 to category 30 and delete 103
+        let f2u: Map<str, str> = Map.new()
+        f2u.insert("name", "Apple iPhone 15 Refurbished")
+        let flt2u: Map<str, FilterVal> = Map.new()
+        flt2u.insert("category_id", .Int { val: 30 })
+        flt2u.insert("status", .Str { val: "active" })
+        flt2u.insert("price", .Float { val: 450.00 })
+        flt2u.insert("is_active", .Bool { val: true })
+        flt2u.insert("created_at", .Null)
+        sb.upsert_with_filters("102", f2u, flt2u)?
+        sb.delete("103")?
+
+        let seg_path = std.path.join(dir, "products.gen-1.fss")
+        let stats = sb.finalize(seg_path)?
+        assert stats.final_active_docs == 2
+
+        let seg = MappedSegment.open_path("products", seg_path, 1)?
+        assert seg.format_version == SEGMENT_FORMAT_VERSION_V2
+
+        // 1. Equality + Boolean
+        let r_eq = seg.search_filtered(
+            SearchRequest { query: "iphone", mode: .Contains, fields: ["name"], limit: 10 },
+            .Some(.Eq { field: "category_id", value: "10" }),
+        )
+        assert r_eq.ids.len() == 1
+        assert r_eq.ids[0] == "101"
+
+        // 2. IN filter
+        let r_in = seg.search_filtered(
+            SearchRequest { query: "iphone", mode: .Contains, fields: ["name"], limit: 10 },
+            .Some(.In { field: "category_id", values: ["10", "30"] }),
+        )
+        assert r_in.ids.len() == 2
+
+        // 3. Float numeric range
+        let min_f = encode_f64_order_key(400.0) ?? 0
+        let max_f = encode_f64_order_key(500.0) ?? 0
+        let r_rng = seg.search_filtered(
+            SearchRequest { query: "iphone", mode: .Contains, fields: ["name"], limit: 10 },
+            .Some(.Range { field: "price", min_val: .Some(min_f), max_val: .Some(max_f) }),
+        )
+        assert r_rng.ids.len() == 1
+        assert r_rng.ids[0] == "102"
+
+        // 4. Null & NotNull checks
+        let r_null = seg.search_filtered(
+            SearchRequest { query: "", mode: .Contains, fields: ["name"], limit: 10 },
+            .Some(.IsNull { field: "created_at" }),
+        )
+        assert r_null.ids.len() == 1
+        assert r_null.ids[0] == "102"
+
+        let r_not_null = seg.search_filtered(
+            SearchRequest { query: "", mode: .Contains, fields: ["name"], limit: 10 },
+            .Some(.IsNotNull { field: "created_at" }),
+        )
+        assert r_not_null.ids.len() == 1
+        assert r_not_null.ids[0] == "101"
+
+        // 5. AND / OR combination
+        let r_and = seg.search_filtered(
+            SearchRequest { query: "iphone", mode: .Contains, fields: ["name"], limit: 10 },
+            .Some(.And { clauses: [
+                .Eq { field: "is_active", value: "true" },
+                .Or { clauses: [
+                    .Eq { field: "category_id", value: "30" },
+                    .Eq { field: "category_id", value: "99" },
+                ] },
+            ] }),
+        )
+        assert r_and.ids.len() == 1
+        assert r_and.ids[0] == "102"
+
+        let _ = MappedSegment.close(move seg)
+        let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
     }
 }

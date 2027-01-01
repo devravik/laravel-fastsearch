@@ -191,6 +191,76 @@ final class NativeDaemonTest extends TestCase
         $this->sendShutdown();
     }
 
+    public function test_persists_typed_filters_and_evaluates_and_or_ranges_and_nulls(): void
+    {
+        $engine = new SocketEngine(new SocketConnection($this->socketPath, 5000));
+
+        $filterSchema = [
+            'category_id' => 'integer',
+            'status' => 'string',
+            'price' => 'float',
+            'is_active' => 'boolean',
+            'created_at' => 'datetime',
+        ];
+
+        $engine->indexBatch('filtered_products', [
+            [
+                'id' => '1',
+                'fields' => ['name' => 'Apple iPhone 16 Pro'],
+                'filters' => ['category_id' => 10, 'status' => 'active', 'price' => 999.50, 'is_active' => true, 'created_at' => 1700000100],
+            ],
+            [
+                'id' => '2',
+                'fields' => ['name' => 'Apple iPhone 15'],
+                'filters' => ['category_id' => 20, 'status' => 'archived', 'price' => -5.25, 'is_active' => false, 'created_at' => null],
+            ],
+            [
+                'id' => '3',
+                'fields' => ['name' => 'Apple iPhone 16e'],
+                'filters' => ['category_id' => 10, 'status' => 'active', 'price' => 599.00, 'is_active' => true, 'created_at' => 1700000200],
+            ],
+        ], $filterSchema);
+        $engine->commit('filtered_products');
+
+        $eq = $engine->search('filtered_products', 'iphone', 'contains', ['name'], 10, [
+            'field' => 'category_id',
+            'op' => 'eq',
+            'value' => 10,
+        ]);
+        $this->assertSame(['1', '3'], $eq['ids']);
+
+        $range = $engine->search('filtered_products', 'iphone', 'contains', ['name'], 10, [
+            'field' => 'price',
+            'op' => 'range',
+            'min' => 500.0,
+            'max' => 700.0,
+        ]);
+        $this->assertSame(['3'], $range['ids']);
+
+        $andOr = $engine->search('filtered_products', 'iphone', 'contains', ['name'], 10, [
+            'op' => 'and',
+            'clauses' => [
+                ['field' => 'is_active', 'op' => 'eq', 'value' => true],
+                [
+                    'op' => 'or',
+                    'clauses' => [
+                        ['field' => 'status', 'op' => 'eq', 'value' => 'archived'],
+                        ['field' => 'created_at', 'op' => 'range', 'min' => 1700000150, 'max' => null],
+                    ],
+                ],
+            ],
+        ]);
+        $this->assertSame(['3'], $andOr['ids']);
+
+        $nulls = $engine->search('filtered_products', '', 'contains', ['name'], 10, [
+            'field' => 'created_at',
+            'op' => 'is_null',
+        ]);
+        $this->assertSame(['2'], $nulls['ids']);
+
+        $this->sendShutdown();
+    }
+
     private function startDaemon(string $binary): void
     {
         if (file_exists($this->socketPath)) {

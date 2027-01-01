@@ -163,8 +163,8 @@
 
 > Expanded after `M13` and `M14` per [ADR-006](../decisions/ADR-006-native-first-search-and-scout.md). Stored fields and filter metadata require an explicitly versioned, backward-compatible index-format strategy or a documented reindexing process. Also includes `FS-058` fuzzy integration test expansion from `M07`.
 
-- `FS-054` - Native bitmap filtering integration (`P0`)
-- `FS-055` - Native numeric filtering (`P0`)
+- `FS-054` - Native bitmap filtering integration (DONE: `FILTER_BITMAPS` section `0x0007` in `FSS1` v2, `String`/`Boolean`/`Null`/`IsNotNull`/`Eq`/`In`/`And`/`Or`, `streaming_tests.blood` & `NativeDaemonTest`)
+- `FS-055` - Native numeric filtering (DONE: `NUMERIC_INDEX` section `0x0008` in `FSS1` v2, `Integer`/`Float` monotonic order keys/`Datetime`, O(log N) binary search in `mmap_ro`, `ModelRegistry` + `DocumentMapper` typed filter extraction)
 - `FS-056` - Hybrid query planner (`P0`)
 - `FS-057` - Expose native relevance ranking (`P0`)
 - `FS-058` - Expand fuzzy integration tests (`P1`, carried from `M07`)

@@ -156,6 +156,7 @@ jobs:
       - name: Attach assets to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
             release-assets/fastsearchd-linux-x86_64
             release-assets/fastsearchd-linux-aarch64

@@ -18,7 +18,7 @@ final readonly class DocumentMapper
     ) {}
 
     /**
-     * @return array{id: string, fields: array<string, string>, filters?: array<string, int|float|bool|string|null>}
+     * @return array{id: string, fields: array<string, string>, filters?: array<string, int|float|bool|string|null>, stored?: array<string, mixed>}
      */
     public function map(Model $model): array
     {
@@ -55,6 +55,16 @@ final readonly class DocumentMapper
             $doc['filters'] = $filters;
         }
 
+        $storedColumns = $config['stored'];
+        if ($storedColumns !== []) {
+            $stored = [];
+            foreach ($storedColumns as $column) {
+                $val = $model->getAttribute($column);
+                $stored[$column] = $val instanceof DateTimeInterface ? $val->format(DateTimeInterface::ATOM) : $val;
+            }
+            $doc['stored'] = $stored;
+        }
+
         return $doc;
     }
 
@@ -72,7 +82,7 @@ final readonly class DocumentMapper
     public function selectableColumns(Model $model): array
     {
         $config = $this->registry->configurationFor($model);
-        $columns = array_merge([$model->getKeyName()], $config['searchable'], $config['filterable']);
+        $columns = array_merge([$model->getKeyName()], $config['searchable'], $config['filterable'], $config['stored']);
 
         return array_values(array_unique($columns));
     }

@@ -85,7 +85,8 @@ final class FakeEngine implements EngineInterface
         string $mode,
         array $fields,
         int $limit,
-        array $filters = []
+        array $filters = [],
+        bool $includeStored = false
     ): array {
         $this->searchCount++;
 

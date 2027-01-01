@@ -69,7 +69,7 @@ final readonly class SocketEngine implements EngineInterface
     /**
      * @param  array<int, string>  $fields
      * @param  array<string, mixed>  $filters
-     * @return array{ids: array<int, string>, total_candidates: int, truncated: bool, generation?: int, latency_us?: int}
+     * @return array{ids: array<int, string>, hits?: array<int, array{id: string, document: array<string, mixed>|null}>, total_candidates: int, truncated: bool, generation?: int, latency_us?: int}
      */
     public function search(
         string $index,
@@ -77,7 +77,8 @@ final readonly class SocketEngine implements EngineInterface
         string $mode,
         array $fields,
         int $limit,
-        array $filters = []
+        array $filters = [],
+        bool $includeStored = false
     ): array {
         ProtocolFrame::validateIndexName($index);
 
@@ -89,6 +90,9 @@ final readonly class SocketEngine implements EngineInterface
         ];
         if ($filters !== []) {
             $payload['filter'] = $filters;
+        }
+        if ($includeStored) {
+            $payload['include_stored'] = true;
         }
 
         $response = $this->request('search', $index, $payload);
@@ -122,6 +126,19 @@ final readonly class SocketEngine implements EngineInterface
             'truncated' => false,
         ];
 
+        if ($includeStored && is_array($data['hits'] ?? null)) {
+            $hits = [];
+            foreach ($data['hits'] as $hit) {
+                if (is_array($hit) && (is_string($hit['id'] ?? null) || is_int($hit['id'] ?? null))) {
+                    $hits[] = [
+                        'id' => (string) $hit['id'],
+                        'document' => is_array($hit['document'] ?? null) ? $hit['document'] : null,
+                    ];
+                }
+            }
+            $result['hits'] = $hits;
+        }
+
         if (is_int($data['generation'] ?? null)) {
             $result['generation'] = $data['generation'];
         }
@@ -134,7 +151,7 @@ final readonly class SocketEngine implements EngineInterface
     }
 
     /**
-     * @param  array<int, array{id: string, fields: array<string, string>, filters?: array<string, int|float|bool|string|null>}>  $documents
+     * @param  array<int, array{id: string, fields: array<string, string>, filters?: array<string, int|float|bool|string|null>, stored?: array<string, mixed>}>  $documents
      * @param  array<string, string>  $filterSchema
      * @return array<string, mixed>
      */

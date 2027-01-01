@@ -58,6 +58,8 @@ pub linear struct MappedSegment {
     pub tombstones: Vec<u64>,
     pub filter_bitmaps: Map<str, MappedBitmapField>,
     pub filter_numeric: Map<str, MappedNumericField>,
+    pub stored_docs_offset: u64,
+    pub stored_docs_count: u64,
 }
 
 pub fn MappedSegment.close(move seg: MappedSegment) -> bool {
@@ -146,6 +148,8 @@ pub fn MappedSegment.open_path(name: str, path: str, generation: u64) -> MappedS
         tombstones: indexed.tombstones,
         filter_bitmaps: indexed.filter_bitmaps,
         filter_numeric: indexed.filter_numeric,
+        stored_docs_offset: indexed.stored_docs_offset,
+        stored_docs_count: indexed.stored_docs_count,
     }
 }
 
@@ -163,6 +167,38 @@ pub fn MappedSegment.stats(seg: MappedSegment) -> IndexStats {
     }
 }
 
+pub struct StoredSearchResult {
+    pub ids: Vec<str>,
+    pub stored: Vec<str>,
+    pub total_candidates: u64,
+    pub truncated: bool,
+}
+
+pub fn MappedSegment.read_stored_json(seg: MappedSegment, internal_id: u64) -> Option<str> {
+    if internal_id == 0 || internal_id > seg.stored_docs_count || seg.stored_docs_offset == 0 {
+        return .None
+    }
+    let data = seg.map.view_of()
+    let entry_off = seg.stored_docs_offset + (internal_id - 1) * 8
+    if entry_off + 8 > data.len() {
+        return .None
+    }
+    let er = std.bytes.Reader.new(data[entry_off..entry_off + 8])
+    let blob_off = er.u64_le() ?? return .None
+    if blob_off == 0 || blob_off + 4 > data.len() {
+        return .None
+    }
+    let lr = std.bytes.Reader.new(data[blob_off..blob_off + 4])
+    let slen = (lr.u32_le() ?? return .None).to_u64()
+    if blob_off + 4 + slen > data.len() {
+        return .None
+    }
+    let s = std.text.from_utf8_slice(data[blob_off + 4..blob_off + 4 + slen]) catch {
+        std.Malformed { .. } => { return .None }
+    }
+    .Some(s)
+}
+
 pub fn MappedSegment.search(seg: MappedSegment, req: SearchRequest) -> SearchResult {
     seg.search_filtered(req, .None)
 }
@@ -172,9 +208,23 @@ pub fn MappedSegment.search_filtered(
     req: SearchRequest,
     filter_opt: Option<FilterExpr>,
 ) -> SearchResult {
+    let r = seg.search_with_stored(req, filter_opt, false)
+    SearchResult {
+        ids: r.ids,
+        total_candidates: r.total_candidates,
+        truncated: r.truncated,
+    }
+}
+
+pub fn MappedSegment.search_with_stored(
+    seg: MappedSegment,
+    req: SearchRequest,
+    filter_opt: Option<FilterExpr>,
+    include_stored: bool,
+) -> StoredSearchResult {
     let norm_query = normalize_text(req.query)
     if norm_query.is_empty() && filter_opt.is_none() {
-        return SearchResult { ids: [], total_candidates: 0, truncated: false }
+        return StoredSearchResult { ids: [], stored: [], total_candidates: 0, truncated: false }
     }
     let target_fields = if req.fields.is_empty() {
         seg.schema_fields.clone()
@@ -188,23 +238,28 @@ pub fn MappedSegment.search_filtered(
             let filter_ids = mmap_evaluate_filter(seg, data, expr)
             let active_filtered = difference_sorted(filter_ids, seg.tombstones)
             let matches: Vec<str> = []
+            let stored: Vec<str> = []
             let total_matches: u64 = 0
             let i: u64 = 0
             while i < active_filtered.len() {
-                if mmap_find_doc_offset(seg, data, active_filtered[i]) is .Some(offset) {
+                let doc_id = active_filtered[i]
+                if mmap_find_doc_offset(seg, data, doc_id) is .Some(offset) {
                     if mmap_doc_ext_id_if_active(data, offset) is .Some(ext_id) {
                         total_matches += 1
                         if total_matches > req.limit {
-                            return SearchResult { ids: [], total_candidates: total_matches, truncated: true }
+                            return StoredSearchResult { ids: [], stored: [], total_candidates: total_matches, truncated: true }
                         }
                         matches.push(move ext_id)
+                        if include_stored {
+                            stored.push(seg.read_stored_json(doc_id) ?? "")
+                        }
                     }
                 }
                 i += 1
             }
-            return SearchResult { ids: matches, total_candidates: total_matches, truncated: false }
+            return StoredSearchResult { ids: matches, stored: stored, total_candidates: total_matches, truncated: false }
         }
-        return SearchResult { ids: [], total_candidates: 0, truncated: false }
+        return StoredSearchResult { ids: [], stored: [], total_candidates: 0, truncated: false }
     }
 
     let candidates = mmap_select_candidates(seg, data, norm_query, req.mode)
@@ -217,6 +272,7 @@ pub fn MappedSegment.search_filtered(
         .None => active_candidates,
     }
     let matches: Vec<str> = []
+    let stored: Vec<str> = []
     let total_matches: u64 = 0
     let i: u64 = 0
     while i < filtered_candidates.len() {
@@ -225,19 +281,24 @@ pub fn MappedSegment.search_filtered(
             if mmap_doc_matches(seg, data, offset, target_fields, norm_query, req.mode) is .Some(ext_id) {
                 total_matches += 1
                 if total_matches > req.limit {
-                    return SearchResult {
+                    return StoredSearchResult {
                         ids: [],
+                        stored: [],
                         total_candidates: total_matches,
                         truncated: true,
                     }
                 }
                 matches.push(move ext_id)
+                if include_stored {
+                    stored.push(seg.read_stored_json(doc_id) ?? "")
+                }
             }
         }
         i += 1
     }
-    SearchResult {
+    StoredSearchResult {
         ids: matches,
+        stored: stored,
         total_candidates: total_matches,
         truncated: false,
     }
@@ -468,6 +529,8 @@ priv struct MmapIndexData {
     pub tombstones: Vec<u64>,
     pub filter_bitmaps: Map<str, MappedBitmapField>,
     pub filter_numeric: Map<str, MappedNumericField>,
+    pub stored_docs_offset: u64,
+    pub stored_docs_count: u64,
 }
 
 priv fn build_mmap_index(
@@ -647,6 +710,8 @@ priv fn build_mmap_index(
         tombstones: tombstones,
         filter_bitmaps: Map.new(),
         filter_numeric: Map.new(),
+        stored_docs_offset: 0,
+        stored_docs_count: 0,
     }
 }
 
@@ -928,6 +993,24 @@ priv fn build_mmap_index_v2(
         }
     }
 
+    // 8. Optional Stored Documents (0x000C) — O(1) mmap_ro offset table
+    let stored_docs_offset: u64 = 0
+    let stored_docs_count: u64 = 0
+    if find_section_entry(sections.view_of(), SECTION_STORED_DOCS) is .Some(sec_stored) {
+        let sdr = std.bytes.Reader.new(data[sec_stored.offset..sec_stored.offset + sec_stored.length])
+        let scnt = (sdr.u32_le() ?? fail StorageError.Malformed).to_u64()
+        if scnt > MAX_SEGMENT_DOCS {
+            fail StorageError.LimitExceeded
+        }
+        if scnt > 0 {
+            if sec_stored.length < 4 + scnt * 8 {
+                fail StorageError.LengthMismatch
+            }
+            stored_docs_offset = sec_stored.offset + 4
+            stored_docs_count = scnt
+        }
+    }
+
     MmapIndexData {
         schema_fields: schema_fields,
         doc_count: doc_count,
@@ -942,6 +1025,8 @@ priv fn build_mmap_index_v2(
         tombstones: tombstones,
         filter_bitmaps: filter_bitmaps,
         filter_numeric: filter_numeric,
+        stored_docs_offset: stored_docs_offset,
+        stored_docs_count: stored_docs_count,
     }
 }
 

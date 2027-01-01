@@ -26,7 +26,7 @@ interface EngineInterface
      *
      * @param  array<int, string>  $fields
      * @param  array<string, mixed>  $filters
-     * @return array{ids: array<int, string>, total_candidates: int, truncated: bool, generation?: int, latency_us?: int}
+     * @return array{ids: array<int, string>, hits?: array<int, array{id: string, document: array<string, mixed>|null}>, total_candidates: int, truncated: bool, generation?: int, latency_us?: int}
      */
     public function search(
         string $index,
@@ -34,11 +34,12 @@ interface EngineInterface
         string $mode,
         array $fields,
         int $limit,
-        array $filters = []
+        array $filters = [],
+        bool $includeStored = false
     ): array;
 
     /**
-     * @param  array<int, array{id: string, fields: array<string, string>, filters?: array<string, int|float|bool|string|null>}>  $documents
+     * @param  array<int, array{id: string, fields: array<string, string>, filters?: array<string, int|float|bool|string|null>, stored?: array<string, mixed>}>  $documents
      * @param  array<string, string>  $filterSchema
      * @return array<string, mixed>
      */

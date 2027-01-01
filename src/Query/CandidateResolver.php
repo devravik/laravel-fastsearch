@@ -22,6 +22,7 @@ final readonly class CandidateResolver
 
     /**
      * @param  array<int, string>  $columns
+     * @param  array<string, mixed>  $filters
      * @return array{strategy: string, policy: string, verify_sql: bool, ids: array<int, string>, reason: ?string}
      */
     public function resolve(
@@ -30,7 +31,8 @@ final readonly class CandidateResolver
         string $mode,
         array $columns,
         int $transactionLevel = 0,
-        ?float $indexLagSeconds = null
+        ?float $indexLagSeconds = null,
+        array $filters = []
     ): array {
         $enabled = (bool) ($this->config['enabled'] ?? true);
         $available = $enabled && $this->engine->isAvailable();
@@ -53,7 +55,7 @@ final readonly class CandidateResolver
         $limit = max(1, (int) ($this->config['max_candidate_ids'] ?? 5000));
 
         try {
-            $result = $this->engine->search($index, $query, $mode, $columns, $limit);
+            $result = $this->engine->search($index, $query, $mode, $columns, $limit, $filters);
 
             if ($result['truncated']) {
                 if ($this->planner->allowsFallbackFor('candidate_limit')) {

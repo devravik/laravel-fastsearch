@@ -10,6 +10,7 @@ use DevRavik\FastSearch\Exceptions\FastSearchException;
 use DevRavik\FastSearch\Indexing\IndexManager;
 use DevRavik\FastSearch\Indexing\ModelRegistry;
 use DevRavik\FastSearch\Query\CandidateResolver;
+use DevRavik\FastSearch\Query\FilterPushdown;
 use DevRavik\FastSearch\Query\SearchBuilder;
 use DevRavik\FastSearch\Synchronization\ChangeRepository;
 use Illuminate\Database\Eloquent\Builder;
@@ -104,7 +105,8 @@ final class FastSearchManager
     ): Builder {
         $model = $query->getModel();
         $indexName = $this->registry->resolveIndexName($model);
-        $configured = $this->registry->configurationFor($model)['searchable'];
+        $modelConfig = $this->registry->configurationFor($model);
+        $configured = $modelConfig['searchable'];
 
         if ($columns !== null && $columns !== []) {
             $targetColumns = array_values(array_intersect($columns, $configured));
@@ -117,6 +119,7 @@ final class FastSearchManager
 
         $transactionLevel = $model->getConnection()->transactionLevel();
         $lagSeconds = $this->currentLagSeconds($indexName);
+        $pushedFilters = (new FilterPushdown)->extract($query, $modelConfig['filterable_types']);
 
         $resolution = $this->resolver->resolve(
             $indexName,
@@ -124,7 +127,8 @@ final class FastSearchManager
             $mode,
             $targetColumns,
             $transactionLevel,
-            $lagSeconds
+            $lagSeconds,
+            $pushedFilters
         );
 
         $this->lastResolution = [
@@ -133,6 +137,7 @@ final class FastSearchManager
             'strategy' => $resolution['strategy'],
             'reason' => $resolution['reason'],
             'candidate_count' => count($resolution['ids']),
+            'pushed_filters' => $pushedFilters,
         ];
 
         return $this->searchBuilder->apply($query, $term, $targetColumns, $mode, $resolution);

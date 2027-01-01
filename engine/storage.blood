@@ -12,6 +12,7 @@ pub const SECTION_TRIGRAMS: u16 = 4
 pub const SECTION_TOMBSTONES: u16 = 5
 pub const SECTION_FILTER_BITMAPS: u16 = 7
 pub const SECTION_NUMERIC_INDEX: u16 = 8
+pub const SECTION_STORED_DOCS: u16 = 12
 
 @derive(Copy, Eq)
 pub struct SectionEntry {

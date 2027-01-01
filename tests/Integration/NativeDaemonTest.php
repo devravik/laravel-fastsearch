@@ -208,16 +208,19 @@ final class NativeDaemonTest extends TestCase
                 'id' => '1',
                 'fields' => ['name' => 'Apple iPhone 16 Pro'],
                 'filters' => ['category_id' => 10, 'status' => 'active', 'price' => 999.50, 'is_active' => true, 'created_at' => 1700000100],
+                'stored' => ['id' => 1, 'name' => 'Apple iPhone 16 Pro', 'price' => 999.50, 'status' => 'active'],
             ],
             [
                 'id' => '2',
                 'fields' => ['name' => 'Apple iPhone 15'],
                 'filters' => ['category_id' => 20, 'status' => 'archived', 'price' => -5.25, 'is_active' => false, 'created_at' => null],
+                'stored' => ['id' => 2, 'name' => 'Apple iPhone 15', 'price' => -5.25, 'status' => 'archived'],
             ],
             [
                 'id' => '3',
                 'fields' => ['name' => 'Apple iPhone 16e'],
                 'filters' => ['category_id' => 10, 'status' => 'active', 'price' => 599.00, 'is_active' => true, 'created_at' => 1700000200],
+                'stored' => ['id' => 3, 'name' => 'Apple iPhone 16e', 'price' => 599.00, 'status' => 'active'],
             ],
         ], $filterSchema);
         $engine->commit('filtered_products');
@@ -255,8 +258,11 @@ final class NativeDaemonTest extends TestCase
         $nulls = $engine->search('filtered_products', '', 'contains', ['name'], 10, [
             'field' => 'created_at',
             'op' => 'is_null',
-        ]);
+        ], true);
         $this->assertSame(['2'], $nulls['ids']);
+        $this->assertSame([
+            ['id' => '2', 'document' => ['id' => 2, 'name' => 'Apple iPhone 15', 'price' => -5.25, 'status' => 'archived']],
+        ], $nulls['hits'] ?? []);
 
         $this->sendShutdown();
     }

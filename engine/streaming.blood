@@ -106,6 +106,7 @@ pub struct RunDocRecord {
     pub deleted: bool,
     pub fields: Map<str, str>,
     pub filters: Map<str, FilterVal>,
+    pub stored_json: str,
 }
 
 pub struct RunPostingEntry {
@@ -233,6 +234,16 @@ pub fn RunBuffer.upsert_with_filters(
     fields: Map<str, str>,
     filters: Map<str, FilterVal>,
 ) fails { StreamError } {
+    buf.upsert_full(external_id, fields, filters, "")?
+}
+
+pub fn RunBuffer.upsert_full(
+    mut buf: RunBuffer,
+    external_id: str,
+    fields: Map<str, str>,
+    filters: Map<str, FilterVal>,
+    stored_json: str,
+) fails { StreamError } {
     if external_id.is_empty() || external_id.len() > MAX_RUN_KEY_BYTES {
         fail StreamError.Malformed
     }
@@ -276,7 +287,7 @@ pub fn RunBuffer.upsert_with_filters(
     }
     let order = buf.next_local_order
     buf.next_local_order += 1
-    let new_cost = estimate_doc_bytes(external_id, normalized) + fkeys.len() * 64
+    let new_cost = estimate_doc_bytes(external_id, normalized) + fkeys.len() * 64 + stored_json.len()
 
     match buf.ext_to_pos.lookup(external_id) {
         .Some(pos) => {
@@ -298,6 +309,7 @@ pub fn RunBuffer.upsert_with_filters(
                 deleted: false,
                 fields: normalized,
                 filters: f_copy,
+                stored_json: stored_json.clone(),
             }
             buf.estimated_bytes += new_cost
         }
@@ -312,6 +324,7 @@ pub fn RunBuffer.upsert_with_filters(
                 deleted: false,
                 fields: normalized,
                 filters: f_copy,
+                stored_json: stored_json.clone(),
             })
             buf.estimated_bytes += new_cost
         }
@@ -346,6 +359,7 @@ pub fn RunBuffer.delete(mut buf: RunBuffer, external_id: str) fails { StreamErro
                 deleted: true,
                 fields: Map.new(),
                 filters: Map.new(),
+                stored_json: "",
             }
             buf.estimated_bytes += new_cost
         }
@@ -360,6 +374,7 @@ pub fn RunBuffer.delete(mut buf: RunBuffer, external_id: str) fails { StreamErro
                 deleted: true,
                 fields: Map.new(),
                 filters: Map.new(),
+                stored_json: "",
             })
             buf.estimated_bytes += new_cost
         }
@@ -883,6 +898,7 @@ pub fn flush_run_buffer(path: str, mut buf: RunBuffer, run_seq: u64) -> u64 need
             if rec.deleted {
                 w.write_u16_le(0)?
                 w.write_u16_le(0)?
+                w.write_str_u32("")?
             } else {
                 let fkeys = rec.fields.keys_view()
                 w.write_u16_le(fkeys.len().to_u16())?
@@ -925,10 +941,12 @@ pub fn flush_run_buffer(path: str, mut buf: RunBuffer, run_seq: u64) -> u64 need
                     }
                     flti += 1
                 }
+                w.write_str_u32(rec.stored_json)?
             }
             // Drop field contents eagerly so docs and postings do not linger together.
             buf.entries[pos].fields = Map.new()
             buf.entries[pos].filters = Map.new()
+            buf.entries[pos].stored_json = ""
             oi += 1
         }
         buf.clear()
@@ -1276,6 +1294,8 @@ priv fn scan_run_sections(mut r: StreamReader, h: RunHeader) -> (Vec<str>, Vec<s
             skip_run_filter_val(mut r)?
             flti += 1
         }
+        let slen = r.read_u32_le()?.to_u64()
+        r.skip(slen)?
         di += 1
     }
 
@@ -1372,6 +1392,7 @@ pub fn RunReader.advance_doc(mut rr: RunReader) needs { std.sys.Fs } fails { Str
         filters.insert(rr.filter_fields[flt_idx].clone(), move fval)
         flti += 1
     }
+    let stored_json = rr.r.read_str_u32()?
     rr.docs_remaining -= 1
     rr.cur_doc = .Some(RunDocRecord {
         internal_id: internal_id,
@@ -1381,6 +1402,7 @@ pub fn RunReader.advance_doc(mut rr: RunReader) needs { std.sys.Fs } fails { Str
         deleted: deleted,
         fields: fields,
         filters: filters,
+        stored_json: stored_json,
     })
 }
 
@@ -1709,15 +1731,17 @@ pub fn merge_run_group(
     }
 
     let write_v2 = as_final_fss && !unified_filter_fields.is_empty()
+    let has_stored_docs = false
+    let stored_blobs: Vec<str> = []
     let out_stats: (u64, u64) = try {
         let header_bytes = if as_final_fss { SEGMENT_HEADER_BYTES } else { RUN_HEADER_BYTES }
         let zero_hdr = Vec.filled<u8>(header_bytes, 0)
         w.write_bytes(zero_hdr)?
 
         let dir_offset = w.written
-        let num_sections: u64 = 7
+        let num_sections: u64 = 8
         if write_v2 {
-            // Reserve Section Directory: u32 count + 7 * 32-byte SectionEntry
+            // Reserve Section Directory: u32 count + 8 * 32-byte SectionEntry
             w.write_u32_le(num_sections.to_u32())?
             let zero_dir = Vec.filled<u8>(num_sections * SECTION_ENTRY_BYTES, 0)
             w.write_bytes(zero_dir)?
@@ -1790,6 +1814,7 @@ pub fn merge_run_group(
             let win_deleted = false
             let win_fields: Map<str, str> = Map.new()
             let win_filters: Map<str, FilterVal> = Map.new()
+            let win_stored = ""
             let has_win = false
 
             let ci: u64 = 0
@@ -1809,6 +1834,7 @@ pub fn merge_run_group(
                             win_deleted = d.deleted
                             win_fields = d.fields.clone()
                             win_filters = clone_filter_map(d.filters)
+                            win_stored = d.stored_json.clone()
                             has_win = true
                         }
                     }
@@ -1855,6 +1881,10 @@ pub fn merge_run_group(
                                 }
                                 flti += 1
                             }
+                            if !win_stored.is_empty() {
+                                has_stored_docs = true
+                            }
+                            stored_blobs.push(move win_stored)
                         }
                         emitted_docs += 1
                     }
@@ -1880,6 +1910,7 @@ pub fn merge_run_group(
                     if win_deleted {
                         w.write_u16_le(0)?
                         w.write_u16_le(0)?
+                        w.write_str_u32("")?
                     } else {
                         let fkeys = win_fields.keys_view()
                         w.write_u16_le(fkeys.len().to_u16())?
@@ -1910,6 +1941,7 @@ pub fn merge_run_group(
                             }
                             flti += 1
                         }
+                        w.write_str_u32(win_stored)?
                     }
                     emitted_docs += 1
                 }
@@ -2093,6 +2125,32 @@ pub fn merge_run_group(
             w.write_bytes(num_bytes.view_of())?
             let sec8_len = w.written - sec8_offset
 
+            let sec12_offset = w.written
+            let stored_cnt: u32 = if has_stored_docs { emitted_docs.to_u32() } else { 0 }
+            w.write_u32_le(stored_cnt)?
+            if has_stored_docs {
+                let off_table_pos = w.written
+                let zero_offs = Vec.filled<u8>(stored_blobs.len() * 8, 0)
+                w.write_bytes(zero_offs)?
+                let off_buf = std.bytes.Bytes.with_capacity(stored_blobs.len() * 8)
+                let sbi: u64 = 0
+                while sbi < stored_blobs.len() {
+                    let blob = stored_blobs[sbi]
+                    if blob.is_empty() {
+                        off_buf.push_u64_le(0)
+                    } else {
+                        off_buf.push_u64_le(w.written)
+                        w.write_str_u32(blob)?
+                    }
+                    sbi += 1
+                }
+                w.flush()?
+                let _ = std.sys.Fs.write_at(w.fd, off_table_pos, off_buf.view_of()) catch {
+                    std.sys.IoError { kind, .. } => { fail map_io_kind(kind) }
+                }
+            }
+            let sec12_len = w.written - sec12_offset
+
             w.flush()?
             let dir_buf = std.bytes.Bytes.with_capacity(num_sections * SECTION_ENTRY_BYTES)
             push_section_entry(mut dir_buf, SECTION_SCHEMA, sec1_offset, sec1_len, compute_crc32c_fd(w.fd, sec1_offset, sec1_len)?, unified_schema.len().to_u32())
@@ -2102,6 +2160,7 @@ pub fn merge_run_group(
             push_section_entry(mut dir_buf, SECTION_TOMBSTONES, sec5_offset, sec5_len, compute_crc32c_fd(w.fd, sec5_offset, sec5_len)?, 0)
             push_section_entry(mut dir_buf, SECTION_FILTER_BITMAPS, sec7_offset, sec7_len, compute_crc32c_fd(w.fd, sec7_offset, sec7_len)?, unified_filter_fields.len().to_u32())
             push_section_entry(mut dir_buf, SECTION_NUMERIC_INDEX, sec8_offset, sec8_len, compute_crc32c_fd(w.fd, sec8_offset, sec8_len)?, filter_idx.numeric.len().to_u32())
+            push_section_entry(mut dir_buf, SECTION_STORED_DOCS, sec12_offset, sec12_len, compute_crc32c_fd(w.fd, sec12_offset, sec12_len)?, stored_cnt)
             let _ = std.sys.Fs.write_at(w.fd, dir_offset + 4, dir_buf.view_of()) catch {
                 std.sys.IoError { kind, .. } => { fail map_io_kind(kind) }
             }
@@ -2289,7 +2348,17 @@ pub fn StreamingBuilder.upsert_with_filters(
     fields: Map<str, str>,
     filters: Map<str, FilterVal>,
 ) needs { std.sys.Fs } fails { StreamError } {
-    sb.buf.upsert_with_filters(external_id, fields, filters)?
+    sb.upsert_full(external_id, fields, filters, "")?
+}
+
+pub fn StreamingBuilder.upsert_full(
+    mut sb: StreamingBuilder,
+    external_id: str,
+    fields: Map<str, str>,
+    filters: Map<str, FilterVal>,
+    stored_json: str,
+) needs { std.sys.Fs } fails { StreamError } {
+    sb.buf.upsert_full(external_id, fields, filters, stored_json)?
     sb.stats.docs_ingested += 1
     record_heap_watermark(mut sb)
     if sb.buf.should_flush() {

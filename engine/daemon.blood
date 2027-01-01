@@ -1511,8 +1511,31 @@ priv fn handle_index_batch(mut state: DaemonState, name: str, payload: std.json.
                     filters_map.insert(move fk, move fval)
                 }
             }
+            let stored_opt = elem.opt_field("stored") catch {
+                std.json.Bad { .. } => {
+                    state.builders.insert(name.clone(), move sb)
+                    return json_error("BAD_REQUEST", "Invalid document stored fields.")
+                }
+            }
+            let stored_json = match stored_opt {
+                .None => "",
+                .Some(sc) => {
+                    let sraw = sc.raw() catch {
+                        std.json.Bad { .. } => {
+                            state.builders.insert(name.clone(), move sb)
+                            return json_error("BAD_REQUEST", "Invalid stored JSON.")
+                        }
+                    }
+                    std.text.from_utf8_slice(sraw) catch {
+                        std.Malformed { .. } => {
+                            state.builders.insert(name.clone(), move sb)
+                            return json_error("BAD_REQUEST", "Invalid UTF-8 in stored document.")
+                        }
+                    }
+                }
+            }
             let ok = try {
-                sb.upsert_with_filters(ext_id, fields_map, filters_map)?
+                sb.upsert_full(ext_id, fields_map, filters_map, stored_json)?
                 true
             } catch {
                 StreamError.TempLimitExceeded => {
@@ -2266,6 +2289,9 @@ priv fn handle_search_snapshot(
             }
         }
     }
+    let include_stored = payload.bool_or("include_stored", false) catch {
+        std.json.Bad { .. } => { release_snapshot(move snap); return json_error("BAD_REQUEST", "Invalid include_stored flag.") }
+    }
     let req = SearchRequest {
         query: query,
         mode: mode,
@@ -2273,7 +2299,7 @@ priv fn handle_search_snapshot(
         limit: if raw_limit == 0 { 1 } else { raw_limit },
     }
     let t0 = std.perf.now_ns()
-    let (result, gen) = std.sync.Shared.with_mutex(snap, |mut seg| (seg.search_filtered(req, filter_opt), seg.generation))
+    let (result, gen) = std.sync.Shared.with_mutex(snap, |mut seg| (seg.search_with_stored(req, filter_opt, include_stored), seg.generation))
     let elapsed_us = (std.perf.now_ns() - t0) / 1000
     release_snapshot(move snap)
 
@@ -2286,6 +2312,26 @@ priv fn handle_search_snapshot(
         }
         std.json.push_str(mut d, result.ids[i])
         i += 1
+    }
+    if include_stored {
+        d.push_str("],\"hits\":[")
+        let hi: u64 = 0
+        while hi < result.ids.len() {
+            if hi > 0 {
+                d.push_byte(',')
+            }
+            d.push_str("{\"id\":")
+            std.json.push_str(mut d, result.ids[hi])
+            d.push_str(",\"document\":")
+            let sjson = if hi < result.stored.len() { result.stored[hi] } else { "" }
+            if sjson.is_empty() {
+                d.push_str("null")
+            } else {
+                d.push_str(sjson)
+            }
+            d.push_byte('}')
+            hi += 1
+        }
     }
     d.push_str("],\"total_candidates\":")
     d.push_u64(result.total_candidates)

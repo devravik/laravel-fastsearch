@@ -165,11 +165,11 @@
 
 - `FS-054` - Native bitmap filtering integration (DONE: `FILTER_BITMAPS` section `0x0007` in `FSS1` v2, `String`/`Boolean`/`Null`/`IsNotNull`/`Eq`/`In`/`And`/`Or`, `streaming_tests.blood` & `NativeDaemonTest`)
 - `FS-055` - Native numeric filtering (DONE: `NUMERIC_INDEX` section `0x0008` in `FSS1` v2, `Integer`/`Float` monotonic order keys/`Datetime`, O(log N) binary search in `mmap_ro`, `ModelRegistry` + `DocumentMapper` typed filter extraction)
-- `FS-056` - Hybrid query planner (`P0`)
+- `FS-056` - Hybrid query planner (DONE: `src/Query/FilterPushdown.php` pushes eligible `Basic`/`In`/`Between`/`Null`/`NotNull` predicates on `filterable_types` down to Blood while preserving SQL scopes/hydration; `tests/Unit/FilterPushdownTest.php`)
 - `FS-057` - Expose native relevance ranking (`P0`)
 - `FS-058` - Expand fuzzy integration tests (`P1`, carried from `M07`)
 - `FS-060` - Laravel Scout driver (`P0`, `src/Scout/*` + `EngineManager` registration, optional `laravel/scout` dependency, contract verified across supported Scout versions)
-- `FS-116` - Persistent stored document fields (`P0`)
+- `FS-116` - Persistent stored document fields (DONE: `SECTION_STORED_DOCS` `0x000C` in `FSS1` v2 with O(1) `mmap_ro` offset table, `include_stored` protocol flag, `ModelRegistry` `'stored'` config, `DocumentMapper` extraction, verified in `NativeDaemonTest`)
 - `FS-117` - Direct native search builder (`P0`, `src/Search/DirectSearchBuilder.php`, `SearchResult.php`, `SearchHit.php`, `src/Facades/FastSearch.php`)
 - `FS-118` - Native sorting (`P0`)
 - `FS-119` - Native pagination and result counts (`P0`)

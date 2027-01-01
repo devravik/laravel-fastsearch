@@ -99,7 +99,7 @@ final class ModelRegistry
     public const SUPPORTED_FILTER_TYPES = ['string', 'integer', 'float', 'boolean', 'datetime'];
 
     /**
-     * @return array{searchable: array<int, string>, filterable: array<int, string>, filterable_types: array<string, string>, sortable: array<int, string>}
+     * @return array{searchable: array<int, string>, filterable: array<int, string>, filterable_types: array<string, string>, sortable: array<int, string>, stored: array<int, string>}
      */
     public function configurationFor(Model $model): array
     {
@@ -115,6 +115,7 @@ final class ModelRegistry
             'filterable' => array_keys($filterableTypes),
             'filterable_types' => $filterableTypes,
             'sortable' => $this->normalizeColumns($config['sortable'] ?? []),
+            'stored' => $this->normalizeColumns($config['stored'] ?? []),
         ];
     }
 

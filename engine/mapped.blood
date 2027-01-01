@@ -693,6 +693,126 @@ pub fn MappedSegment.suggest(seg: MappedSegment, prefix: str, limit: u64) -> Vec
     out
 }
 
+priv fn is_ascii_str(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) >= 128 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn mmap_trigram_substring_docs(seg: MappedSegment, data: [u8], sub: str) -> Vec<u64> {
+    let tris = extract_trigrams(sub)
+    if tris.is_empty() {
+        return []
+    }
+    let acc: Vec<u64> = []
+    let first = true
+    let gi: u64 = 0
+    while gi < tris.len() {
+        match seg.trigram_offsets.get_view_str(tris[gi]) {
+            .None => { return [] }
+            .Some(span) => {
+                let ids = mmap_decode_posting(data, span)
+                if first {
+                    acc = ids
+                    first = false
+                } else {
+                    acc = intersect_sorted(acc, ids)
+                }
+                if acc.is_empty() {
+                    return []
+                }
+            }
+        }
+        gi += 1
+    }
+    acc
+}
+
+priv fn mmap_fuzzy_pigeonhole_candidates(seg: MappedSegment, data: [u8], qt: str, cap: u64) -> Option<Vec<u64>> {
+    let qlen = qt.len()
+    if !is_ascii_str(qt) {
+        return .None
+    }
+    if cap == 1 && qlen >= 6 {
+        let mid = qlen / 2
+        let left = qt[0..mid]
+        let right = qt[mid..qlen]
+        let d0 = mmap_trigram_substring_docs(seg, data, left)
+        let d1 = mmap_trigram_substring_docs(seg, data, right)
+        let combined = union_sorted(d0.view_of(), d1.view_of())
+        let active = difference_sorted(combined, seg.tombstones)
+        if active.len() <= 2048 {
+            return .Some(active)
+        }
+    } else if cap == 2 && qlen >= 9 {
+        let t1 = qlen / 3
+        let t2 = (qlen * 2) / 3
+        let p0 = qt[0..t1]
+        let p1 = qt[t1..t2]
+        let p2 = qt[t2..qlen]
+        let d0 = mmap_trigram_substring_docs(seg, data, p0)
+        let d1 = mmap_trigram_substring_docs(seg, data, p1)
+        let d2 = mmap_trigram_substring_docs(seg, data, p2)
+        let u01 = union_sorted(d0.view_of(), d1.view_of())
+        let combined = union_sorted(u01.view_of(), d2.view_of())
+        let active = difference_sorted(combined, seg.tombstones)
+        if active.len() <= 2048 {
+            return .Some(active)
+        }
+    }
+    .None
+}
+
+priv fn mmap_fuzzy_doc_min_dist(seg: MappedSegment, data: [u8], doc_id: u64, qt: str, cap: u64) -> Option<u64> {
+    let offset = mmap_find_doc_offset(seg, data, doc_id)?
+    let r = std.bytes.Reader.new(data[offset..data.len()])
+    let _ = r.u64_le() ?? return .None
+    let ext_len = (r.u16_le() ?? return .None).to_u64()
+    let _ = r.skip(ext_len) ?? return .None
+    let del = r.u8() ?? return .None
+    if del != 0 {
+        return .None
+    }
+    let fcount = (r.u16_le() ?? return .None).to_u64()
+    let best: Option<u64> = .None
+    let qlen = qt.len()
+    let fi: u64 = 0
+    while fi < fcount {
+        let _fidx = r.u16_le() ?? break
+        let vlen = (r.u32_le() ?? break).to_u64()
+        let vraw = r.take(vlen) ?? break
+        let val = std.text.from_utf8_slice(vraw) catch {
+            std.Malformed { .. } => { fi += 1; continue }
+        }
+        let toks = tokenize_words(normalize_text(val))
+        let ti: u64 = 0
+        while ti < toks.len() {
+            let tok = toks[ti]
+            let tlen = tok.len()
+            if tlen + cap >= qlen && qlen + cap >= tlen {
+                if std.text.damerau_levenshtein(tok, qt, cap) is .Some(d) {
+                    best = match best {
+                        .None => .Some(d),
+                        .Some(prev) => if d < prev { .Some(d) } else { .Some(prev) },
+                    }
+                    if d == 0 {
+                        return .Some(0)
+                    }
+                }
+            }
+            ti += 1
+        }
+        fi += 1
+    }
+    best
+}
+
 pub fn MappedSegment.search_fuzzy(
     seg: MappedSegment,
     query: str,
@@ -714,45 +834,74 @@ pub fn MappedSegment.search_fuzzy(
         let qt = q_toks[qi]
         let tok_best: Map<u64, u64> = Map.new()
         let tok_ids: Vec<u64> = []
-        let bi: u64 = 0
-        while bi < seg.term_blocks.len() {
-            let blk = seg.term_blocks[bi]
-            let r = std.bytes.Reader.new(data[blk.offset..seg.terms_end])
-            let ei: u64 = 0
-            while ei < blk.count {
-                let tlen = (r.u16_le() ?? break).to_u64()
-                let traw = r.take(tlen) ?? break
-                let term = std.text.from_utf8_slice(traw) catch {
-                    std.Malformed { .. } => { break }
+        if cap == 0 {
+            if mmap_lookup_term(seg, data, qt) is .Some(span) {
+                let ids = mmap_decode_posting(data, span)
+                let active = difference_sorted(ids, seg.tombstones)
+                let ai: u64 = 0
+                while ai < active.len() {
+                    let doc_id = active[ai]
+                    tok_best.insert(doc_id, 0)
+                    tok_ids.push(doc_id)
+                    ai += 1
                 }
-                let plen = (r.u32_le() ?? break).to_u64()
-                let p_abs = blk.offset + r.pos()
-                let _ = r.skip(plen) ?? break
-                if std.text.damerau_levenshtein(term, qt, cap) is .Some(d) {
-                    let ids = decode_postings(data[p_abs..p_abs + plen], MAX_SEGMENT_POSTINGS) catch {
-                        std.Malformed { .. } => []
+            }
+        } else if mmap_fuzzy_pigeonhole_candidates(seg, data, qt, cap) is .Some(cand_docs) {
+            let ci: u64 = 0
+            while ci < cand_docs.len() {
+                let doc_id = cand_docs[ci]
+                if mmap_fuzzy_doc_min_dist(seg, data, doc_id, qt, cap) is .Some(d) {
+                    tok_best.insert(doc_id, d)
+                    tok_ids.push(doc_id)
+                }
+                ci += 1
+            }
+        } else {
+            let qlen = qt.len()
+            let bi: u64 = 0
+            while bi < seg.term_blocks.len() {
+                let blk = seg.term_blocks[bi]
+                let r = std.bytes.Reader.new(data[blk.offset..seg.terms_end])
+                let ei: u64 = 0
+                while ei < blk.count {
+                    let tlen = (r.u16_le() ?? break).to_u64()
+                    let traw = r.take(tlen) ?? break
+                    let plen = (r.u32_le() ?? break).to_u64()
+                    let p_abs = blk.offset + r.pos()
+                    let _ = r.skip(plen) ?? break
+                    if tlen + cap < qlen || qlen + cap < tlen {
+                        ei += 1
+                        continue
                     }
-                    let active = difference_sorted(ids, seg.tombstones)
-                    let ai: u64 = 0
-                    while ai < active.len() {
-                        let doc_id = active[ai]
-                        match tok_best.lookup(doc_id) {
-                            .None => {
-                                tok_best.insert(doc_id, d)
-                                posting_insert(mut tok_ids, doc_id)
-                            }
-                            .Some(prev_d) => {
-                                if d < prev_d {
+                    let term = std.text.from_utf8_slice(traw) catch {
+                        std.Malformed { .. } => { ei += 1; continue }
+                    }
+                    if std.text.damerau_levenshtein(term, qt, cap) is .Some(d) {
+                        let ids = decode_postings(data[p_abs..p_abs + plen], MAX_SEGMENT_POSTINGS) catch {
+                            std.Malformed { .. } => []
+                        }
+                        let active = difference_sorted(ids, seg.tombstones)
+                        let ai: u64 = 0
+                        while ai < active.len() {
+                            let doc_id = active[ai]
+                            match tok_best.lookup(doc_id) {
+                                .None => {
                                     tok_best.insert(doc_id, d)
+                                    posting_insert(mut tok_ids, doc_id)
+                                }
+                                .Some(prev_d) => {
+                                    if d < prev_d {
+                                        tok_best.insert(doc_id, d)
+                                    }
                                 }
                             }
+                            ai += 1
                         }
-                        ai += 1
                     }
+                    ei += 1
                 }
-                ei += 1
+                bi += 1
             }
-            bi += 1
         }
         if tok_ids.is_empty() {
             return RankedSearchResult { ids: [], scores: [], total_candidates: 0, truncated: false }

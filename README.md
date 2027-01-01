@@ -140,9 +140,13 @@ class Product extends Model
 
 ### 5. Import existing records
 
+For large tables (100K–10M+ records), use FastSearch's single-commit streaming importer:
+
 ```bash
-php artisan scout:import "App\Models\Product"
+php artisan fastsearch:import "App\Models\Product" --chunk=2000 --fresh
 ```
+
+Standard Scout import (`php artisan scout:import "App\Models\Product"`) is also supported for smaller datasets.
 
 ### 6. Search
 
@@ -220,8 +224,12 @@ $results = FastSearch::index('products')
     ->where('category_id', 10)
     ->whereBetween('price', [20000, 100000])
     ->orderBy('price', 'asc')
+    ->maxTotalHits(1000)
+    ->countBounded(1000)
     ->paginate(20);
 ```
+
+See [docs/pagination-and-counting.md](docs/pagination-and-counting.md) for `countExact()`, `countBounded()`, `simplePaginate()`, `maxTotalHits()`, and `totalRelation()` (`'eq'` vs `'gte'`).
 
 When multi-tenant enforcement is enabled (`FASTSEARCH_DIRECT_REQUIRE_TENANT=true`), direct index queries require an explicit tenant filter before returning hits, counts, or facets.
 
@@ -246,9 +254,10 @@ At 5M–10M documents, FastSearch maintains sub-millisecond warm contains search
 
 Choose the synchronization strategy in `config/fastsearch.php` (`FASTSEARCH_SYNC_DRIVER`):
 
-- **`manual`**: Index explicitly via `fastsearch:index`, `scout:import`, or model calls.
+- **`manual`**: Index explicitly via `fastsearch:import`, `fastsearch:index`, `scout:import`, or model calls.
 - **`queue`**: Dispatch Eloquent/Scout index updates to your Laravel queue.
-- **`outbox`**: Transactional outbox table (`fastsearch_changes`) processed by `fastsearch:sync` / `fastsearch:work` so rolled-back SQL transactions never pollute the index. Run `php artisan migrate` when using `outbox`.
+- **`outbox`**: Transactional outbox table (`fastsearch_changes`) processed by `fastsearch:sync` so rolled-back SQL transactions never pollute the index (set `FASTSEARCH_SCOUT_DURABLE_SYNC=true` to route Scout mutations through the outbox). Run `php artisan migrate` when using `outbox`.
+- **Bulk SQL triggers & reconciliation**: On MySQL 8.0/8.4, install optional triggers with `php artisan fastsearch:watch "App\Models\Product"` (`fastsearch:unwatch` to remove) to capture direct SQL `UPDATE`/`DELETE` queries, and run `php artisan fastsearch:reconcile --all --repair` to detect and repair any drift.
 
 ---
 
@@ -263,6 +272,12 @@ Key settings in `config/fastsearch.php`:
     'fallback_on_unavailable' => env('FASTSEARCH_FALLBACK_ON_UNAVAILABLE'),
     'fallback_on_stale_index' => env('FASTSEARCH_FALLBACK_ON_STALE_INDEX'),
     'fallback_on_candidate_limit' => env('FASTSEARCH_FALLBACK_ON_CANDIDATE_LIMIT'),
+],
+
+'pagination' => [
+    // Optional result window & counting strategy ('exact', 'bounded', or 'none')
+    'max_total_hits' => env('FASTSEARCH_MAX_TOTAL_HITS', null),
+    'count_mode' => env('FASTSEARCH_COUNT_MODE', 'exact'),
 ],
 ```
 
@@ -342,6 +357,8 @@ Run `fastsearchd` in your app image or sidecar sharing a socket volume (`/run/fa
 ## Documentation
 
 - [Installation Guide](docs/installation.md)
+- [Deployment Topology](docs/deployment-topology.md)
+- [Pagination and Bounded Counting](docs/pagination-and-counting.md)
 - [Migrating from Scout (Meilisearch / Algolia / Typesense)](docs/migration-from-scout.md)
 - [Compatibility Matrix](docs/compatibility.md)
 - [Architecture](docs/architecture.md)

@@ -627,3 +627,49 @@ test "streaming FSS2 persistent filters round-trip across multi-run merge and re
         let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
     }
 }
+
+@tag("native")
+test "mapped segment export_live_ext_ids deduplicates via skip_external without decoding payloads" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = "/tmp/fastsearch_ext_ids_test"
+        let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.make_dir_all(dir)?
+        let cfg = StreamingConfig {
+            memory_budget_bytes: MIN_MEMORY_BUDGET_BYTES,
+            merge_fan_in: 4,
+            max_temp_bytes: 0,
+        }
+        let sb = StreamingBuilder.new("extids", dir, "b1", ["name"], cfg)?
+        let f1: Map<str, str> = Map.new()
+        f1.insert("name", "Alpha")
+        sb.upsert("10", f1)?
+        let f2: Map<str, str> = Map.new()
+        f2.insert("name", "Beta")
+        sb.upsert("20", f2)?
+        let f3: Map<str, str> = Map.new()
+        f3.insert("name", "Gamma")
+        sb.upsert("30", f3)?
+
+        let seg_path = "${dir}/extids.gen-1.fss"
+        let _st = sb.finalize(seg_path)?
+        let seg = MappedSegment.open_path("extids", seg_path, 1)?
+
+        let skip: Map<str, bool> = Map.new()
+        skip.insert("20", true)
+        let ids = seg.export_live_ext_ids(skip) catch {
+            StorageError.Truncated => []
+            StorageError.BadMagic => []
+            StorageError.UnsupportedVersion => []
+            StorageError.LengthMismatch => []
+            StorageError.ChecksumMismatch => []
+            StorageError.Malformed => []
+            StorageError.LimitExceeded => []
+        }
+        let _ = MappedSegment.close(move seg)
+        assert ids.len() == 2
+        assert ids[0] == "10"
+        assert ids[1] == "30"
+
+        let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}

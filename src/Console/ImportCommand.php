@@ -79,8 +79,8 @@ final class ImportCommand extends Command
         $total = 0;
 
         /** @var Builder<Model> $query */
-        $query = $modelInstance->newQuery()->orderBy($modelInstance->getKeyName());
-        $query->chunk($chunkSize, function (EloquentCollection $models) use (
+        $query = $modelInstance->newQuery();
+        $query->chunkById($chunkSize, function (EloquentCollection $models) use (
             $engine,
             $scoutMapper,
             $modelInstance,

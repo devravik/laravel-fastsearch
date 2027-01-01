@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace DevRavik\FastSearch\Tests\Feature;
 
 use DevRavik\FastSearch\Contracts\EngineInterface;
+use DevRavik\FastSearch\FastSearchManager;
+use DevRavik\FastSearch\Lifecycle\EngineLifecycle;
 use DevRavik\FastSearch\Synchronization\ChangeRepository;
 use DevRavik\FastSearch\Synchronization\SyncWorker;
 use DevRavik\FastSearch\Tests\Fixtures\FakeEngine;
@@ -13,6 +15,7 @@ use DevRavik\FastSearch\Tests\TestCase;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Schema;
 use RuntimeException;
 use Symfony\Component\Console\Output\BufferedOutput;
@@ -148,6 +151,51 @@ final class SynchronizationAndCommandsTest extends TestCase
         $this->assertCommandSucceedsWithOutput('fastsearch:drop', ['model' => Product::class], 'Dropped index');
         $this->assertCommandSucceedsWithOutput('fastsearch:benchmark', ['model' => Product::class, '--query' => 'CLI', '--iterations' => 5], 'SQL LIKE:');
         $this->assertSame(0, Artisan::call('fastsearch:stop'));
+    }
+
+    public function test_install_command_downloads_verifies_checksum_and_elf_compatibility_from_https_url(): void
+    {
+        $tempDir = sys_get_temp_dir().'/fastsearch-remote-install-'.bin2hex(random_bytes(5));
+        mkdir($tempDir, 0700, true);
+        $destBinary = $tempDir.'/bin/fastsearchd';
+        config()->set('fastsearch.binary', $destBinary);
+        $this->app->forgetInstance(EngineLifecycle::class);
+        $this->app->forgetInstance(FastSearchManager::class);
+
+        $hostArch = strtolower(php_uname('m'));
+        $hostMachine = match ($hostArch) {
+            'x86_64', 'amd64' => 0x3E,
+            'aarch64', 'arm64' => 0xB7,
+            default => 0x3E,
+        };
+        $fakeElf = "\x7fELF\x02\x01\x01".str_repeat("\x00", 11).pack('v', $hostMachine).'payload';
+        $digest = hash('sha256', $fakeElf);
+        $manifest = "{$digest}  fastsearchd\n";
+
+        Http::fake([
+            'https://releases.example.test/v1.0.0/SHA256SUMS.txt' => Http::response($manifest, 200),
+            'https://releases.example.test/v1.0.0/fastsearchd' => Http::response($fakeElf, 200),
+        ]);
+
+        // Reject insecure HTTP URLs
+        $insecureExit = Artisan::call('fastsearch:install', [
+            '--url' => 'http://releases.example.test/v1.0.0/fastsearchd',
+            '--sha256' => $digest,
+        ]);
+        $this->assertSame(1, $insecureExit);
+
+        // Succeed with HTTPS URL + SHA256SUMS.txt manifest
+        $this->assertCommandSucceedsWithOutput('fastsearch:install', [
+            '--url' => 'https://releases.example.test/v1.0.0/fastsearchd',
+            '--checksums-url' => 'https://releases.example.test/v1.0.0/SHA256SUMS.txt',
+        ], 'Downloaded, verified SHA-256, and installed fastsearchd.');
+
+        $this->assertFileExists($destBinary);
+        $this->assertSame($digest, hash_file('sha256', $destBinary));
+
+        @unlink($destBinary);
+        @rmdir($tempDir.'/bin');
+        @rmdir($tempDir);
     }
 
     /**

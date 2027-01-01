@@ -188,8 +188,8 @@
 
 ## M17 - Production Deployment and Beta (`P1`)
 
-- `FS-106` - Remote verified binary installer
-- `FS-107` - Release artifact authenticity and compatibility checks
+- `FS-106` - Remote verified binary installer (DONE: `fastsearch:install --url=https://... --checksums-url=https://...` / `--sha256=` with HTTPS enforcement, atomic temp install, and `Http::fake` feature test in `SynchronizationAndCommandsTest`)
+- `FS-107` - Release artifact authenticity and compatibility checks (DONE: `BinaryVerifier::parseSha256Sums()` and `BinaryVerifier::verifyPlatformCompatibility()` Linux ELF64 architecture validation in `tests/Unit/BinaryVerifierTest.php`)
 - `FS-108` - Linux ARM64 release builds
 - `FS-109` - Fresh Laravel 11, 12, and 13 installation tests
 - `FS-110` - Package upgrade and rollback tests

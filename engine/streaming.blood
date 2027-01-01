@@ -1030,6 +1030,7 @@ pub fn flush_run_buffer(path: str, mut buf: RunBuffer, run_seq: u64) -> u64 need
         buf.clear()
 
         // Section 3: Sorted terms + delta-varint postings (removing entries as emitted).
+        let enc = std.bytes.Bytes.new()
         let term_keys = sorted_keys(terms.keys_view())
         let term_count = term_keys.len()
         w.write_u32_le(term_count.to_u32())?
@@ -1038,7 +1039,7 @@ pub fn flush_run_buffer(path: str, mut buf: RunBuffer, run_seq: u64) -> u64 need
             let tk = term_keys[tki]
             w.write_str_u16(tk)?
             let plist = terms.remove(tk) ?? []
-            let enc = std.bytes.Bytes.new()
+            enc.clear()
             encode_postings(plist, mut enc) catch {
                 std.Malformed { .. } => { fail StreamError.Malformed }
             }
@@ -1056,7 +1057,7 @@ pub fn flush_run_buffer(path: str, mut buf: RunBuffer, run_seq: u64) -> u64 need
             let gk = tri_keys[gki]
             w.write_str_u16(gk)?
             let plist = trigrams.remove(gk) ?? []
-            let enc = std.bytes.Bytes.new()
+            enc.clear()
             encode_postings(plist, mut enc) catch {
                 std.Malformed { .. } => { fail StreamError.Malformed }
             }

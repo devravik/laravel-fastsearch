@@ -554,6 +554,52 @@ final class NativeDaemonTest extends TestCase
         $this->sendShutdown();
     }
 
+    public function test_fuzzy_differential_audit_covers_unicode_and_pigeonhole_boundaries(): void
+    {
+        $engine = new SocketEngine(new SocketConnection($this->socketPath, 5000));
+
+        $corpus = [
+            '1' => 'ab cat café résumé naïve',
+            '2' => 'abcde bookkeeper microarchitecture',
+            '3' => 'alpha6 beta6789',
+            '4' => 'Apple iPhone Pro',
+        ];
+        $batch = [];
+        foreach ($corpus as $id => $text) {
+            $batch[] = ['id' => (string) $id, 'fields' => ['name' => $text]];
+        }
+        $engine->indexBatch('fuzzy_audit', $batch);
+        $engine->commit('fuzzy_audit');
+
+        $probes = [
+            ['query' => 'café', 'dist' => 0, 'expected' => ['1']],
+            ['query' => 'cafe', 'dist' => 2, 'expected' => ['1']],
+            ['query' => 'resumé', 'dist' => 2, 'expected' => ['1']],
+            ['query' => 'naive', 'dist' => 2, 'expected' => ['1']],
+            ['query' => 'ct', 'dist' => 1, 'expected' => ['1']],
+            ['query' => 'acbde', 'dist' => 2, 'expected' => ['2']],
+            ['query' => 'bokkeeper', 'dist' => 1, 'expected' => ['2']],
+            ['query' => 'microarchtiecture', 'dist' => 2, 'expected' => ['2']],
+            ['query' => 'alhpa6', 'dist' => 2, 'expected' => ['3']],
+            ['query' => 'iphoen', 'dist' => 1, 'expected' => ['4']],
+        ];
+
+        foreach ($probes as $probe) {
+            $res = $engine->fuzzy('fuzzy_audit', $probe['query'], ['name'], $probe['dist'], 20);
+            $actual = $res['ids'];
+            sort($actual);
+            $expected = $probe['expected'];
+            sort($expected);
+            $this->assertSame(
+                $expected,
+                $actual,
+                sprintf("Fuzzy parity mismatch for '%s' (d=%d)", $probe['query'], $probe['dist'])
+            );
+        }
+
+        $this->sendShutdown();
+    }
+
     private function startDaemon(string $binary): void
     {
         if (file_exists($this->socketPath)) {

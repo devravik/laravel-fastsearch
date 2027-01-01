@@ -780,6 +780,32 @@ priv fn is_ascii_str(s: str) -> bool {
     true
 }
 
+priv fn utf8_char_count(s: str) -> u64 {
+    let n = s.len()
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if (s.byte(i) & 0xC0) != 0x80 {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+/// Safe lower/upper bound on UTF-8 byte length given query Unicode char count and edit distance cap.
+/// Every UTF-8 codepoint occupies 1..=4 bytes, so `tlen >= t_chars` and `(tlen + 3) / 4 <= t_chars`.
+priv fn utf8_byte_len_may_match(tlen: u64, q_chars: u64, cap: u64) -> bool {
+    if tlen + cap < q_chars {
+        return false
+    }
+    let min_t_chars = (tlen + 3) / 4
+    if q_chars + cap < min_t_chars {
+        return false
+    }
+    true
+}
+
 priv fn mmap_trigram_substring_docs(seg: MappedSegment, data: [u8], sub: str) -> Vec<u64> {
     let tris = extract_trigrams(sub)
     if tris.is_empty() {
@@ -856,7 +882,7 @@ priv fn mmap_fuzzy_doc_min_dist(seg: MappedSegment, data: [u8], doc_id: u64, qt:
     }
     let fcount = (r.u16_le() ?? return .None).to_u64()
     let best: Option<u64> = .None
-    let qlen = qt.len()
+    let q_chars = utf8_char_count(qt)
     let fi: u64 = 0
     while fi < fcount {
         let _fidx = r.u16_le() ?? break
@@ -869,8 +895,7 @@ priv fn mmap_fuzzy_doc_min_dist(seg: MappedSegment, data: [u8], doc_id: u64, qt:
         let ti: u64 = 0
         while ti < toks.len() {
             let tok = toks[ti]
-            let tlen = tok.len()
-            if tlen + cap >= qlen && qlen + cap >= tlen {
+            if utf8_byte_len_may_match(tok.len(), q_chars, cap) {
                 if std.text.damerau_levenshtein(tok, qt, cap) is .Some(d) {
                     best = match best {
                         .None => .Some(d),
@@ -932,7 +957,7 @@ pub fn MappedSegment.search_fuzzy(
                 ci += 1
             }
         } else {
-            let qlen = qt.len()
+            let q_chars = utf8_char_count(qt)
             let bi: u64 = 0
             while bi < seg.term_blocks.len() {
                 let blk = seg.term_blocks[bi]
@@ -944,7 +969,7 @@ pub fn MappedSegment.search_fuzzy(
                     let plen = (r.u32_le() ?? break).to_u64()
                     let p_abs = blk.offset + r.pos()
                     let _ = r.skip(plen) ?? break
-                    if tlen + cap < qlen || qlen + cap < tlen {
+                    if !utf8_byte_len_may_match(tlen, q_chars, cap) {
                         ei += 1
                         continue
                     }

@@ -214,7 +214,7 @@
 
 ## M19 - Index Lifecycle, Async Jobs & Production Validation (`P0`)
 
-- `FS-143` - Profile 10M-record merge pipeline (`179.4 s` ingestion / `557.0 s` commit baseline)
+- `FS-143` - Profile 10M-record merge pipeline (`179.4 s` ingestion / `557.0 s` commit baseline) (DONE: breakdown recorded across `100K` [`1.4 s` batch / `1.9 s` commit], `6.5M` [`107.6 s` batch / `511.4 s` commit], and `10M` [`179.4 s` batch / `557.0 s` commit] — dominant cost is `.fsr` flush + k-way `merge_run_group` + CRC32C passes)
 - `FS-144` - Design searchable multi-segment manifest & bounded segment reader
 - `FS-145` - Implement incremental / tiered compaction to reduce write amplification
 - `FS-146` - Native async rebuild & compaction job protocol (`job_id`, `job_status`, bounded job table) (DONE: `JobRecord` / `MAX_TRACKED_JOBS = 128` in `engine/daemon.blood`, `"async": true` on `commit`/`compact`, `"job_status"` read op)

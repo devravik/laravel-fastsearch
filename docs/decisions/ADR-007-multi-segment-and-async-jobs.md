@@ -26,5 +26,6 @@ In the `FS-130` 10,000,000-record benchmark (`benchmarks/results/fs130_10m.json`
 ## Consequences
 
 - Callers never mistake a PHP read timeout for a failed compaction or rebuild.
+- `JobRegistry` is bounded in-memory (`MAX_TRACKED_JOBS = 128`); after a daemon restart, `job_status` returns `JOB_NOT_FOUND` for pre-restart `job_id`s, while committed generations remain durably persisted in `manifest.json` (`FS-146`/`FS-147`).
 - Existing synchronous `commit` and `compact` contracts remain backward-compatible (`async` is opt-in or surfaced via dedicated helpers).
 - Multi-segment search must preserve exact global `total_candidates`, deduplicated `external_id`s (newest generation wins), and tenant/filter semantics.

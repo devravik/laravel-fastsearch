@@ -448,6 +448,71 @@ test "segment bundle atomic write and mmap read round trip" {
     }
 }
 
+@tag("native")
+test "fuzzy search differential audit covers utf8 boundaries transpositions and pigeonhole thresholds" {
+    provide { std.sys.Host, std.os.Libc } {
+        let idx = SearchIndex.new("fuzzy_audit", ["name"])
+        let d1 = Map.new()
+        d1.insert("name", "ab cat café résumé naïve")
+        let _ = idx.upsert("1", d1)
+        let d2 = Map.new()
+        d2.insert("name", "abcde bookkeeper microarchitecture")
+        let _ = idx.upsert("2", d2)
+        let d3 = Map.new()
+        d3.insert("name", "alpha6 beta6789")
+        let _ = idx.upsert("3", d3)
+
+        let dir = std.r#test.TempDir.with_prefix("fs-fuzzy-audit")?
+        let path_opt: Option<str> = try {
+            Option.Some(dir.join("fuzzy.seg")?)
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        let path = match path_opt {
+            .Some(p) => p,
+            .None => {
+                std.r#test.TempDir.close(move dir)?
+                assert false
+                ""
+            }
+        }
+        let ok = try {
+            save_segment_atomic_fs(path, idx)?
+            let seg = MappedSegment.open_path("fuzzy_audit", path, 1)?
+
+            let r0 = seg.search_fuzzy("café", [], 0, 10)
+            let r_utf8 = seg.search_fuzzy("resumé", [], 2, 10)
+            let r_t5 = seg.search_fuzzy("acbde", [], 2, 10)
+            let r_p6 = seg.search_fuzzy("alhpa6", [], 2, 10)
+            let r_rep = seg.search_fuzzy("bokkeeper", [], 1, 10)
+            let r_long = seg.search_fuzzy("microarchtiecture", [], 2, 10)
+            let r_short = seg.search_fuzzy("ct", [], 1, 10)
+
+            let _ = MappedSegment.close(move seg)
+            assert r0.ids.len() == 1 && r0.ids[0] == "1"
+            assert r_utf8.ids.len() == 1 && r_utf8.ids[0] == "1"
+            assert r_t5.ids.len() == 1 && r_t5.ids[0] == "2"
+            assert r_p6.ids.len() == 1 && r_p6.ids[0] == "3"
+            assert r_rep.ids.len() == 1 && r_rep.ids[0] == "2"
+            assert r_long.ids.len() == 1 && r_long.ids[0] == "2"
+            assert r_short.ids.len() == 1 && r_short.ids[0] == "1"
+            true
+        } catch {
+            StorageError.Truncated => false
+            StorageError.BadMagic => false
+            StorageError.UnsupportedVersion => false
+            StorageError.LengthMismatch => false
+            StorageError.ChecksumMismatch => false
+            StorageError.Malformed => false
+            StorageError.LimitExceeded => false
+            std.sys.IoError { .. } => false
+            std.os.Errno { .. } => false
+        }
+        std.r#test.TempDir.close(move dir)?
+        assert ok == true
+    }
+}
+
 test "protocol frame codec and index name validation" {
     assert validate_index_name("products") == true
     assert validate_index_name("order_items-2026") == true

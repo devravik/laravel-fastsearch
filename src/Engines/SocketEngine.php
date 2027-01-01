@@ -69,7 +69,8 @@ final readonly class SocketEngine implements EngineInterface
     /**
      * @param  array<int, string>  $fields
      * @param  array<string, mixed>  $filters
-     * @return array{ids: array<int, string>, hits?: array<int, array{id: string, document: array<string, mixed>|null}>, total_candidates: int, truncated: bool, generation?: int, latency_us?: int}
+     * @param  array<int, array{field: string, direction: string}>  $sort
+     * @return array{ids: array<int, string>, scores?: array<int, int>, hits?: array<int, array{id: string, document: array<string, mixed>|null}>, total_candidates: int, truncated: bool, generation?: int, latency_us?: int}
      */
     public function search(
         string $index,
@@ -78,7 +79,11 @@ final readonly class SocketEngine implements EngineInterface
         array $fields,
         int $limit,
         array $filters = [],
-        bool $includeStored = false
+        bool $includeStored = false,
+        array $sort = [],
+        int $offset = 0,
+        bool $paginate = false,
+        bool $rank = false
     ): array {
         ProtocolFrame::validateIndexName($index);
 
@@ -93,6 +98,18 @@ final readonly class SocketEngine implements EngineInterface
         }
         if ($includeStored) {
             $payload['include_stored'] = true;
+        }
+        if ($sort !== []) {
+            $payload['sort'] = array_values($sort);
+        }
+        if ($offset > 0) {
+            $payload['offset'] = $offset;
+        }
+        if ($paginate) {
+            $payload['paginate'] = true;
+        }
+        if ($rank) {
+            $payload['rank'] = true;
         }
 
         $response = $this->request('search', $index, $payload);
@@ -126,6 +143,16 @@ final readonly class SocketEngine implements EngineInterface
             'truncated' => false,
         ];
 
+        if ($rank && is_array($data['scores'] ?? null)) {
+            $scores = [];
+            foreach ($data['scores'] as $sc) {
+                if (is_int($sc)) {
+                    $scores[] = $sc;
+                }
+            }
+            $result['scores'] = $scores;
+        }
+
         if ($includeStored && is_array($data['hits'] ?? null)) {
             $hits = [];
             foreach ($data['hits'] as $hit) {
@@ -151,11 +178,12 @@ final readonly class SocketEngine implements EngineInterface
     }
 
     /**
-     * @param  array<int, array{id: string, fields: array<string, string>, filters?: array<string, int|float|bool|string|null>, stored?: array<string, mixed>}>  $documents
+     * @param  array<int, array{id: string, fields: array<string, string>, filters?: array<string, int|float|bool|string|null>, sorts?: array<string, int|float|bool|string|null>, stored?: array<string, mixed>}>  $documents
      * @param  array<string, string>  $filterSchema
+     * @param  array<string, string>  $sortSchema
      * @return array<string, mixed>
      */
-    public function indexBatch(string $index, array $documents, array $filterSchema = []): array
+    public function indexBatch(string $index, array $documents, array $filterSchema = [], array $sortSchema = []): array
     {
         ProtocolFrame::validateIndexName($index);
 
@@ -164,6 +192,9 @@ final readonly class SocketEngine implements EngineInterface
         ];
         if ($filterSchema !== []) {
             $payload['filter_schema'] = $filterSchema;
+        }
+        if ($sortSchema !== []) {
+            $payload['sort_schema'] = $sortSchema;
         }
 
         return $this->extractData($this->request('index_batch', $index, $payload));

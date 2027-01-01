@@ -18,7 +18,7 @@ final readonly class DocumentMapper
     ) {}
 
     /**
-     * @return array{id: string, fields: array<string, string>, filters?: array<string, int|float|bool|string|null>, stored?: array<string, mixed>}
+     * @return array{id: string, fields: array<string, string>, filters?: array<string, int|float|bool|string|null>, sorts?: array<string, int|float|bool|string|null>, stored?: array<string, mixed>}
      */
     public function map(Model $model): array
     {
@@ -55,6 +55,15 @@ final readonly class DocumentMapper
             $doc['filters'] = $filters;
         }
 
+        $sortableTypes = $config['sortable_types'];
+        if ($sortableTypes !== []) {
+            $sorts = [];
+            foreach ($sortableTypes as $column => $type) {
+                $sorts[$column] = $this->coerceFilterValue($model->getAttribute($column), $type);
+            }
+            $doc['sorts'] = $sorts;
+        }
+
         $storedColumns = $config['stored'];
         if ($storedColumns !== []) {
             $stored = [];
@@ -77,12 +86,20 @@ final readonly class DocumentMapper
     }
 
     /**
+     * @return array<string, string>
+     */
+    public function sortSchema(Model $model): array
+    {
+        return $this->registry->configurationFor($model)['sortable_types'];
+    }
+
+    /**
      * @return array<int, string>
      */
     public function selectableColumns(Model $model): array
     {
         $config = $this->registry->configurationFor($model);
-        $columns = array_merge([$model->getKeyName()], $config['searchable'], $config['filterable'], $config['stored']);
+        $columns = array_merge([$model->getKeyName()], $config['searchable'], $config['filterable'], $config['sortable'], $config['stored']);
 
         return array_values(array_unique($columns));
     }

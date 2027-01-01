@@ -106,6 +106,7 @@ pub struct RunDocRecord {
     pub deleted: bool,
     pub fields: Map<str, str>,
     pub filters: Map<str, FilterVal>,
+    pub sorts: Map<str, FilterVal>,
     pub stored_json: str,
 }
 
@@ -118,6 +119,8 @@ pub struct RunBuffer {
     pub schema_fields: Vec<str>,
     pub filter_fields: Vec<str>,
     pub filter_types: Map<str, FilterFieldType>,
+    pub sort_fields: Vec<str>,
+    pub sort_types: Map<str, FilterFieldType>,
     pub entries: Vec<RunDocRecord>,
     pub ext_to_pos: Map<str, u64>,
     pub next_local_order: u64,
@@ -143,6 +146,8 @@ pub fn RunBuffer.new(schema_fields: Vec<str>, memory_budget_bytes: u64) -> RunBu
         schema_fields: schema_fields.clone(),
         filter_fields: [],
         filter_types: Map.new(),
+        sort_fields: [],
+        sort_types: Map.new(),
         entries: [],
         ext_to_pos: Map.new(),
         next_local_order: 1,
@@ -159,6 +164,16 @@ pub fn RunBuffer.declare_filter_field(mut buf: RunBuffer, field: str, ftype: Fil
         buf.filter_fields.push(field.clone())
     }
     buf.filter_types.insert(field.clone(), ftype)
+}
+
+pub fn RunBuffer.declare_sort_field(mut buf: RunBuffer, field: str, ftype: FilterFieldType) fails { StreamError } {
+    if !buf.sort_types.contains_str(field) {
+        if buf.sort_fields.len() >= MAX_SEGMENT_FIELDS {
+            fail StreamError.LimitExceeded
+        }
+        buf.sort_fields.push(field.clone())
+    }
+    buf.sort_types.insert(field.clone(), ftype)
 }
 
 pub fn RunBuffer.is_empty(buf: RunBuffer) -> bool {
@@ -244,6 +259,17 @@ pub fn RunBuffer.upsert_full(
     filters: Map<str, FilterVal>,
     stored_json: str,
 ) fails { StreamError } {
+    buf.upsert_complete(external_id, fields, filters, Map.new(), stored_json)?
+}
+
+pub fn RunBuffer.upsert_complete(
+    mut buf: RunBuffer,
+    external_id: str,
+    fields: Map<str, str>,
+    filters: Map<str, FilterVal>,
+    sorts: Map<str, FilterVal>,
+    stored_json: str,
+) fails { StreamError } {
     if external_id.is_empty() || external_id.len() > MAX_RUN_KEY_BYTES {
         fail StreamError.Malformed
     }
@@ -285,9 +311,30 @@ pub fn RunBuffer.upsert_full(
         }
         fki += 1
     }
+    let s_copy: Map<str, FilterVal> = Map.new()
+    let skeys = sorts.keys_view()
+    let ski: u64 = 0
+    while ski < skeys.len() {
+        let sk = skeys[ski]
+        if sorts.get_view_str(sk) is .Some(sv) {
+            if !buf.sort_types.contains_str(sk) {
+                let inferred = match sv {
+                    .Null => FilterFieldType.String,
+                    .Str { .. } => FilterFieldType.String,
+                    .Int { .. } => FilterFieldType.Integer,
+                    .Float { .. } => FilterFieldType.Float,
+                    .Bool { .. } => FilterFieldType.Boolean,
+                    .Datetime { .. } => FilterFieldType.Datetime,
+                }
+                buf.declare_sort_field(sk, inferred)?
+            }
+            s_copy.insert(sk.clone(), FilterVal.duplicate(sv))
+        }
+        ski += 1
+    }
     let order = buf.next_local_order
     buf.next_local_order += 1
-    let new_cost = estimate_doc_bytes(external_id, normalized) + fkeys.len() * 64 + stored_json.len()
+    let new_cost = estimate_doc_bytes(external_id, normalized) + (fkeys.len() + skeys.len()) * 64 + stored_json.len()
 
     match buf.ext_to_pos.lookup(external_id) {
         .Some(pos) => {
@@ -309,6 +356,7 @@ pub fn RunBuffer.upsert_full(
                 deleted: false,
                 fields: normalized,
                 filters: f_copy,
+                sorts: s_copy,
                 stored_json: stored_json.clone(),
             }
             buf.estimated_bytes += new_cost
@@ -324,6 +372,7 @@ pub fn RunBuffer.upsert_full(
                 deleted: false,
                 fields: normalized,
                 filters: f_copy,
+                sorts: s_copy,
                 stored_json: stored_json.clone(),
             })
             buf.estimated_bytes += new_cost
@@ -359,6 +408,7 @@ pub fn RunBuffer.delete(mut buf: RunBuffer, external_id: str) fails { StreamErro
                 deleted: true,
                 fields: Map.new(),
                 filters: Map.new(),
+                sorts: Map.new(),
                 stored_json: "",
             }
             buf.estimated_bytes += new_cost
@@ -374,6 +424,7 @@ pub fn RunBuffer.delete(mut buf: RunBuffer, external_id: str) fails { StreamErro
                 deleted: true,
                 fields: Map.new(),
                 filters: Map.new(),
+                sorts: Map.new(),
                 stored_json: "",
             })
             buf.estimated_bytes += new_cost
@@ -873,6 +924,15 @@ pub fn flush_run_buffer(path: str, mut buf: RunBuffer, run_seq: u64) -> u64 need
             w.write_u8(FilterFieldType.to_u8(fft))?
             fsi += 1
         }
+        w.write_u16_le(buf.sort_fields.len().to_u16())?
+        let ssi: u64 = 0
+        while ssi < buf.sort_fields.len() {
+            let sfn = buf.sort_fields[ssi]
+            let sft = buf.sort_types.lookup(sfn) ?? FilterFieldType.String
+            w.write_str_u16(sfn)?
+            w.write_u8(FilterFieldType.to_u8(sft))?
+            ssi += 1
+        }
 
         // Section 2: Docs sorted by external_id; build transient terms/trigrams while clearing fields.
         w.write_u32_le(n.to_u32())?
@@ -896,6 +956,7 @@ pub fn flush_run_buffer(path: str, mut buf: RunBuffer, run_seq: u64) -> u64 need
             w.write_str_u16(rec.external_id)?
             w.write_u8(if rec.deleted { 1 } else { 0 })?
             if rec.deleted {
+                w.write_u16_le(0)?
                 w.write_u16_le(0)?
                 w.write_u16_le(0)?
                 w.write_str_u32("")?
@@ -941,11 +1002,28 @@ pub fn flush_run_buffer(path: str, mut buf: RunBuffer, run_seq: u64) -> u64 need
                     }
                     flti += 1
                 }
+                let srt_keys = rec.sorts.keys_view()
+                w.write_u16_le(srt_keys.len().to_u16())?
+                let srti: u64 = 0
+                while srti < srt_keys.len() {
+                    let srtk = srt_keys[srti]
+                    let srt_idx = find_field_index(buf.sort_fields, srtk) catch {
+                        std.Malformed { .. } => { fail StreamError.Malformed }
+                    }
+                    w.write_u16_le(srt_idx.to_u16())?
+                    if rec.sorts.get_view_str(srtk) is .Some(srtv) {
+                        write_run_filter_val(mut w, srtv)?
+                    } else {
+                        w.write_u8(0)?
+                    }
+                    srti += 1
+                }
                 w.write_str_u32(rec.stored_json)?
             }
             // Drop field contents eagerly so docs and postings do not linger together.
             buf.entries[pos].fields = Map.new()
             buf.entries[pos].filters = Map.new()
+            buf.entries[pos].sorts = Map.new()
             buf.entries[pos].stored_json = ""
             oi += 1
         }
@@ -1114,6 +1192,8 @@ pub linear struct RunReader {
     pub schema_fields: Vec<str>,
     pub filter_fields: Vec<str>,
     pub filter_types: Map<str, FilterFieldType>,
+    pub sort_fields: Vec<str>,
+    pub sort_types: Map<str, FilterFieldType>,
     pub docs_offset: u64,
     pub docs_remaining: u64,
     pub terms_offset: u64,
@@ -1181,11 +1261,13 @@ pub fn RunReader.open(path: str) -> RunReader needs { std.sys.Fs } fails { Strea
         schema_fields: indexed.0,
         filter_fields: indexed.1,
         filter_types: indexed.2,
-        docs_offset: indexed.3,
+        sort_fields: indexed.3,
+        sort_types: indexed.4,
+        docs_offset: indexed.5,
         docs_remaining: header.doc_count,
-        terms_offset: indexed.4,
+        terms_offset: indexed.6,
         terms_remaining: header.term_count,
-        trigrams_offset: indexed.5,
+        trigrams_offset: indexed.7,
         trigrams_remaining: header.trigram_count,
         prev_ext_id: "",
         has_prev_doc: false,
@@ -1197,12 +1279,12 @@ pub fn RunReader.open(path: str) -> RunReader needs { std.sys.Fs } fails { Strea
         cur_term: .None,
         cur_tri: .None,
         scratch: std.bytes.Bytes.with_capacity(1024),
-        max_active_id: indexed.6,
+        max_active_id: indexed.8,
     }
 }
 
-priv fn scan_run_sections(mut r: StreamReader, h: RunHeader) -> (Vec<str>, Vec<str>, Map<str, FilterFieldType>, u64, u64, u64, u64) needs { std.sys.Fs } fails { StreamError } {
-    // 1. Schema + filter schema
+priv fn scan_run_sections(mut r: StreamReader, h: RunHeader) -> (Vec<str>, Vec<str>, Map<str, FilterFieldType>, Vec<str>, Map<str, FilterFieldType>, u64, u64, u64, u64) needs { std.sys.Fs } fails { StreamError } {
+    // 1. Schema + filter schema + sort schema
     let schema_count = r.read_u32_le()?.to_u64()
     if schema_count > MAX_SEGMENT_FIELDS {
         fail StreamError.LimitExceeded
@@ -1228,6 +1310,21 @@ priv fn scan_run_sections(mut r: StreamReader, h: RunHeader) -> (Vec<str>, Vec<s
         filter_fields.push(ffn.clone())
         filter_types.insert(move ffn, fft)
         fsi += 1
+    }
+    let sort_count = r.read_u16_le()?.to_u64()
+    if sort_count > MAX_SEGMENT_FIELDS {
+        fail StreamError.LimitExceeded
+    }
+    let sort_fields: Vec<str> = Vec.with_capacity(sort_count)
+    let sort_types: Map<str, FilterFieldType> = Map.new()
+    let ssi: u64 = 0
+    while ssi < sort_count {
+        let sfn = r.read_str_u16()?
+        let st_raw = r.read_u8()?
+        let sft = FilterFieldType.from_u8(st_raw) ?? fail StreamError.Malformed
+        sort_fields.push(sfn.clone())
+        sort_types.insert(move sfn, sft)
+        ssi += 1
     }
 
     // 2. Docs section metadata + skip scan (validating counts, offsets, order, UTF-8 bounds)
@@ -1294,6 +1391,19 @@ priv fn scan_run_sections(mut r: StreamReader, h: RunHeader) -> (Vec<str>, Vec<s
             skip_run_filter_val(mut r)?
             flti += 1
         }
+        let srt_count = r.read_u16_le()?.to_u64()
+        if srt_count > MAX_SEGMENT_FIELDS {
+            fail StreamError.LimitExceeded
+        }
+        let srti: u64 = 0
+        while srti < srt_count {
+            let srt_idx = r.read_u16_le()?.to_u64()
+            if srt_idx >= sort_fields.len() {
+                fail StreamError.Malformed
+            }
+            skip_run_filter_val(mut r)?
+            srti += 1
+        }
         let slen = r.read_u32_le()?.to_u64()
         r.skip(slen)?
         di += 1
@@ -1332,7 +1442,7 @@ priv fn scan_run_sections(mut r: StreamReader, h: RunHeader) -> (Vec<str>, Vec<s
     if r.remaining() != 0 {
         fail StreamError.Malformed
     }
-    (schema, filter_fields, filter_types, docs_offset, terms_offset, trigrams_offset, max_active)
+    (schema, filter_fields, filter_types, sort_fields, sort_types, docs_offset, terms_offset, trigrams_offset, max_active)
 }
 
 pub fn RunReader.begin_docs(mut rr: RunReader) needs { std.sys.Fs } fails { StreamError } {
@@ -1392,6 +1502,21 @@ pub fn RunReader.advance_doc(mut rr: RunReader) needs { std.sys.Fs } fails { Str
         filters.insert(rr.filter_fields[flt_idx].clone(), move fval)
         flti += 1
     }
+    let srt_count = rr.r.read_u16_le()?.to_u64()
+    if srt_count > MAX_SEGMENT_FIELDS {
+        fail StreamError.LimitExceeded
+    }
+    let sorts: Map<str, FilterVal> = Map.new()
+    let srti: u64 = 0
+    while srti < srt_count {
+        let srt_idx = rr.r.read_u16_le()?.to_u64()
+        if srt_idx >= rr.sort_fields.len() {
+            fail StreamError.Malformed
+        }
+        let sval = read_run_filter_val(mut rr.r)?
+        sorts.insert(rr.sort_fields[srt_idx].clone(), move sval)
+        srti += 1
+    }
     let stored_json = rr.r.read_str_u32()?
     rr.docs_remaining -= 1
     rr.cur_doc = .Some(RunDocRecord {
@@ -1402,6 +1527,7 @@ pub fn RunReader.advance_doc(mut rr: RunReader) needs { std.sys.Fs } fails { Str
         deleted: deleted,
         fields: fields,
         filters: filters,
+        sorts: sorts,
         stored_json: stored_json,
     })
 }
@@ -1632,6 +1758,8 @@ pub fn merge_run_group(
     let unified_schema: Vec<str> = []
     let unified_filter_fields: Vec<str> = []
     let unified_filter_types: Map<str, FilterFieldType> = Map.new()
+    let unified_sort_fields: Vec<str> = []
+    let unified_sort_types: Map<str, FilterFieldType> = Map.new()
     let max_run_seq: u64 = 0
 
     let si: u64 = 0
@@ -1695,6 +1823,21 @@ pub fn merge_run_group(
                     unified_filter_types.insert(ffn.clone(), fft)
                     flti += 1
                 }
+                let srti: u64 = 0
+                while srti < rr.sort_fields.len() {
+                    let sfn = rr.sort_fields[srti]
+                    let sft = rr.sort_types.lookup(sfn) ?? FilterFieldType.String
+                    if !unified_sort_types.contains_str(sfn) {
+                        if unified_sort_fields.len() >= MAX_SEGMENT_FIELDS {
+                            rr.close()
+                            close_readers(move readers)
+                            fail StreamError.LimitExceeded
+                        }
+                        unified_sort_fields.push(sfn.clone())
+                    }
+                    unified_sort_types.insert(sfn.clone(), sft)
+                    srti += 1
+                }
                 readers.push_linear(move rr)
             }
             .None => {}
@@ -1730,18 +1873,19 @@ pub fn merge_run_group(
         .None => { close_readers(move readers); fail StreamError.Io }
     }
 
-    let write_v2 = as_final_fss && !unified_filter_fields.is_empty()
+    let write_v2 = as_final_fss && (!unified_filter_fields.is_empty() || !unified_sort_fields.is_empty())
     let has_stored_docs = false
     let stored_blobs: Vec<str> = []
+    let sort_rows: Vec<Map<str, FilterVal>> = []
     let out_stats: (u64, u64) = try {
         let header_bytes = if as_final_fss { SEGMENT_HEADER_BYTES } else { RUN_HEADER_BYTES }
         let zero_hdr = Vec.filled<u8>(header_bytes, 0)
         w.write_bytes(zero_hdr)?
 
         let dir_offset = w.written
-        let num_sections: u64 = 8
+        let num_sections: u64 = 9
         if write_v2 {
-            // Reserve Section Directory: u32 count + 8 * 32-byte SectionEntry
+            // Reserve Section Directory: u32 count + 9 * 32-byte SectionEntry
             w.write_u32_le(num_sections.to_u32())?
             let zero_dir = Vec.filled<u8>(num_sections * SECTION_ENTRY_BYTES, 0)
             w.write_bytes(zero_dir)?
@@ -1764,6 +1908,15 @@ pub fn merge_run_group(
                 w.write_str_u16(ffn)?
                 w.write_u8(FilterFieldType.to_u8(fft))?
                 fsi += 1
+            }
+            w.write_u16_le(unified_sort_fields.len().to_u16())?
+            let ssi: u64 = 0
+            while ssi < unified_sort_fields.len() {
+                let sfn = unified_sort_fields[ssi]
+                let sft = unified_sort_types.lookup(sfn) ?? FilterFieldType.String
+                w.write_str_u16(sfn)?
+                w.write_u8(FilterFieldType.to_u8(sft))?
+                ssi += 1
             }
         }
         let sec1_len = w.written - sec1_offset
@@ -1814,6 +1967,7 @@ pub fn merge_run_group(
             let win_deleted = false
             let win_fields: Map<str, str> = Map.new()
             let win_filters: Map<str, FilterVal> = Map.new()
+            let win_sorts: Map<str, FilterVal> = Map.new()
             let win_stored = ""
             let has_win = false
 
@@ -1834,6 +1988,7 @@ pub fn merge_run_group(
                             win_deleted = d.deleted
                             win_fields = d.fields.clone()
                             win_filters = clone_filter_map(d.filters)
+                            win_sorts = clone_filter_map(d.sorts)
                             win_stored = d.stored_json.clone()
                             has_win = true
                         }
@@ -1885,6 +2040,9 @@ pub fn merge_run_group(
                                 has_stored_docs = true
                             }
                             stored_blobs.push(move win_stored)
+                            if !unified_sort_fields.is_empty() {
+                                sort_rows.push(move win_sorts)
+                            }
                         }
                         emitted_docs += 1
                     }
@@ -1908,6 +2066,7 @@ pub fn merge_run_group(
                     w.write_str_u16(min_ext)?
                     w.write_u8(if win_deleted { 1 } else { 0 })?
                     if win_deleted {
+                        w.write_u16_le(0)?
                         w.write_u16_le(0)?
                         w.write_u16_le(0)?
                         w.write_str_u32("")?
@@ -1940,6 +2099,22 @@ pub fn merge_run_group(
                                 w.write_u8(0)?
                             }
                             flti += 1
+                        }
+                        let srt_keys = win_sorts.keys_view()
+                        w.write_u16_le(srt_keys.len().to_u16())?
+                        let srti: u64 = 0
+                        while srti < srt_keys.len() {
+                            let srtk = srt_keys[srti]
+                            let srt_idx = find_field_index(unified_sort_fields.view_of(), srtk) catch {
+                                std.Malformed { .. } => { fail StreamError.Malformed }
+                            }
+                            w.write_u16_le(srt_idx.to_u16())?
+                            if win_sorts.get_view_str(srtk) is .Some(srtv) {
+                                write_run_filter_val(mut w, srtv)?
+                            } else {
+                                w.write_u8(0)?
+                            }
+                            srti += 1
                         }
                         w.write_str_u32(win_stored)?
                     }
@@ -2151,6 +2326,72 @@ pub fn merge_run_group(
             }
             let sec12_len = w.written - sec12_offset
 
+            let sec9_offset = w.written
+            w.write_u32_le(unified_sort_fields.len().to_u32())?
+            let sfi: u64 = 0
+            while sfi < unified_sort_fields.len() {
+                let sfn = unified_sort_fields[sfi]
+                let sft = unified_sort_types.lookup(sfn) ?? FilterFieldType.String
+                w.write_str_u16(sfn)?
+                w.write_u8(FilterFieldType.to_u8(sft))?
+                w.write_u32_le(sort_rows.len().to_u32())?
+                if sft == FilterFieldType.String {
+                    let off_pos = w.written
+                    let zero_offs = Vec.filled<u8>(sort_rows.len() * 8, 0)
+                    w.write_bytes(zero_offs)?
+                    let off_buf = std.bytes.Bytes.with_capacity(sort_rows.len() * 8)
+                    let ri2: u64 = 0
+                    while ri2 < sort_rows.len() {
+                        if sort_rows[ri2].get_view_str(sfn) is .Some(sv) {
+                            match sv {
+                                .Str { val } => {
+                                    off_buf.push_u64_le(w.written)
+                                    w.write_str_u16(val)?
+                                }
+                                .Null => { off_buf.push_u64_le(0) }
+                                _ => { off_buf.push_u64_le(0) }
+                            }
+                        } else {
+                            off_buf.push_u64_le(0)
+                        }
+                        ri2 += 1
+                    }
+                    w.flush()?
+                    let _ = std.sys.Fs.write_at(w.fd, off_pos, off_buf.view_of()) catch {
+                        std.sys.IoError { kind, .. } => { fail map_io_kind(kind) }
+                    }
+                } else {
+                    let ri2: u64 = 0
+                    while ri2 < sort_rows.len() {
+                        let key_opt: Option<i64> = if sort_rows[ri2].get_view_str(sfn) is .Some(sv) {
+                            match sv {
+                                .Int { val } => .Some(val),
+                                .Datetime { val } => .Some(val),
+                                .Bool { val } => .Some(if val { 1 } else { 0 }),
+                                .Float { val } => encode_f64_order_key(val),
+                                .Null => .None,
+                                .Str { .. } => .None,
+                            }
+                        } else {
+                            .None
+                        }
+                        match key_opt {
+                            .Some(kval) => {
+                                w.write_u8(1)?
+                                w.write_u64_le(kval.cast_unsigned())?
+                            }
+                            .None => {
+                                w.write_u8(0)?
+                                w.write_u64_le(0)?
+                            }
+                        }
+                        ri2 += 1
+                    }
+                }
+                sfi += 1
+            }
+            let sec9_len = w.written - sec9_offset
+
             w.flush()?
             let dir_buf = std.bytes.Bytes.with_capacity(num_sections * SECTION_ENTRY_BYTES)
             push_section_entry(mut dir_buf, SECTION_SCHEMA, sec1_offset, sec1_len, compute_crc32c_fd(w.fd, sec1_offset, sec1_len)?, unified_schema.len().to_u32())
@@ -2161,6 +2402,7 @@ pub fn merge_run_group(
             push_section_entry(mut dir_buf, SECTION_FILTER_BITMAPS, sec7_offset, sec7_len, compute_crc32c_fd(w.fd, sec7_offset, sec7_len)?, unified_filter_fields.len().to_u32())
             push_section_entry(mut dir_buf, SECTION_NUMERIC_INDEX, sec8_offset, sec8_len, compute_crc32c_fd(w.fd, sec8_offset, sec8_len)?, filter_idx.numeric.len().to_u32())
             push_section_entry(mut dir_buf, SECTION_STORED_DOCS, sec12_offset, sec12_len, compute_crc32c_fd(w.fd, sec12_offset, sec12_len)?, stored_cnt)
+            push_section_entry(mut dir_buf, SECTION_SORT_COLUMNS, sec9_offset, sec9_len, compute_crc32c_fd(w.fd, sec9_offset, sec9_len)?, unified_sort_fields.len().to_u32())
             let _ = std.sys.Fs.write_at(w.fd, dir_offset + 4, dir_buf.view_of()) catch {
                 std.sys.IoError { kind, .. } => { fail map_io_kind(kind) }
             }
@@ -2351,6 +2593,10 @@ pub fn StreamingBuilder.upsert_with_filters(
     sb.upsert_full(external_id, fields, filters, "")?
 }
 
+pub fn StreamingBuilder.declare_sort_field(mut sb: StreamingBuilder, field: str, ftype: FilterFieldType) fails { StreamError } {
+    sb.buf.declare_sort_field(field, ftype)?
+}
+
 pub fn StreamingBuilder.upsert_full(
     mut sb: StreamingBuilder,
     external_id: str,
@@ -2358,7 +2604,18 @@ pub fn StreamingBuilder.upsert_full(
     filters: Map<str, FilterVal>,
     stored_json: str,
 ) needs { std.sys.Fs } fails { StreamError } {
-    sb.buf.upsert_full(external_id, fields, filters, stored_json)?
+    sb.upsert_complete(external_id, fields, filters, Map.new(), stored_json)?
+}
+
+pub fn StreamingBuilder.upsert_complete(
+    mut sb: StreamingBuilder,
+    external_id: str,
+    fields: Map<str, str>,
+    filters: Map<str, FilterVal>,
+    sorts: Map<str, FilterVal>,
+    stored_json: str,
+) needs { std.sys.Fs } fails { StreamError } {
+    sb.buf.upsert_complete(external_id, fields, filters, sorts, stored_json)?
     sb.stats.docs_ingested += 1
     record_heap_watermark(mut sb)
     if sb.buf.should_flush() {

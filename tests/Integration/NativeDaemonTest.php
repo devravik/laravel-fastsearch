@@ -267,6 +267,81 @@ final class NativeDaemonTest extends TestCase
         $this->sendShutdown();
     }
 
+    public function test_native_ranking_sorting_and_pagination(): void
+    {
+        $engine = new SocketEngine(new SocketConnection($this->socketPath, 5000));
+
+        $filterSchema = ['category_id' => 'integer'];
+        $sortSchema = ['price' => 'float', 'name' => 'string'];
+
+        $engine->indexBatch('ranked_products', [
+            [
+                'id' => '1',
+                'fields' => ['name' => 'Apple iPhone 16 Pro'],
+                'filters' => ['category_id' => 10],
+                'sorts' => ['price' => 999.50, 'name' => 'apple iphone 16 pro'],
+                'stored' => ['id' => 1, 'name' => 'Apple iPhone 16 Pro', 'price' => 999.50],
+            ],
+            [
+                'id' => '2',
+                'fields' => ['name' => 'iPhone'],
+                'filters' => ['category_id' => 10],
+                'sorts' => ['price' => 499.00, 'name' => 'iphone'],
+                'stored' => ['id' => 2, 'name' => 'iPhone', 'price' => 499.00],
+            ],
+            [
+                'id' => '3',
+                'fields' => ['name' => 'Case for iPhone 16'],
+                'filters' => ['category_id' => 10],
+                'sorts' => ['price' => 29.99, 'name' => 'case for iphone 16'],
+                'stored' => ['id' => 3, 'name' => 'Case for iPhone 16', 'price' => 29.99],
+            ],
+        ], $filterSchema, $sortSchema);
+        $engine->commit('ranked_products');
+
+        // 1. Relevance ranking: exact 'iPhone' (id 2) ranks first
+        $ranked = $engine->search('ranked_products', 'iphone', 'contains', ['name'], 10, [], false, [], 0, false, true);
+        $this->assertSame('2', $ranked['ids'][0]);
+        $this->assertCount(3, $ranked['scores'] ?? []);
+        $this->assertGreaterThan($ranked['scores'][1], $ranked['scores'][0]);
+
+        // 2. Native sorting ascending by price + pagination (offset 1, limit 1)
+        $page2 = $engine->search(
+            'ranked_products',
+            'iphone',
+            'contains',
+            ['name'],
+            1,
+            ['field' => 'category_id', 'op' => 'eq', 'value' => 10],
+            true,
+            [['field' => 'price', 'direction' => 'asc']],
+            1,
+            true
+        );
+        $this->assertSame(3, $page2['total_candidates']);
+        $this->assertSame(['2'], $page2['ids']);
+        $this->assertSame([
+            ['id' => '2', 'document' => ['id' => 2, 'name' => 'iPhone', 'price' => 499]],
+        ], $page2['hits'] ?? []);
+
+        // 3. Native sorting descending by string name
+        $descName = $engine->search(
+            'ranked_products',
+            'iphone',
+            'contains',
+            ['name'],
+            10,
+            [],
+            false,
+            [['field' => 'name', 'direction' => 'desc']],
+            0,
+            true
+        );
+        $this->assertSame(['2', '3', '1'], $descName['ids']);
+
+        $this->sendShutdown();
+    }
+
     private function startDaemon(string $binary): void
     {
         if (file_exists($this->socketPath)) {

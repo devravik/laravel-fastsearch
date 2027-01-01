@@ -1327,6 +1327,9 @@ priv fn handle_index_batch(mut state: DaemonState, name: str, payload: std.json.
     let filter_schema_opt = payload.opt_field("filter_schema") catch {
         std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Invalid filter_schema.") }
     }
+    let sort_schema_opt = payload.opt_field("sort_schema") catch {
+        std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Invalid sort_schema.") }
+    }
     let docs_cur = payload.field("documents") catch {
         std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Missing documents array.") }
     }
@@ -1405,6 +1408,56 @@ priv fn handle_index_batch(mut state: DaemonState, name: str, payload: std.json.
                     StreamError.Io => false
                 }
                 let _ = _decl
+            }
+        }
+        if sort_schema_opt is .Some(ssc) {
+            let cur = ssc
+            loop {
+                let member_opt = cur.next_field() catch {
+                    std.json.Bad { .. } => {
+                        state.builders.insert(name.clone(), move sb)
+                        return json_error("BAD_REQUEST", "Malformed sort_schema entry.")
+                    }
+                }
+                let member = match member_opt {
+                    .Some(m) => m,
+                    .None => { break }
+                }
+                let sk = std.text.from_utf8_slice(member.key_raw) catch {
+                    std.Malformed { .. } => { continue }
+                }
+                let st_str = member.value.as_str() catch {
+                    std.json.Bad { .. } => {
+                        state.builders.insert(name.clone(), move sb)
+                        return json_error("BAD_REQUEST", "Invalid sort field type.")
+                    }
+                }
+                let sft = match FilterFieldType.from_str(st_str) {
+                    .Some(t) => t,
+                    .None => {
+                        state.builders.insert(name.clone(), move sb)
+                        return json_error("BAD_REQUEST", "Unsupported sort field type.")
+                    }
+                }
+                let _sdecl = try {
+                    sb.declare_sort_field(sk, sft)?
+                    true
+                } catch {
+                    StreamError.LimitExceeded => {
+                        sb.abort()
+                        return json_error("PAYLOAD_TOO_LARGE", "Exceeded maximum sort fields.")
+                    }
+                    StreamError.Truncated => false
+                    StreamError.BadMagic => false
+                    StreamError.UnsupportedVersion => false
+                    StreamError.LengthMismatch => false
+                    StreamError.ChecksumMismatch => false
+                    StreamError.Malformed => false
+                    StreamError.TempLimitExceeded => false
+                    StreamError.InsufficientDisk => false
+                    StreamError.Io => false
+                }
+                let _ = _sdecl
             }
         }
         let count: u64 = 0
@@ -1534,8 +1587,48 @@ priv fn handle_index_batch(mut state: DaemonState, name: str, payload: std.json.
                     }
                 }
             }
+            let sorts_opt = elem.opt_field("sorts") catch {
+                std.json.Bad { .. } => {
+                    state.builders.insert(name.clone(), move sb)
+                    return json_error("BAD_REQUEST", "Invalid document sorts.")
+                }
+            }
+            let sorts_map: Map<str, FilterVal> = Map.new()
+            if sorts_opt is .Some(srtc) {
+                let scur = srtc
+                loop {
+                    let smember_opt = scur.next_field() catch {
+                        std.json.Bad { .. } => {
+                            state.builders.insert(name.clone(), move sb)
+                            return json_error("BAD_REQUEST", "Malformed sort value entry.")
+                        }
+                    }
+                    let smember = match smember_opt {
+                        .Some(m) => m,
+                        .None => { break }
+                    }
+                    let sk = std.text.from_utf8_slice(smember.key_raw) catch {
+                        std.Malformed { .. } => { continue }
+                    }
+                    let declared_stype = sb.buf.sort_types.lookup(sk)
+                    let sval_opt = parse_json_filter_val(smember.value, declared_stype) catch {
+                        std.json.Bad { .. } => {
+                            state.builders.insert(name.clone(), move sb)
+                            return json_error("BAD_REQUEST", "Invalid sort value.")
+                        }
+                    }
+                    let sval = match sval_opt {
+                        .Some(v) => v,
+                        .None => {
+                            state.builders.insert(name.clone(), move sb)
+                            return json_error("BAD_REQUEST", "Unsupported sort value.")
+                        }
+                    }
+                    sorts_map.insert(move sk, move sval)
+                }
+            }
             let ok = try {
-                sb.upsert_full(ext_id, fields_map, filters_map, stored_json)?
+                sb.upsert_complete(ext_id, fields_map, filters_map, sorts_map, stored_json)?
                 true
             } catch {
                 StreamError.TempLimitExceeded => {
@@ -2292,14 +2385,57 @@ priv fn handle_search_snapshot(
     let include_stored = payload.bool_or("include_stored", false) catch {
         std.json.Bad { .. } => { release_snapshot(move snap); return json_error("BAD_REQUEST", "Invalid include_stored flag.") }
     }
+    let paginate = payload.bool_or("paginate", false) catch {
+        std.json.Bad { .. } => { release_snapshot(move snap); return json_error("BAD_REQUEST", "Invalid paginate flag.") }
+    }
+    let rank = payload.bool_or("rank", false) catch {
+        std.json.Bad { .. } => { release_snapshot(move snap); return json_error("BAD_REQUEST", "Invalid rank flag.") }
+    }
+    let offset = payload.u64_or("offset", 0) catch {
+        std.json.Bad { .. } => { release_snapshot(move snap); return json_error("BAD_REQUEST", "Invalid offset.") }
+    }
+    let sort_specs: Vec<SortSpec> = []
+    let sort_opt = payload.opt_field("sort") catch {
+        std.json.Bad { .. } => { release_snapshot(move snap); return json_error("BAD_REQUEST", "Invalid sort array.") }
+    }
+    if sort_opt is .Some(sc) {
+        let cur = sc
+        loop {
+            let elem_opt = cur.next_elem() catch {
+                std.json.Bad { .. } => { break }
+            }
+            let elem = match elem_opt {
+                .Some(e) => e,
+                .None => { break }
+            }
+            let sf = elem.str_or("field", "") catch {
+                std.json.Bad { .. } => { continue }
+            }
+            if sf.is_empty() {
+                continue
+            }
+            let dir = elem.str_or("direction", "asc") catch {
+                std.json.Bad { .. } => "asc"
+            }
+            sort_specs.push(SortSpec {
+                field: sf,
+                descending: dir == "desc",
+            })
+        }
+    }
     let req = SearchRequest {
         query: query,
         mode: mode,
         fields: fields,
         limit: if raw_limit == 0 { 1 } else { raw_limit },
     }
+    let opts = SearchOptions {
+        paginate: paginate,
+        include_stored: include_stored,
+        rank: rank,
+    }
     let t0 = std.perf.now_ns()
-    let (result, gen) = std.sync.Shared.with_mutex(snap, |mut seg| (seg.search_with_stored(req, filter_opt, include_stored), seg.generation))
+    let (result, gen) = std.sync.Shared.with_mutex(snap, |mut seg| (seg.search_native(req, filter_opt, sort_specs.view_of(), offset, opts), seg.generation))
     let elapsed_us = (std.perf.now_ns() - t0) / 1000
     release_snapshot(move snap)
 
@@ -2312,6 +2448,17 @@ priv fn handle_search_snapshot(
         }
         std.json.push_str(mut d, result.ids[i])
         i += 1
+    }
+    if rank {
+        d.push_str("],\"scores\":[")
+        let sci2: u64 = 0
+        while sci2 < result.scores.len() {
+            if sci2 > 0 {
+                d.push_byte(',')
+            }
+            d.push_u64(result.scores[sci2])
+            sci2 += 1
+        }
     }
     if include_stored {
         d.push_str("],\"hits\":[")

@@ -31,11 +31,12 @@ final readonly class IndexBuilder
         $model = new $modelClass;
         $columns = $this->mapper->selectableColumns($model);
         $filterSchema = $this->mapper->filterSchema($model);
+        $sortSchema = $this->mapper->sortSchema($model);
         $indexed = 0;
 
         $model->newQuery()
             ->select($columns)
-            ->chunkById($this->batchSize, function (Collection $records) use ($indexName, $filterSchema, &$indexed, $onBatch): void {
+            ->chunkById($this->batchSize, function (Collection $records) use ($indexName, $filterSchema, $sortSchema, &$indexed, $onBatch): void {
                 $documents = [];
                 /** @var Model $record */
                 foreach ($records as $record) {
@@ -46,7 +47,7 @@ final readonly class IndexBuilder
                 }
 
                 if ($documents !== []) {
-                    $this->engine->indexBatch($indexName, $documents, $filterSchema);
+                    $this->engine->indexBatch($indexName, $documents, $filterSchema, $sortSchema);
                     $indexed += count($documents);
                     if ($onBatch !== null) {
                         $onBatch($indexed);

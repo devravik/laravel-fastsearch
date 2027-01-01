@@ -86,7 +86,11 @@ final class FakeEngine implements EngineInterface
         array $fields,
         int $limit,
         array $filters = [],
-        bool $includeStored = false
+        bool $includeStored = false,
+        array $sort = [],
+        int $offset = 0,
+        bool $paginate = false,
+        bool $rank = false
     ): array {
         $this->searchCount++;
 
@@ -172,7 +176,7 @@ final class FakeEngine implements EngineInterface
      * @param  array<int, array{id: string, fields: array<string, string>}>  $documents
      * @return array<string, mixed>
      */
-    public function indexBatch(string $index, array $documents, array $filterSchema = []): array
+    public function indexBatch(string $index, array $documents, array $filterSchema = [], array $sortSchema = []): array
     {
         if ($this->throwUnavailable) {
             throw new EngineUnavailableException('Fake engine unavailable.');

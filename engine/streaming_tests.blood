@@ -14,7 +14,7 @@ test "streaming FSR1 empty run round-trips and verifies" {
         let path = "/idx/.tmp/t.build-1/run-1.fsr"
         let buf = RunBuffer.new(["name", "description"], 8192)
         let bytes = flush_run_buffer(path, mut buf, 1)?
-        assert bytes == RUN_HEADER_BYTES + 37 + RUN_TRAILER_BYTES
+        assert bytes == RUN_HEADER_BYTES + 39 + RUN_TRAILER_BYTES
 
         let hdr = verify_run_file(path)?
         assert hdr.run_seq == 1

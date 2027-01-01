@@ -99,7 +99,7 @@ final class ModelRegistry
     public const SUPPORTED_FILTER_TYPES = ['string', 'integer', 'float', 'boolean', 'datetime'];
 
     /**
-     * @return array{searchable: array<int, string>, filterable: array<int, string>, filterable_types: array<string, string>, sortable: array<int, string>, stored: array<int, string>}
+     * @return array{searchable: array<int, string>, filterable: array<int, string>, filterable_types: array<string, string>, sortable: array<int, string>, sortable_types: array<string, string>, stored: array<int, string>}
      */
     public function configurationFor(Model $model): array
     {
@@ -109,21 +109,24 @@ final class ModelRegistry
             : [];
 
         $filterableTypes = $this->normalizeTypedColumns($config['filterable'] ?? []);
+        $sortableTypes = $this->normalizeTypedColumns($config['sortable'] ?? [], $filterableTypes);
 
         return [
             'searchable' => $this->normalizeColumns($config['searchable'] ?? []),
             'filterable' => array_keys($filterableTypes),
             'filterable_types' => $filterableTypes,
-            'sortable' => $this->normalizeColumns($config['sortable'] ?? []),
+            'sortable' => array_keys($sortableTypes),
+            'sortable_types' => $sortableTypes,
             'stored' => $this->normalizeColumns($config['stored'] ?? []),
         ];
     }
 
     /**
      * @param  mixed  $columns
+     * @param  array<string, string>  $fallbackTypes
      * @return array<string, string>
      */
-    private function normalizeTypedColumns($columns): array
+    private function normalizeTypedColumns($columns, array $fallbackTypes = []): array
     {
         if (! is_array($columns)) {
             return [];
@@ -134,7 +137,7 @@ final class ModelRegistry
             if (is_int($key) && is_string($val)) {
                 $col = trim($val);
                 if ($col !== '') {
-                    $out[$col] = 'string';
+                    $out[$col] = $fallbackTypes[$col] ?? 'string';
                 }
             } elseif (is_string($key) && is_string($val)) {
                 $col = trim($key);

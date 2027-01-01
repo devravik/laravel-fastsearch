@@ -1334,11 +1334,8 @@ priv fn handle_index_batch(mut state: DaemonState, name: str, payload: std.json.
         std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Missing documents array.") }
     }
 
-    // Use memory-bounded StreamingBuilder for new/uncommitted index builds (M12).
-    let use_streaming = state.builders.contains(name)
-        || (!state.indexes.contains(name)
-            && find_mapped_pos(state.mapped.view_of(), name).is_none()
-            && active_segment_path(state.index_path, name).is_none())
+    // Use memory-bounded StreamingBuilder for all non-legacy index builds & incremental updates.
+    let use_streaming = !state.indexes.contains(name)
 
     if use_streaming {
         let sb = match state.builders.remove(name) {
@@ -1346,7 +1343,7 @@ priv fn handle_index_batch(mut state: DaemonState, name: str, payload: std.json.
             .None => {
                 let bid = "${state.next_build_id}"
                 state.next_build_id += 1
-                StreamingBuilder.new(name, state.index_path, bid, [], state.streaming_config) catch {
+                let new_sb = StreamingBuilder.new(name, state.index_path, bid, [], state.streaming_config) catch {
                     StreamError.TempLimitExceeded => { return json_error("TEMP_LIMIT_EXCEEDED", "Temporary disk limit exceeded.") }
                     StreamError.InsufficientDisk => { return json_error("INSUFFICIENT_DISK", "Insufficient disk space.") }
                     StreamError.LimitExceeded => { return json_error("PAYLOAD_TOO_LARGE", "Index limit exceeded.") }
@@ -1358,6 +1355,34 @@ priv fn handle_index_batch(mut state: DaemonState, name: str, payload: std.json.
                     StreamError.Malformed => { return json_error("INTERNAL_ERROR", "Failed to initialize streaming builder.") }
                     StreamError.Io => { return json_error("INTERNAL_ERROR", "Failed to initialize streaming builder.") }
                 }
+                if active_segment_path(state.index_path, name) is .Some(existing_seg_path) {
+                    let seeded = try {
+                        seed_streaming_builder_from_segment(mut new_sb, name, existing_seg_path)?
+                        true
+                    } catch {
+                        StreamError.TempLimitExceeded => {
+                            new_sb.abort()
+                            return json_error("TEMP_LIMIT_EXCEEDED", "Temporary disk limit exceeded.")
+                        }
+                        StreamError.InsufficientDisk => {
+                            new_sb.abort()
+                            return json_error("INSUFFICIENT_DISK", "Insufficient disk space.")
+                        }
+                        StreamError.LimitExceeded => {
+                            new_sb.abort()
+                            return json_error("PAYLOAD_TOO_LARGE", "Index limit exceeded.")
+                        }
+                        StreamError.Truncated => false
+                        StreamError.BadMagic => false
+                        StreamError.UnsupportedVersion => false
+                        StreamError.LengthMismatch => false
+                        StreamError.ChecksumMismatch => false
+                        StreamError.Malformed => false
+                        StreamError.Io => false
+                    }
+                    let _ = seeded
+                }
+                new_sb
             }
         }
         if filter_schema_opt is .Some(fsc) {
@@ -2811,6 +2836,188 @@ priv fn parse_filter_expr(c: std.json.Cursor, seg: MappedSegment) -> Option<Filt
         return .Some(.Range { field: field, min_val: min_val, max_val: max_val })
     }
     .None
+}
+
+priv fn seed_streaming_builder_from_segment(
+    mut sb: StreamingBuilder,
+    name: str,
+    seg_path: str,
+) needs { std.sys.Fs, std.os.Libc } fails { StreamError } {
+    let seg_opt: Option<MappedSegment> = try {
+        Option.Some(MappedSegment.open_path(name, seg_path, 0)?)
+    } catch {
+        StorageError.Truncated => Option<MappedSegment>.None
+        StorageError.BadMagic => Option<MappedSegment>.None
+        StorageError.UnsupportedVersion => Option<MappedSegment>.None
+        StorageError.LengthMismatch => Option<MappedSegment>.None
+        StorageError.ChecksumMismatch => Option<MappedSegment>.None
+        StorageError.Malformed => Option<MappedSegment>.None
+        StorageError.LimitExceeded => Option<MappedSegment>.None
+        std.os.Errno { .. } => Option<MappedSegment>.None
+    }
+    let seg = match seg_opt {
+        .Some(s) => s,
+        .None => { return }
+    }
+
+    let res = try {
+        let data = seg.map.view_of()
+
+        // Declare filter & sort schemas and build doc_id -> filters map
+        let doc_filters: Map<u64, Map<str, FilterVal>> = Map.new()
+        let fkeys = seg.filter_bitmaps.keys_view()
+        let fi: u64 = 0
+        while fi < fkeys.len() {
+            let fk = fkeys[fi]
+            if seg.filter_bitmaps.get_view_str(fk) is .Some(fbm) {
+                sb.declare_filter_field(fk, fbm.ftype)?
+                let vkeys = fbm.values.keys_view()
+                let vi: u64 = 0
+                while vi < vkeys.len() {
+                    let vk = vkeys[vi]
+                    if fbm.values.get_view_str(vk) is .Some(span) {
+                        let ids = decode_postings(data[span.offset..span.offset + span.len], MAX_SEGMENT_POSTINGS) catch {
+                            std.Malformed { .. } => []
+                        }
+                        let pi: u64 = 0
+                        while pi < ids.len() {
+                            let did = ids[pi]
+                            let fv = match fbm.ftype {
+                                .String => FilterVal.Str { val: vk.clone() },
+                                .Boolean => FilterVal.Bool { val: vk == "true" },
+                                .Integer => FilterVal.Int { val: std.num.parse_i64(vk) ?? 0 },
+                                .Datetime => FilterVal.Datetime { val: std.num.parse_i64(vk) ?? 0 },
+                                .Float => {
+                                    let k64 = std.num.parse_i64(vk) ?? 0
+                                    let u64v = k64.cast_unsigned()
+                                    let raw_bits = if (u64v & 0x8000000000000000) != 0 {
+                                        u64v ^ 0x7FFFFFFFFFFFFFFF
+                                    } else {
+                                        u64v
+                                    }
+                                    FilterVal.Float { val: std.f64.from_bits(raw_bits) }
+                                }
+                            }
+                            let m = match doc_filters.remove(did) {
+                                .Some(existing) => existing,
+                                .None => Map.new(),
+                            }
+                            m.insert(fk.clone(), move fv)
+                            doc_filters.insert(did, move m)
+                            pi += 1
+                        }
+                    }
+                    vi += 1
+                }
+            }
+            fi += 1
+        }
+
+        let skeys = seg.sort_columns.keys_view()
+        let si: u64 = 0
+        while si < skeys.len() {
+            let sk = skeys[si]
+            if seg.sort_columns.get_view_str(sk) is .Some(scol) {
+                sb.declare_sort_field(sk, scol.ftype)?
+            }
+            si += 1
+        }
+
+        // Stream all active documents into StreamingBuilder
+        let dr = std.bytes.Reader.new(data[seg.docs_start..seg.docs_end])
+        let di: u64 = 0
+        while di < seg.doc_count {
+            let internal_id = dr.u64_le() ?? break
+            let ext_len = (dr.u16_le() ?? break).to_u64()
+            let ext_raw = dr.take(ext_len) ?? break
+            let ext_id = std.text.from_utf8_slice(ext_raw) catch {
+                std.Malformed { .. } => { break }
+            }
+            let del_byte = dr.u8() ?? break
+            let fcount = (dr.u16_le() ?? break).to_u64()
+            let fields_map: Map<str, str> = Map.new()
+            let ffi: u64 = 0
+            while ffi < fcount {
+                let fidx = (dr.u16_le() ?? break).to_u64()
+                let vlen = (dr.u32_le() ?? break).to_u64()
+                let vraw = dr.take(vlen) ?? break
+                if fidx < seg.schema_fields.len() {
+                    let fval = std.text.from_utf8_slice(vraw) catch {
+                        std.Malformed { .. } => { fail StreamError.Malformed }
+                    }
+                    fields_map.insert(seg.schema_fields[fidx].clone(), move fval)
+                }
+                ffi += 1
+            }
+            let is_tombstoned = del_byte != 0 || slice_contains_u64(seg.tombstones.view_of(), internal_id)
+            if !is_tombstoned {
+                let flts = doc_filters.remove(internal_id) ?? Map.new()
+                let srts: Map<str, FilterVal> = Map.new()
+                let sci: u64 = 0
+                while sci < skeys.len() {
+                    let sk = skeys[sci]
+                    if seg.sort_columns.get_view_str(sk) is .Some(scol) {
+                        if internal_id >= 1 && internal_id <= scol.entry_count {
+                            if scol.ftype == FilterFieldType.String {
+                                let op = scol.data_offset + (internal_id - 1) * 8
+                                let or = std.bytes.Reader.new(data[op..op + 8])
+                                let soff = or.u64_le() ?? 0
+                                if soff != 0 {
+                                    let lr = std.bytes.Reader.new(data[soff..soff + 2])
+                                    let sl = (lr.u16_le() ?? 0).to_u64()
+                                    let sv = std.text.from_utf8_slice(data[soff + 2..soff + 2 + sl]) catch {
+                                        std.Malformed { .. } => { fail StreamError.Malformed }
+                                    }
+                                    srts.insert(sk.clone(), .Str { val: sv })
+                                }
+                            } else {
+                                let pp = scol.data_offset + (internal_id - 1) * 9
+                                let pr = std.bytes.Reader.new(data[pp..pp + 9])
+                                let pres = pr.u8() ?? 0
+                                if pres != 0 {
+                                    let ku = pr.u64_le() ?? 0
+                                    let sv = match scol.ftype {
+                                        .Integer => FilterVal.Int { val: ku.cast_signed() },
+                                        .Datetime => FilterVal.Datetime { val: ku.cast_signed() },
+                                        .Boolean => FilterVal.Bool { val: ku != 0 },
+                                        .Float => {
+                                            let rb = if (ku & 0x8000000000000000) != 0 { ku ^ 0x7FFFFFFFFFFFFFFF } else { ku }
+                                            FilterVal.Float { val: std.f64.from_bits(rb) }
+                                        }
+                                        _ => FilterVal.Null,
+                                    }
+                                    srts.insert(sk.clone(), move sv)
+                                }
+                            }
+                        }
+                    }
+                    sci += 1
+                }
+                let stored = seg.read_stored_json(internal_id) ?? ""
+                sb.upsert_complete(ext_id, fields_map, flts, srts, stored)?
+            }
+            di += 1
+        }
+        Option<StreamError>.None
+    } catch {
+        err => Option.Some(err)
+    }
+
+    let _ = MappedSegment.close(move seg)
+    if res is .Some(err) {
+        fail err
+    }
+}
+
+priv fn slice_contains_u64(ids: [u64], target: u64) -> bool {
+    let i: u64 = 0
+    while i < ids.len() {
+        if ids[i] == target {
+            return true
+        }
+        i += 1
+    }
+    false
 }
 
 priv fn ensure_schema_field(mut idx: SearchIndex, field: str) {

@@ -28,6 +28,10 @@ use DevRavik\FastSearch\Indexing\ModelRegistry;
 use DevRavik\FastSearch\Query\CandidateResolver;
 use DevRavik\FastSearch\Query\QueryPlanner;
 use DevRavik\FastSearch\Query\SearchBuilder;
+use DevRavik\FastSearch\Scout\FastSearchScoutEngine;
+use DevRavik\FastSearch\Scout\ScoutIndexSettings;
+use DevRavik\FastSearch\Scout\ScoutModelMapper;
+use DevRavik\FastSearch\Scout\ScoutQueryMapper;
 use DevRavik\FastSearch\Support\BinaryVerifier;
 use DevRavik\FastSearch\Synchronization\ChangeRepository;
 use DevRavik\FastSearch\Synchronization\ModelObserver;
@@ -36,6 +40,7 @@ use Illuminate\Contracts\Config\Repository as ConfigRepository;
 use Illuminate\Contracts\Foundation\Application;
 use Illuminate\Database\DatabaseManager;
 use Illuminate\Support\ServiceProvider;
+use Laravel\Scout\EngineManager;
 
 final class FastSearchServiceProvider extends ServiceProvider
 {
@@ -178,6 +183,30 @@ final class FastSearchServiceProvider extends ServiceProvider
                 $config
             );
         });
+
+        $this->app->singleton(ScoutIndexSettings::class, function (Application $app): ScoutIndexSettings {
+            /** @var ConfigRepository $configRepo */
+            $configRepo = $app->make('config');
+            /** @var array<string, mixed> $scoutConfig */
+            $scoutConfig = $configRepo->get('scout', []);
+
+            return new ScoutIndexSettings($scoutConfig);
+        });
+
+        $this->app->singleton(ScoutModelMapper::class, static function (Application $app): ScoutModelMapper {
+            return new ScoutModelMapper($app->make(ScoutIndexSettings::class));
+        });
+
+        $this->app->singleton(ScoutQueryMapper::class, static fn (): ScoutQueryMapper => new ScoutQueryMapper);
+
+        $this->app->singleton(FastSearchScoutEngine::class, static function (Application $app): FastSearchScoutEngine {
+            return new FastSearchScoutEngine(
+                $app->make(EngineInterface::class),
+                $app->make(ScoutIndexSettings::class),
+                $app->make(ScoutModelMapper::class),
+                $app->make(ScoutQueryMapper::class),
+            );
+        });
     }
 
     public function boot(): void
@@ -209,5 +238,12 @@ final class FastSearchServiceProvider extends ServiceProvider
         }
 
         $this->loadMigrationsFrom(__DIR__.'/../database/migrations');
+
+        if (class_exists('Laravel\Scout\EngineManager')) {
+            $app = $this->app;
+            /** @var EngineManager $engineManager */
+            $engineManager = $app->make('Laravel\Scout\EngineManager');
+            $engineManager->extend('fastsearch', fn (): FastSearchScoutEngine => $app->make(FastSearchScoutEngine::class));
+        }
     }
 }

@@ -22,6 +22,15 @@ trait FastSearchable
             return;
         }
 
+        // Prevent duplicate change processing when Laravel Scout's Searchable trait
+        // is also active on the model with SCOUT_DRIVER=fastsearch.
+        if (
+            config('scout.driver') === 'fastsearch'
+            && in_array('Laravel\Scout\Searchable', class_uses_recursive(static::class), true)
+        ) {
+            return;
+        }
+
         // Register closures directly rather than calling static::observe() to avoid
         // Laravel 13.x recursive bootIfNotBooted() when resolving observer dependencies.
         static::created(static function (Model $model): void {

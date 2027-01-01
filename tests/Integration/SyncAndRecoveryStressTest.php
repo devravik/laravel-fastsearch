@@ -8,6 +8,7 @@ use DevRavik\FastSearch\Concerns\FastSearchable;
 use DevRavik\FastSearch\Connections\SocketConnection;
 use DevRavik\FastSearch\Contracts\EngineInterface;
 use DevRavik\FastSearch\Engines\SocketEngine;
+use DevRavik\FastSearch\Exceptions\FastSearchException;
 use DevRavik\FastSearch\Indexing\DocumentMapper;
 use DevRavik\FastSearch\Indexing\IndexBuilder;
 use DevRavik\FastSearch\Indexing\ModelRegistry;
@@ -236,6 +237,61 @@ final class SyncAndRecoveryStressTest extends TestCase
         $resAfter = $this->makeEngine()->search('sync_products', 'rebuilt', 'contains', ['name'], 10);
         $this->assertSame(['1'], $resAfter['ids']);
         $this->assertSame(1, $this->makeEngine()->stats('sync_products')['active_docs']);
+    }
+
+    public function test_streaming_temp_disk_limit_returns_error_and_preserves_prior_generation(): void
+    {
+        // Restart daemon with tight 1 MiB temp disk limit and 1 MiB memory budget
+        $this->stopDaemon();
+        $binary = getenv('FASTSEARCH_BINARY') ?: '/tmp/fastsearchd';
+        if (file_exists($this->socketPath)) {
+            @unlink($this->socketPath);
+        }
+        $proc = proc_open(
+            [$binary, '--socket', $this->socketPath, '--index-path', $this->indexPath, '--memory-budget-mb', '1', '--max-temp-mb', '1'],
+            [0 => ['pipe', 'r'], 1 => ['file', $this->tempDir.'/stdout.log', 'a'], 2 => ['file', $this->tempDir.'/stderr.log', 'a']],
+            $pipes
+        );
+        $this->assertIsResource($proc);
+        fclose($pipes[0]);
+        $this->proc = $proc;
+        $deadline = microtime(true) + 5.0;
+        while (! file_exists($this->socketPath) && microtime(true) < $deadline) {
+            usleep(10000);
+        }
+        $this->assertFileExists($this->socketPath);
+
+        $engine = $this->makeEngine();
+        $engine->indexBatch('sync_products', [
+            ['id' => '1', 'fields' => ['name' => 'Preserved Baseline Record', 'sku' => 'BASE-1']],
+        ]);
+        $engine->commit('sync_products');
+
+        // Push > 1 MiB of text across batches to trigger TEMP_LIMIT_EXCEEDED cleanly
+        $hitTempLimit = false;
+        $bigPayload = str_repeat('alphabetical-token-padding-', 80);
+        try {
+            for ($b = 0; $b < 15; $b++) {
+                $docs = [];
+                for ($i = 1; $i <= 100; $i++) {
+                    $id = ($b * 100) + $i + 10;
+                    $docs[] = [
+                        'id' => (string) $id,
+                        'fields' => ['name' => "Overflow {$id} {$bigPayload}", 'sku' => "OVF-{$id}"],
+                    ];
+                }
+                $engine->indexBatch('sync_products', $docs);
+            }
+            $engine->commit('sync_products');
+        } catch (FastSearchException $e) {
+            $hitTempLimit = str_contains($e->getMessage(), 'temp') || str_contains($e->getMessage(), 'limit') || str_contains($e->getMessage(), 'Temporary');
+        }
+
+        $this->assertTrue($hitTempLimit, 'Expected TEMP_LIMIT_EXCEEDED when exceeding --max-temp-mb 1');
+
+        // Committed baseline generation must remain intact and searchable
+        $res = $engine->search('sync_products', 'preserved', 'contains', ['name'], 10);
+        $this->assertSame(['1'], $res['ids']);
     }
 
     private function makeEngine(int $timeoutMs = 5000): EngineInterface

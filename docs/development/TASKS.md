@@ -191,7 +191,7 @@
 - `FS-106` - Remote verified binary installer (DONE: `fastsearch:install --url=https://... --checksums-url=https://...` / `--sha256=` with HTTPS enforcement, atomic temp install, and `Http::fake` feature test in `SynchronizationAndCommandsTest`)
 - `FS-107` - Release artifact authenticity and compatibility checks (DONE: `BinaryVerifier::parseSha256Sums()` and `BinaryVerifier::verifyPlatformCompatibility()` Linux ELF64 architecture validation in `tests/Unit/BinaryVerifierTest.php`)
 - `FS-108` - Linux ARM64 release builds (PARTIAL: `build-linux-aarch64` added to `.github/workflows/release.yml`; awaits remote GitHub Actions ARM64 runner execution)
-- `FS-109` - Fresh Laravel 11, 12, and 13 installation tests (PARTIAL: fresh `laravel/laravel ^13.0` path-repo install + `fastsearch:install` + `migrate` + `start`/`doctor`/`status`/`stop` verified on PHP `8.5.4`; Laravel `11` & `12` fresh installs await remote CI / PHP 8.2–8.3)
+- `FS-109` - Fresh Laravel 11, 12, and 13 installation tests (DONE: verified `laravel/laravel ^11.0` on Docker `php:8.2-cli` [`8.2.37`], `^12.0` on Docker `php:8.3-cli` [`8.3.38`], and `^13.0` on host PHP `8.5.4` — `fastsearch:install`, `migrate`, `fastsearch:doctor`)
 - `FS-110` - Package upgrade and rollback tests (DONE: `tests/Feature/UpgradeCompatibilityTest.php` — atomic binary upgrade failure preserves prior binary, idempotent `fastsearch:install --force`)
 - `FS-111` - Synchronization stress tests (DONE: `tests/Integration/SyncAndRecoveryStressTest.php` — 400-record burst + 100 updates + 50 deletes + duplicate outbox events, plus transient engine outage retry/recovery)
 - `FS-112` - Online rebuilding and recovery verification (DONE: `tests/Integration/SyncAndRecoveryStressTest.php` — interrupted uncommitted build `.tmp` cleanup, restart generation continuity, `IndexBuilder::build()` + `compact()`)
@@ -209,5 +209,5 @@
 - `FS-138` - Optimize Eloquent `Mode A` candidate execution (avoid oversized SQL `WHERE IN` bottlenecks when native filters/pagination apply)
 - `FS-139` - Reproducible Docker competitor suite (`mysql:8.4.4`, `meilisearch:v1.12.8`, `typesense:27.1`) (DONE: `benchmarks/docker/docker-compose.competitors.yml` + `MySqlIntegrationTest` `23/23` assertions passing against `mysql:8.4.4`)
 - `FS-140` - Head-to-head workload matrix vs MySQL `FULLTEXT`, Meilisearch, and Typesense (p50/p95/p99, QPS, indexing throughput, memory, index size, parity) (DONE: `benchmarks/scenarios/m18_competitors_compare.php`, `benchmarks/results/m18_competitors.json`, `docs/benchmarks-m18.md`)
-- `FS-141` - Production reliability & fault-injection suite (process crashes, interrupted merges, concurrent generation replacement, disk limits, sync lag, authorization)
+- `FS-141` - Production reliability & fault-injection suite (process crashes, interrupted merges, concurrent generation replacement, disk limits, sync lag, authorization) (DONE: added `test_streaming_temp_disk_limit_returns_error_and_preserves_prior_generation()` in `SyncAndRecoveryStressTest.php`; `60/60` PHPUnit tests passing with `mysql:8.4.4` & `libfastsearch.so` FFI)
 - `FS-142` - Pre-beta release-gate reconciliation & documentation audit

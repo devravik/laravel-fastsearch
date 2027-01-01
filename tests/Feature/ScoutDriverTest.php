@@ -8,10 +8,13 @@ use DevRavik\FastSearch\Concerns\FastSearchable;
 use DevRavik\FastSearch\Connections\SocketConnection;
 use DevRavik\FastSearch\Contracts\EngineInterface;
 use DevRavik\FastSearch\Engines\SocketEngine;
+use DevRavik\FastSearch\FastSearchManager;
 use DevRavik\FastSearch\Scout\FastSearchScoutEngine;
 use DevRavik\FastSearch\Synchronization\ChangeRepository;
+use DevRavik\FastSearch\Synchronization\IndexReconciler;
 use DevRavik\FastSearch\Tests\Fixtures\FakeEngine;
 use DevRavik\FastSearch\Tests\TestCase;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
@@ -171,6 +174,54 @@ final class ScoutDriverTest extends TestCase
             @proc_terminate($proc);
             @proc_close($proc);
         }
+    }
+
+    public function test_scout_bulk_import_defers_commits_until_completion(): void
+    {
+        $engine = $this->app->make(EngineInterface::class);
+        $this->assertInstanceOf(FakeEngine::class, $engine);
+
+        /** @var FastSearchScoutEngine $scoutEngine */
+        $scoutEngine = $this->app->make(FastSearchScoutEngine::class);
+
+        $p1 = ScoutProduct::query()->create(['name' => 'Bulk Alpha', 'category_id' => 1, 'status' => 'active', 'price' => 10]);
+        $p2 = ScoutProduct::query()->create(['name' => 'Bulk Beta', 'category_id' => 1, 'status' => 'active', 'price' => 20]);
+        $beforeGen = $engine->stats('scout_products')['generation'] ?? 0;
+
+        $scoutEngine->withoutImmediateCommit(function () use ($scoutEngine, $p1, $p2): void {
+            $scoutEngine->update(new Collection([$p1]));
+            $scoutEngine->update(new Collection([$p2]));
+        });
+
+        $stats = $engine->stats('scout_products');
+        $this->assertSame(2, $stats['active_docs']);
+        $this->assertSame($beforeGen + 1, $stats['generation']);
+    }
+
+    public function test_cli_maintenance_and_reconcile_support_scout_only_models_and_raw_index_names(): void
+    {
+        $p1 = ScoutProduct::query()->create(['name' => 'Scout CLI One', 'category_id' => 1, 'status' => 'active', 'price' => 100]);
+        ScoutProduct::query()->create(['name' => 'Scout CLI Two', 'category_id' => 1, 'status' => 'active', 'price' => 200]);
+
+        // Reconcile Scout-only model via IndexReconciler (repair=true verifies ScoutModelMapper + ScoutIndexSettings wiring)
+        /** @var IndexReconciler $reconciler */
+        $reconciler = $this->app->make(IndexReconciler::class);
+        $report = $reconciler->reconcile(ScoutProduct::class, true);
+        $this->assertSame('scout_products', $report['index']);
+        $this->assertSame(2, $report['database_records']);
+        $this->assertSame(2, $report['indexed_records']);
+
+        // Stats, compact, verify, drop by raw index name and Scout model class
+        /** @var FastSearchManager $manager */
+        $manager = $this->app->make(FastSearchManager::class);
+        $this->assertSame(2, $manager->indexes()->stats('scout_products')['active_docs']);
+        $this->assertSame(2, $manager->indexes()->stats(ScoutProduct::class)['active_docs']);
+        $manager->indexes()->compact('scout_products');
+        $manager->indexes()->verify('scout_products');
+        $manager->indexes()->drop('scout_products');
+
+        $this->assertSame(0, $manager->indexes()->stats('scout_products')['active_docs'] ?? 0);
+        $this->assertNotNull($p1->id);
     }
 }
 

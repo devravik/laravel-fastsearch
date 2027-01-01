@@ -1256,7 +1256,7 @@ priv fn dispatch_read_request(
                 let adj_active = if seg_count == 1 {
                     release_snapshot_list(move segs)
                     if active_docs > del_ids.len() { active_docs - del_ids.len() } else { 0 }
-                } else if total_docs <= 50000 {
+                } else {
                     let skip_ext: Map<str, bool> = Map.new()
                     let di_s: u64 = 0
                     while di_s < del_ids.len() {
@@ -1267,8 +1267,8 @@ priv fn dispatch_read_request(
                     let rev_s = segs.len()
                     while rev_s > 0 {
                         rev_s -= 1
-                        let docs_s = std.sync.Shared.with_mutex(segs[rev_s], |mut seg| {
-                            seg.export_live_docs(skip_ext) catch {
+                        let ext_ids_s = std.sync.Shared.with_mutex(segs[rev_s], |mut seg| {
+                            seg.export_live_ext_ids(skip_ext) catch {
                                 StorageError.Truncated => []
                                 StorageError.BadMagic => []
                                 StorageError.UnsupportedVersion => []
@@ -1279,17 +1279,14 @@ priv fn dispatch_read_request(
                             }
                         })
                         let li: u64 = 0
-                        while li < docs_s.len() {
-                            skip_ext.insert(docs_s[li].external_id.clone(), true)
+                        while li < ext_ids_s.len() {
+                            skip_ext.insert(ext_ids_s[li].clone(), true)
                             unique_live += 1
                             li += 1
                         }
                     }
                     release_snapshot_list(move segs)
                     unique_live
-                } else {
-                    release_snapshot_list(move segs)
-                    if active_docs > del_ids.len() { active_docs - del_ids.len() } else { 0 }
                 }
                 let d = std.bytes.Bytes.new()
                 d.push_str("{\"index\":")
@@ -1371,8 +1368,8 @@ priv fn dispatch_read_request(
         let rev = segs.len()
         while rev > 0 {
             rev -= 1
-            let docs = std.sync.Shared.with_mutex(segs[rev], |mut seg| {
-                seg.export_live_docs(skip_ext) catch {
+            let ext_ids = std.sync.Shared.with_mutex(segs[rev], |mut seg| {
+                seg.export_live_ext_ids(skip_ext) catch {
                     StorageError.Truncated => []
                     StorageError.BadMagic => []
                     StorageError.UnsupportedVersion => []
@@ -1383,8 +1380,8 @@ priv fn dispatch_read_request(
                 }
             })
             let li: u64 = 0
-            while li < docs.len() {
-                let eid = docs[li].external_id
+            while li < ext_ids.len() {
+                let eid = ext_ids[li]
                 skip_ext.insert(eid.clone(), true)
                 all_ids.push(eid.clone())
                 li += 1
@@ -2961,7 +2958,7 @@ priv fn handle_commit_op(
             // Strip any deleted_ids that were re-upserted in this new segment
             if !om.deleted_ids.is_empty() {
                 let empty_skip: Map<str, bool> = Map.new()
-                let new_docs = new_seg.export_live_docs(empty_skip) catch {
+                let new_ext_ids = new_seg.export_live_ext_ids(empty_skip) catch {
                     StorageError.Truncated => []
                     StorageError.BadMagic => []
                     StorageError.UnsupportedVersion => []
@@ -2972,8 +2969,8 @@ priv fn handle_commit_op(
                 }
                 let upserted_set: Map<str, bool> = Map.new()
                 let ui: u64 = 0
-                while ui < new_docs.len() {
-                    upserted_set.insert(new_docs[ui].external_id.clone(), true)
+                while ui < new_ext_ids.len() {
+                    upserted_set.insert(new_ext_ids[ui].clone(), true)
                     ui += 1
                 }
                 let di: u64 = 0

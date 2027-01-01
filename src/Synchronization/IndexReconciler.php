@@ -9,6 +9,8 @@ use DevRavik\FastSearch\Engines\SocketEngine;
 use DevRavik\FastSearch\Exceptions\FastSearchException;
 use DevRavik\FastSearch\Indexing\DocumentMapper;
 use DevRavik\FastSearch\Indexing\ModelRegistry;
+use DevRavik\FastSearch\Scout\ScoutIndexSettings;
+use DevRavik\FastSearch\Scout\ScoutModelMapper;
 use Illuminate\Database\Eloquent\Model;
 
 /**
@@ -20,6 +22,8 @@ final readonly class IndexReconciler
         private EngineInterface $engine,
         private ModelRegistry $registry,
         private DocumentMapper $mapper,
+        private ?ScoutIndexSettings $scoutSettings = null,
+        private ?ScoutModelMapper $scoutMapper = null,
     ) {}
 
     /**
@@ -37,15 +41,19 @@ final readonly class IndexReconciler
     public function reconcile(string $modelClass, bool $repair = false, int $chunkSize = 500): array
     {
         $model = new $modelClass;
-        $indexName = $this->registry->indexNameFor($modelClass);
+        $isFastSearchable = method_exists($model, 'fastSearchConfiguration');
+        $indexName = $this->resolveIndexName($modelClass, $model, $isFastSearchable);
         $keyName = $model->getKeyName();
         $chunkSize = max(1, $chunkSize);
 
         /** @var array<string, bool> $dbIds */
         $dbIds = [];
-        $model->newQuery()->select([$keyName])->orderBy($keyName)->chunk($chunkSize, function ($rows) use (&$dbIds): void {
+        $model->newQuery()->select([$keyName])->chunkById($chunkSize, function ($rows) use (&$dbIds): void {
             /** @var Model $row */
             foreach ($rows as $row) {
+                if (method_exists($row, 'shouldBeSearchable') && ! $row->shouldBeSearchable()) {
+                    continue;
+                }
                 $key = $row->getKey();
                 if (is_scalar($key) && (string) $key !== '') {
                     $dbIds[(string) $key] = true;
@@ -91,23 +99,43 @@ final readonly class IndexReconciler
 
         $repaired = false;
         if ($repair && ($missingIds !== [] || $obsoleteIds !== [])) {
-            $columns = $this->mapper->selectableColumns($model);
+            if ($isFastSearchable) {
+                $columns = $this->mapper->selectableColumns($model);
+                $filterSchema = $this->mapper->filterSchema($model);
+                $sortSchema = $this->mapper->sortSchema($model);
+            } else {
+                $columns = ['*'];
+                $scoutSchema = $this->scoutSettings?->schemaFor($model, $indexName) ?? ['filter_schema' => [], 'sort_schema' => []];
+                $filterSchema = $scoutSchema['filter_schema'];
+                $sortSchema = $scoutSchema['sort_schema'];
+            }
+
             foreach (array_chunk($missingIds, $chunkSize) as $chunk) {
                 $records = $model->newQuery()->select($columns)->whereIn($keyName, $chunk)->get();
                 $docs = [];
                 /** @var Model $record */
                 foreach ($records as $record) {
-                    $mapped = $this->mapper->map($record);
+                    if ($isFastSearchable) {
+                        $mapped = $this->mapper->map($record);
+                    } elseif ($this->scoutMapper !== null) {
+                        $mapped = $this->scoutMapper->map($record, $indexName);
+                    } else {
+                        throw new FastSearchException('ScoutModelMapper is required to reconcile Scout models.');
+                    }
+
                     if ($mapped['id'] !== '') {
                         $docs[] = $mapped;
                     }
                 }
                 if ($docs !== []) {
+                    if (! $isFastSearchable && $this->scoutMapper !== null) {
+                        $filterSchema = $this->scoutMapper->inferBatchFilterSchema($model, $indexName, $docs);
+                    }
                     $this->engine->indexBatch(
                         $indexName,
                         $docs,
-                        $this->mapper->filterSchema($model),
-                        $this->mapper->sortSchema($model),
+                        $filterSchema,
+                        $sortSchema,
                     );
                 }
             }
@@ -136,5 +164,28 @@ final readonly class IndexReconciler
             'obsolete_documents' => count($obsoleteIds),
             'repaired' => $repaired,
         ];
+    }
+
+    /**
+     * @param  class-string<Model>  $modelClass
+     */
+    private function resolveIndexName(string $modelClass, Model $model, bool $isFastSearchable): string
+    {
+        if ($isFastSearchable) {
+            return $this->registry->indexNameFor($modelClass);
+        }
+
+        if ($this->scoutSettings !== null && method_exists($model, 'searchableAs')) {
+            return $this->scoutSettings->indexNameFor($model);
+        }
+
+        if (method_exists($model, 'searchableAs')) {
+            $name = $model->searchableAs();
+            if (is_string($name) && $name !== '') {
+                return $name;
+            }
+        }
+
+        return $this->registry->indexNameFor($modelClass);
     }
 }

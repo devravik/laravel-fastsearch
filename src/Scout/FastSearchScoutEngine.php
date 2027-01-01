@@ -21,6 +21,11 @@ use Laravel\Scout\Engines\Engine;
  */
 final class FastSearchScoutEngine extends Engine
 {
+    private bool $deferCommits = false;
+
+    /** @var array<string, bool> */
+    private array $pendingCommitIndexes = [];
+
     public function __construct(
         private readonly EngineInterface $engine,
         private readonly ScoutIndexSettings $settings,
@@ -28,6 +33,57 @@ final class FastSearchScoutEngine extends Engine
         private readonly ScoutQueryMapper $queryMapper,
         private readonly ?SyncCoordinator $coordinator = null,
     ) {}
+
+    /**
+     * Defer per-chunk commits during bulk Scout imports so a single segment is committed at the end.
+     */
+    public function beginBulkImport(): void
+    {
+        $this->deferCommits = true;
+    }
+
+    /**
+     * Flush pending deferred commits (or a specific index) and exit bulk-import mode.
+     */
+    public function endBulkImport(?string $indexName = null): void
+    {
+        $this->deferCommits = false;
+
+        $targets = $indexName !== null
+            ? (isset($this->pendingCommitIndexes[$indexName]) ? [$indexName] : [])
+            : array_keys($this->pendingCommitIndexes);
+
+        foreach ($targets as $target) {
+            unset($this->pendingCommitIndexes[$target]);
+            if ($this->engine instanceof SocketEngine) {
+                $this->engine->commitAndConfirm($target);
+            } else {
+                $this->engine->commit($target);
+            }
+        }
+    }
+
+    /**
+     * Execute a bulk Scout callback with deferred commits and commit once at completion.
+     *
+     * @template TReturn
+     *
+     * @param  callable(): TReturn  $callback
+     * @return TReturn
+     */
+    public function withoutImmediateCommit(callable $callback): mixed
+    {
+        $wasDeferred = $this->deferCommits;
+        $this->deferCommits = true;
+
+        try {
+            return $callback();
+        } finally {
+            if (! $wasDeferred) {
+                $this->endBulkImport();
+            }
+        }
+    }
 
     /**
      * @param  EloquentCollection<int, Model>  $models
@@ -67,6 +123,12 @@ final class FastSearchScoutEngine extends Engine
 
         $this->runAfterModelCommit($first, function () use ($indexName, $documents, $filterSchema, $sortSchema): void {
             $this->engine->indexBatch($indexName, $documents, $filterSchema, $sortSchema);
+            if ($this->deferCommits) {
+                $this->pendingCommitIndexes[$indexName] = true;
+
+                return;
+            }
+
             if ($this->engine instanceof SocketEngine) {
                 $this->engine->commitAndConfirm($indexName);
             } else {

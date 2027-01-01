@@ -2562,6 +2562,45 @@ pub fn MappedSegment.export_sort_specs(seg: MappedSegment) -> Vec<ExportedFieldS
     out
 }
 
+pub fn MappedSegment.export_live_ext_ids(
+    seg: MappedSegment,
+    skip_external: view Map<str, bool>,
+) -> Vec<str> fails { StorageError } {
+    let data = seg.map.view_of()
+    let tomb_map: Map<u64, bool> = Map.new()
+    let ti: u64 = 0
+    while ti < seg.tombstones.len() {
+        tomb_map.insert(seg.tombstones[ti], true)
+        ti += 1
+    }
+
+    let out: Vec<str> = []
+    let r = std.bytes.Reader.new(data[seg.docs_start..seg.docs_end])
+    let di: u64 = 0
+    while di < seg.doc_count {
+        let internal_id = r.u64_le() ?? fail StorageError.Malformed
+        let ext_len = (r.u16_le() ?? fail StorageError.Malformed).to_u64()
+        let ext_raw = r.take(ext_len) ?? fail StorageError.Malformed
+        let ext_id = std.text.from_utf8_slice(ext_raw) catch {
+            std.Malformed { .. } => { fail StorageError.Malformed }
+        }
+        let del_byte = r.u8() ?? fail StorageError.Malformed
+        let fcount = (r.u16_le() ?? fail StorageError.Malformed).to_u64()
+        let fi: u64 = 0
+        while fi < fcount {
+            let _fidx = r.u16_le() ?? fail StorageError.Malformed
+            let vlen = (r.u32_le() ?? fail StorageError.Malformed).to_u64()
+            let _vraw = r.take(vlen) ?? fail StorageError.Malformed
+            fi += 1
+        }
+        if del_byte == 0 && !tomb_map.contains(internal_id) && !skip_external.contains(ext_id) {
+            out.push(ext_id)
+        }
+        di += 1
+    }
+    out
+}
+
 pub fn MappedSegment.export_live_docs(
     seg: MappedSegment,
     skip_external: view Map<str, bool>,

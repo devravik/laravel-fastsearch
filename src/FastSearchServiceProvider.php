@@ -131,7 +131,8 @@ final class FastSearchServiceProvider extends ServiceProvider
             return new IndexManager(
                 $app->make(EngineInterface::class),
                 $app->make(ModelRegistry::class),
-                $app->make(IndexBuilder::class)
+                $app->make(IndexBuilder::class),
+                $app->make(ScoutIndexSettings::class),
             );
         });
 
@@ -237,6 +238,8 @@ final class FastSearchServiceProvider extends ServiceProvider
                 $app->make(EngineInterface::class),
                 $app->make(ModelRegistry::class),
                 $app->make(DocumentMapper::class),
+                $app->make(ScoutIndexSettings::class),
+                $app->make(ScoutModelMapper::class),
             );
         });
 

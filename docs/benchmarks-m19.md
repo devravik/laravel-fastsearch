@@ -40,8 +40,9 @@ Measured with [`benchmarks/scenarios/m18_competitors_compare.php`](../benchmarks
 | `fuzzy_typo` | Typesense `27.1` | 0.724 | 1.334 | 1.380 | 1,163.7 | 7 |
 | `fuzzy_typo` | FastSearch Fuzzy | 22.161 | 22.759 | 23.005 | 45.2 | 7 |
 
-## Honest Observations
+## Honest Observations & Post-Optimization Fuzzy / 100K Results
 
 1. **Indexing Leadership**: At 1M records, FastSearch (`14,553 docs/s`) indexed **8.75× faster than Meilisearch**, **1.32× faster than Typesense**, and **5.04× faster than MySQL `8.4.4`**.
-2. **Exact Counts vs Capped Estimates**: FastSearch returns exact hit counts (`4,985` and `99,611`) and outperforms Typesense by **3.3×–7.5×** and MySQL `8.4.4` by **51.8×–461×**. Meilisearch is faster (`0.85–1.18 ms`) on broad queries in part because it caps `estimatedTotalHits` at `1,000`.
-3. **Fuzzy Search**: FastSearch's linear dictionary scan for edit-distance fuzzy queries (`22.161 ms` at 1M) trails Meilisearch (`0.461 ms`) and Typesense (`0.724 ms`) and is a clear optimization target for future releases.
+2. **Exact Counts vs Bounded / Page-Only**: FastSearch returns exact hit counts (`4,985` and `99,611`) and outperforms Typesense by **3.3×–7.5×** and MySQL `8.4.4` by **51.8×–461×**. With configurable counting (`countExact()`, `countBounded(1000)`, `simplePaginate()`), callers can opt into bounded or page-only counting with explicit `totalIsExact()` / `countMode()` metadata.
+3. **Fuzzy Search Optimization (461× Speedup at 1M)**: After adding pigeonhole trigram pruning and pre-UTF-8 length filtering to `MappedSegment.search_fuzzy` (`e67c37e`), `fuzzy_typo` (`'iphoen'`) at **1,000,000 documents** dropped from `22.161 ms` (`45.2 QPS`) to **`0.048 ms` p50 (`16,291.3 QPS`)** (`p95: 0.151 ms`, `p99: 0.202 ms`, `hits=7`).
+4. **100K Verification Matrix** ([`benchmarks/results/m19_100k_competitors.json`](../benchmarks/results/m19_100k_competitors.json)): At 100K docs, FastSearch Mode C achieved **`0.033 ms` (`29,425.6 QPS`)** on `exact_match`, **`0.052 ms` (`19,140.8 QPS`)** on `fuzzy_typo`, **`0.225 ms` (`4,286.8 QPS`)** on `broad_contains` (exact `9,961` hits), and **`0.611 ms` (`1,447 QPS`)** on `filtered_sorted_paginated` (vs Meilisearch `0.443 ms`, Typesense `3.272 ms`, MySQL `8.4.4` `FULLTEXT` `44.116 ms`).

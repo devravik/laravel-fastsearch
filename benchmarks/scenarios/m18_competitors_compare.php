@@ -551,6 +551,51 @@ $matrix[] = $measure('broad_contains', 'fastsearch_mode_c', static function (): 
     return ['total' => $res->total()];
 });
 
+$matrix[] = $measure('broad_contains', 'fastsearch_mode_c_bounded', static function (): array {
+    $res = FastSearch::index('products')->search('wireless')->countBounded(1000)->paginate(20);
+
+    return ['total' => $res->total()];
+});
+
+$matrix[] = $measure('broad_contains', 'fastsearch_mode_c_page_only', static function (): array {
+    $res = FastSearch::index('products')->search('wireless')->simplePaginate(20);
+
+    return ['total' => $res->total()];
+});
+
+// 3b. Exact matching ('apl-ip16-1337')
+$matrix[] = $measure('exact_match', 'mysql_like', static function (): array {
+    $res = DB::table('m18_products')->where('sku', 'like', '%apl-ip16-1337%')->paginate(20);
+
+    return ['total' => $res->total()];
+});
+
+$matrix[] = $measure('exact_match', 'meilisearch', static function () use ($httpReq, $meiliCh, $meiliUrl, $meiliHeaders): array {
+    $res = $httpReq($meiliCh, 'POST', "{$meiliUrl}/indexes/products/search", $meiliHeaders, json_encode([
+        'q' => 'apl-ip16-1337',
+        'limit' => 20,
+    ]));
+
+    return ['total' => $res['body']['estimatedTotalHits'] ?? 0];
+});
+
+$matrix[] = $measure('exact_match', 'typesense', static function () use ($httpReq, $tsCh, $typesenseUrl, $tsHeaders): array {
+    $q = http_build_query([
+        'q' => 'apl-ip16-1337',
+        'query_by' => 'name,sku,description',
+        'per_page' => 20,
+    ]);
+    $res = $httpReq($tsCh, 'GET', "{$typesenseUrl}/collections/products/documents/search?{$q}", $tsHeaders);
+
+    return ['total' => $res['body']['found'] ?? 0];
+});
+
+$matrix[] = $measure('exact_match', 'fastsearch_mode_c', static function (): array {
+    $res = FastSearch::index('products')->search('apl-ip16-1337', null, 'exact')->paginate(20);
+
+    return ['total' => $res->total()];
+});
+
 // 4. Typo tolerant fuzzy search ('iphoen')
 $matrix[] = $measure('fuzzy_typo', 'meilisearch', static function () use ($httpReq, $meiliCh, $meiliUrl, $meiliHeaders): array {
     $res = $httpReq($meiliCh, 'POST', "{$meiliUrl}/indexes/products/search", $meiliHeaders, json_encode([

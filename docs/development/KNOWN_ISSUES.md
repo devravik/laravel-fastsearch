@@ -17,8 +17,8 @@ Only verified issues and open discrepancies belong here.
 6. **`M12`/`M13.1` streaming indexing throughput (`FS-131`)**:
    - Memory-bounded streaming indexing (`engine/streaming.blood`) verified up to **10M records** (`FS-130`, `3.42 GiB` segment, `parity_ok: true`) and inside a **`256 MiB` cgroup v2** cap at 1M records (`FS-129`, `1.52–3.86 MiB` `RssAnon`).
    - End-to-end indexing+commit throughput (`30.3K docs/s` at 100K, `22.3K docs/s` at 1M, `13.6K docs/s` at 10M) remains below the `50K docs/sec` target because `commit()` performs `.fsr` run flushing + k-way `merge_run_group` + full CRC32C verification passes (`indexBatch` alone is `55.7K–71.6K docs/s`).
-7. **Benchmark scope & competitor baselines (`M16` / `M18`)**:
-   - End-to-end Laravel/Eloquent, Scout, Direct Search, MySQL `8.4.4` (`LIKE` & `FULLTEXT`), Meilisearch `v1.12.8`, and Typesense `27.1` benchmarks are recorded in `docs/benchmarks-m16.md` and `docs/benchmarks-m18.md`. Meilisearch (`0.246 ms`) and Typesense (`0.279 ms`) remain faster on `fuzzy_typo` than FastSearch's `1.508 ms`.
+7. **Benchmark scope & competitor baselines (`M16` / `M18` / `M19`)**:
+   - End-to-end Laravel/Eloquent, Scout, Direct Search, MySQL `8.4.4` (`LIKE` & `FULLTEXT`), Meilisearch `v1.12.8`, and Typesense `27.1` benchmarks are recorded in `docs/benchmarks-m16.md`, `docs/benchmarks-m18.md`, and `docs/benchmarks-m19.md`. Following pigeonhole trigram pruning (`e67c37e`), FastSearch `fuzzy_typo` improved from `22.161 ms` to **`0.048 ms` p50 (`16,291.3 QPS`)** at 1M docs. Short fuzzy queries (`len < 6` for `d=1`, `len < 9` for `d=2`) still use the length-filtered dictionary scan.
 
 ## Resolved
 

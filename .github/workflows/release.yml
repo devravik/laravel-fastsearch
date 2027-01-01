@@ -47,17 +47,19 @@ jobs:
       - name: Package artifacts and SHA-256 checksums
         working-directory: dist
         run: |
+          cp fastsearchd fastsearchd-linux-x86_64
           tar -czf fastsearch-engine-linux-x86_64.tar.gz fastsearchd libfastsearch.so fastsearch.h
-          sha256sum fastsearchd libfastsearch.so fastsearch.h fastsearch-engine-linux-x86_64.tar.gz > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          sha256sum fastsearchd-linux-x86_64 fastsearchd libfastsearch.so fastsearch.h fastsearch-engine-linux-x86_64.tar.gz > SHA256SUMS.x86_64.txt
+          cat SHA256SUMS.x86_64.txt
 
       - name: Upload packaged release artifacts
         uses: actions/upload-artifact@v4
         with:
           name: fastsearch-engine-linux-x86_64
           path: |
+            dist/fastsearchd-linux-x86_64
             dist/fastsearch-engine-linux-x86_64.tar.gz
-            dist/SHA256SUMS.txt
+            dist/SHA256SUMS.x86_64.txt
 
   build-linux-aarch64:
     name: Build Linux ARM64 (Blood 0.0.28)
@@ -97,14 +99,67 @@ jobs:
       - name: Package artifacts and SHA-256 checksums
         working-directory: dist
         run: |
+          cp fastsearchd fastsearchd-linux-aarch64
           tar -czf fastsearch-engine-linux-aarch64.tar.gz fastsearchd libfastsearch.so fastsearch.h
-          sha256sum fastsearchd libfastsearch.so fastsearch.h fastsearch-engine-linux-aarch64.tar.gz > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          sha256sum fastsearchd-linux-aarch64 fastsearchd libfastsearch.so fastsearch.h fastsearch-engine-linux-aarch64.tar.gz > SHA256SUMS.aarch64.txt
+          cat SHA256SUMS.aarch64.txt
 
       - name: Upload packaged release artifacts
         uses: actions/upload-artifact@v4
         with:
           name: fastsearch-engine-linux-aarch64
           path: |
+            dist/fastsearchd-linux-aarch64
             dist/fastsearch-engine-linux-aarch64.tar.gz
-            dist/SHA256SUMS.txt
+            dist/SHA256SUMS.aarch64.txt
+
+  publish-release:
+    name: Publish GitHub Release Assets
+    needs: [build-linux-x86_64, build-linux-aarch64]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS.txt and fastsearch-engine-manifest.json
+        working-directory: release-assets
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          sha256sum fastsearchd-linux-x86_64 fastsearchd-linux-aarch64 fastsearch-engine-linux-x86_64.tar.gz fastsearch-engine-linux-aarch64.tar.gz > SHA256SUMS.txt
+          SHA_X86=$(sha256sum fastsearchd-linux-x86_64 | awk '{print $1}')
+          SHA_ARM=$(sha256sum fastsearchd-linux-aarch64 | awk '{print $1}')
+          cat > fastsearch-engine-manifest.json <<EOF
+          {
+            "version": "${VERSION}",
+            "protocol_version": 1,
+            "artifacts": {
+              "linux-x86_64": {
+                "filename": "fastsearchd-linux-x86_64",
+                "sha256": "${SHA_X86}"
+              },
+              "linux-aarch64": {
+                "filename": "fastsearchd-linux-aarch64",
+                "sha256": "${SHA_ARM}"
+              }
+            }
+          }
+          EOF
+          cat fastsearch-engine-manifest.json
+
+      - name: Attach assets to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-assets/fastsearchd-linux-x86_64
+            release-assets/fastsearchd-linux-aarch64
+            release-assets/fastsearch-engine-linux-x86_64.tar.gz
+            release-assets/fastsearch-engine-linux-aarch64.tar.gz
+            release-assets/SHA256SUMS.txt
+            release-assets/fastsearch-engine-manifest.json

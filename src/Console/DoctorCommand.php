@@ -5,34 +5,79 @@ declare(strict_types=1);
 namespace DevRavik\FastSearch\Console;
 
 use DevRavik\FastSearch\FastSearchManager;
-use DevRavik\FastSearch\Synchronization\ChangeRepository;
+use DevRavik\FastSearch\Installation\RequirementChecker;
+use DevRavik\FastSearch\Installation\RequirementResult;
 use Illuminate\Console\Command;
-use Illuminate\Support\Facades\Schema;
 
 final class DoctorCommand extends Command
 {
     /** @var string */
-    protected $signature = 'fastsearch:doctor';
+    protected $signature = 'fastsearch:doctor
+        {--json : Output diagnostic results as JSON}';
 
     /** @var string */
     protected $description = 'Run FastSearch installation and environment diagnostics';
 
-    public function handle(FastSearchManager $manager): int
+    public function handle(FastSearchManager $manager, RequirementChecker $checker): int
     {
-        $lifecycle = $manager->lifecycle();
-        $health = $lifecycle->health();
-        $config = $manager->getConfig();
-        $indexPath = is_string($config['index_path'] ?? null) ? $config['index_path'] : '';
+        $report = $checker->run($manager, true);
 
-        $this->line('PHP version:        '.PHP_VERSION);
-        $this->line('Sockets extension:  '.(extension_loaded('sockets') ? 'loaded' : 'missing'));
-        $this->line('mbstring extension: '.(extension_loaded('mbstring') ? 'loaded' : 'missing'));
-        $this->line('Binary installed:   '.($lifecycle->isBinaryInstalled() ? 'yes' : 'no'));
-        $this->line('Daemon running:     '.(($health['running'] ?? false) ? 'yes' : 'no'));
-        $this->line('Index dir writable: '.($indexPath !== '' && is_dir($indexPath) && is_writable($indexPath) ? 'yes' : 'no'));
-        $this->line('Outbox table:       '.(Schema::hasTable(ChangeRepository::TABLE) ? 'present' : 'not migrated'));
-        $this->line('Registered models:  '.count($manager->registry()->all()));
+        if ((bool) $this->option('json')) {
+            $payload = [
+                'status' => $report['status'],
+                'summary' => [
+                    'passes' => $report['passes'],
+                    'warnings' => $report['warnings'],
+                    'failures' => $report['failures'],
+                    'blocking_failures' => $report['blocking_failures'],
+                ],
+                'platform' => $report['platform'],
+                'checks' => array_map(
+                    static fn (RequirementResult $result): array => $result->toArray(),
+                    $report['checks'],
+                ),
+            ];
 
-        return self::SUCCESS;
+            $encoded = json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+            $this->line(is_string($encoded) ? $encoded : '{}');
+
+            return $report['blocking_failures'] > 0 ? self::FAILURE : self::SUCCESS;
+        }
+
+        $this->line('Laravel FastSearch Diagnostics');
+        $this->line(str_repeat('-', 40));
+
+        foreach ($report['checks'] as $check) {
+            $tag = match ($check->status) {
+                RequirementResult::STATUS_PASS => '<fg=green>PASS</>',
+                RequirementResult::STATUS_WARN => '<fg=yellow>WARN</>',
+                default => '<fg=red>FAIL</>',
+            };
+
+            $this->line(sprintf('  %s  %s: %s', $tag, $check->label, $check->summary));
+        }
+
+        $remediations = array_values(array_filter(
+            $report['checks'],
+            static fn (RequirementResult $check): bool => ! $check->isPass() && $check->remediation !== null && $check->remediation !== '',
+        ));
+
+        if ($remediations !== []) {
+            $this->newLine();
+            $this->line('Remediation:');
+            foreach ($remediations as $item) {
+                $this->line(sprintf('  [%s] %s: %s', $item->status, $item->label, (string) $item->remediation));
+            }
+        }
+
+        $this->newLine();
+        $this->line(sprintf(
+            'Summary: %d passed, %d warnings, %d failed',
+            $report['passes'],
+            $report['warnings'],
+            $report['failures'],
+        ));
+
+        return $report['blocking_failures'] > 0 ? self::FAILURE : self::SUCCESS;
     }
 }

@@ -47,7 +47,7 @@ final class EngineLifecycle
         $this->indexPath = $indexPath;
         $baseDir = dirname($socketPath);
         $this->pidFile = $pidFile ?? $baseDir.'/fastsearchd.pid';
-        $this->logFile = $logFile ?? dirname($baseDir).'/logs/engine.log';
+        $this->logFile = $logFile ?? dirname($indexPath).'/logs/engine.log';
         $this->timeoutMs = max(1, $timeoutMs);
         $this->memoryBudgetMb = max(1, $memoryBudgetMb);
         $this->mergeFanIn = max(2, min(64, $mergeFanIn));
@@ -67,6 +67,11 @@ final class EngineLifecycle
     public function getPidFile(): string
     {
         return $this->pidFile;
+    }
+
+    public function getLogFile(): string
+    {
+        return $this->logFile;
     }
 
     public function isBinaryInstalled(): bool

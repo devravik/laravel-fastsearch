@@ -1,13 +1,13 @@
 {
-    "timestamp_utc": "2026-12-31T20:14:35Z",
+    "timestamp_utc": "2027-01-01T07:10:09Z",
     "dataset_docs": 100000,
     "iterations": 100,
     "query": "iphone",
     "php_version": "8.5.4",
-    "index_time_ms": 2563.53,
-    "docs_per_sec": 39008.7,
+    "index_time_ms": 2915.42,
+    "docs_per_sec": 34300.3,
     "segment_bytes": 25356703,
-    "daemon_rss_kb": 109952,
+    "daemon_rss_kb": 109264,
     "parity_ok": true,
     "parity": {
         "iphone": true,
@@ -15,11 +15,11 @@
         "apl-ip16-4242": true,
         "meridian": true
     },
-    "sqlite_like_p50_ms": 13.868,
-    "sqlite_like_p95_ms": 14.145,
+    "sqlite_like_p50_ms": 13.924,
+    "sqlite_like_p95_ms": 14.348,
     "fastsearch_ipc_p50_ms": 0.017,
     "fastsearch_ipc_p95_ms": 0.018,
     "fastsearch_native_p50_ms": 0.001,
     "fastsearch_native_p95_ms": 0.001,
-    "speedup_ipc_vs_sqlite_p50": 815.76
+    "speedup_ipc_vs_sqlite_p50": 819.06
 }

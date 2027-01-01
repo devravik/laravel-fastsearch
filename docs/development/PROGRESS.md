@@ -8,6 +8,8 @@ Gates `G00`–`G04`, `G08` (alpha), and `G09` (100k native/IPC scope) are passed
 
 ## Completed
 
+- `FS-153`–`FS-167` (`M20` / `G20`) - Developer experience & installation readiness: audited runtime PHP requirements (`composer.json` `ext-mbstring`, `stream_socket_client` `unix://`), added shared `src/Installation/` diagnostics & installer (`RequirementChecker`, `PlatformDetector`, `ExtensionChecker`, `StorageChecker`, `EngineReleaseResolver`, `EngineInstaller`), refactored `fastsearch:install` (`--check`, `--no-start`, `--binary`, config/binary preservation, non-zero exit codes) and `fastsearch:doctor` (`--json`, `PASS`/`WARN`/`FAIL`, non-zero exit codes), standardized `.github/workflows/release.yml` raw binaries + `fastsearch-engine-manifest.json`, fixed `v2` segment `decode_segment_bundle` promotion in `engine/storage.blood` for Scout `delete()`/`compact()`, rewrote public `README.md` Scout-first with `systemd`/Supervisor/Docker supervision, and verified fresh Laravel 11–13 installs & `InstallationDiagnosticsTest`.
+
 - `FS-001`–`FS-005` - Repository, Composer (`php: ^8.2`, Laravel `11–13`), Blood `0.0.28` native toolchain (`FS-003.5`), instructions, Pint/Larastan/PHPUnit/CI (10-combo matrix, `actions/checkout@v5`, Oracle MySQL `8.0`/`8.4` service job)
 - `FS-006`–`FS-009` (`M01` / `G01`) - Native Blood build (`fastsearchd`), search proof, live PHP ↔ Blood Unix socket IPC (`tests/Integration/NativeDaemonTest.php`), comparative benchmarks (`benchmarks/scenarios/m01_compare.php`, `benchmarks/results/m01_latest.json`)
 - `FS-010`–`FS-020` (`M02` / `G02`) - Blood core engine (`tokenize.blood`, `postings.blood`, `index.blood`, `engine_tests.blood`): 18/18 native tests passed

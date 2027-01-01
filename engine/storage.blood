@@ -246,12 +246,7 @@ pub fn encode_numeric_index_section(fi: FilterIndex) -> Vec<u8> fails { std.Malf
     std.bytes.Bytes.into_vec(move out)
 }
 
-pub fn decode_segment_bundle(name: str, data: [u8]) -> SearchIndex fails { StorageError } {
-    let (header_doc_count, payload_len) = verify_segment_bundle(data)?
-    let payload = data[SEGMENT_HEADER_BYTES..SEGMENT_HEADER_BYTES + payload_len]
-    let r = std.bytes.Reader.new(payload)
-
-    // 1. Schema fields
+priv fn decode_schema_section(mut r: std.bytes.Reader) -> Vec<str> fails { StorageError } {
     let schema_count = (r.u32_le() ?? fail StorageError.Malformed).to_u64()
     if schema_count > MAX_SEGMENT_FIELDS {
         fail StorageError.LimitExceeded
@@ -263,8 +258,14 @@ pub fn decode_segment_bundle(name: str, data: [u8]) -> SearchIndex fails { Stora
         schema_fields.push(move field)
         si += 1
     }
+    schema_fields
+}
 
-    // 2. Documents
+priv fn decode_docs_section(
+    mut r: std.bytes.Reader,
+    schema_fields: view Vec<str>,
+    header_doc_count: u64,
+) -> (Vec<DocumentRecord>, Map<str, u64>, u64) fails { StorageError } {
     let doc_count = (r.u32_le() ?? fail StorageError.Malformed).to_u64()
     if doc_count != header_doc_count || doc_count > MAX_SEGMENT_DOCS {
         fail StorageError.Malformed
@@ -315,44 +316,30 @@ pub fn decode_segment_bundle(name: str, data: [u8]) -> SearchIndex fails { Stora
         })
         di += 1
     }
+    (docs, ext_map, max_internal)
+}
 
-    // 3. Terms
-    let term_count = (r.u32_le() ?? fail StorageError.Malformed).to_u64()
-    if term_count > MAX_SEGMENT_TERMS {
+priv fn decode_postings_map_section(mut r: std.bytes.Reader) -> Map<str, Vec<u64>> fails { StorageError } {
+    let count = (r.u32_le() ?? fail StorageError.Malformed).to_u64()
+    if count > MAX_SEGMENT_TERMS {
         fail StorageError.LimitExceeded
     }
-    let terms: Map<str, Vec<u64>> = Map.new()
-    let ti: u64 = 0
-    while ti < term_count {
-        let term = read_str_u16(mut r)?
+    let out: Map<str, Vec<u64>> = Map.new()
+    let i: u64 = 0
+    while i < count {
+        let key = read_str_u16(mut r)?
         let plen = (r.u32_le() ?? fail StorageError.Malformed).to_u64()
         let pbytes = r.take(plen) ?? fail StorageError.Malformed
         let ids = decode_postings(pbytes, MAX_SEGMENT_POSTINGS) catch {
             std.Malformed { .. } => { fail StorageError.Malformed }
         }
-        terms.insert(move term, move ids)
-        ti += 1
+        out.insert(move key, move ids)
+        i += 1
     }
+    out
+}
 
-    // 4. Trigrams
-    let tri_count = (r.u32_le() ?? fail StorageError.Malformed).to_u64()
-    if tri_count > MAX_SEGMENT_TERMS {
-        fail StorageError.LimitExceeded
-    }
-    let trigrams: Map<str, Vec<u64>> = Map.new()
-    let gi: u64 = 0
-    while gi < tri_count {
-        let tri = read_str_u16(mut r)?
-        let plen = (r.u32_le() ?? fail StorageError.Malformed).to_u64()
-        let pbytes = r.take(plen) ?? fail StorageError.Malformed
-        let ids = decode_postings(pbytes, MAX_SEGMENT_POSTINGS) catch {
-            std.Malformed { .. } => { fail StorageError.Malformed }
-        }
-        trigrams.insert(move tri, move ids)
-        gi += 1
-    }
-
-    // 5. Tombstones
+priv fn decode_tombstones_section(mut r: std.bytes.Reader) -> Vec<u64> fails { StorageError } {
     let tomb_count = (r.u32_le() ?? fail StorageError.Malformed).to_u64()
     let tombstones: Vec<u64> = []
     if tomb_count > 0 {
@@ -365,6 +352,78 @@ pub fn decode_segment_bundle(name: str, data: [u8]) -> SearchIndex fails { Stora
             fail StorageError.Malformed
         }
     }
+    tombstones
+}
+
+priv fn find_v2_section_slice(
+    data: [u8],
+    payload_start: u64,
+    payload_end: u64,
+    target_id: u16,
+) -> [u8] fails { StorageError } {
+    let dr = std.bytes.Reader.new(data[payload_start..payload_end])
+    let sec_count = (dr.u32_le() ?? fail StorageError.Malformed).to_u64()
+    if sec_count == 0 || sec_count > 64 {
+        fail StorageError.Malformed
+    }
+    let si: u64 = 0
+    while si < sec_count {
+        let sid = dr.u16_le() ?? fail StorageError.Truncated
+        let _sflags = dr.u16_le() ?? fail StorageError.Truncated
+        let _res = dr.u32_le() ?? fail StorageError.Truncated
+        let soff = dr.u64_le() ?? fail StorageError.Truncated
+        let slen = dr.u64_le() ?? fail StorageError.Truncated
+        let _scrc = dr.u32_le() ?? fail StorageError.Truncated
+        let _scnt = dr.u32_le() ?? fail StorageError.Truncated
+        if soff < payload_start || soff > payload_end || slen > payload_end - soff {
+            fail StorageError.LengthMismatch
+        }
+        if sid == target_id {
+            return data[soff..soff + slen]
+        }
+        si += 1
+    }
+    fail StorageError.Malformed
+}
+
+pub fn decode_segment_bundle(name: str, data: [u8]) -> SearchIndex fails { StorageError } {
+    let (header_doc_count, payload_len, version) = verify_segment_bundle_any(data)?
+    let payload_start = SEGMENT_HEADER_BYTES
+    let payload_end = SEGMENT_HEADER_BYTES + payload_len
+
+    if version == SEGMENT_FORMAT_VERSION_V2 {
+        let sr = std.bytes.Reader.new(find_v2_section_slice(data, payload_start, payload_end, SECTION_SCHEMA)?)
+        let schema_fields = decode_schema_section(mut sr)?
+        let dr = std.bytes.Reader.new(find_v2_section_slice(data, payload_start, payload_end, SECTION_DOCUMENTS)?)
+        let (docs, ext_map, max_internal) = decode_docs_section(mut dr, schema_fields, header_doc_count)?
+        let tr = std.bytes.Reader.new(find_v2_section_slice(data, payload_start, payload_end, SECTION_TERMS)?)
+        let terms = decode_postings_map_section(mut tr)?
+        let gr = std.bytes.Reader.new(find_v2_section_slice(data, payload_start, payload_end, SECTION_TRIGRAMS)?)
+        let trigrams = decode_postings_map_section(mut gr)?
+        let br = std.bytes.Reader.new(find_v2_section_slice(data, payload_start, payload_end, SECTION_TOMBSTONES)?)
+        let tombstones = decode_tombstones_section(mut br)?
+
+        return SearchIndex {
+            name: name.clone(),
+            schema_fields: schema_fields,
+            next_internal_id: max_internal + 1,
+            generation: 1,
+            docs: docs,
+            external_to_internal: ext_map,
+            tombstones: tombstones,
+            terms: terms,
+            trigrams: trigrams,
+        }
+    }
+
+    let payload = data[payload_start..payload_end]
+    let r = std.bytes.Reader.new(payload)
+
+    let schema_fields = decode_schema_section(mut r)?
+    let (docs, ext_map, max_internal) = decode_docs_section(mut r, schema_fields, header_doc_count)?
+    let terms = decode_postings_map_section(mut r)?
+    let trigrams = decode_postings_map_section(mut r)?
+    let tombstones = decode_tombstones_section(mut r)?
 
     if r.remaining() != 0 {
         fail StorageError.Malformed

@@ -12,7 +12,7 @@
 | Primary Database | MySQL `8.0`, `8.4` LTS | Verified end-to-end against local `11.8.6-MariaDB-5ubuntu0.1` (`utf8mb4`) + live `fastsearchd`. Oracle MySQL `8.0`/`8.4` CI run pending. |
 | Future Databases | PostgreSQL (Phase 2), MariaDB (Phase 2) | `11.8.6-MariaDB` verified via `tests/Integration/MySqlIntegrationTest.php`; SQLite `:memory:` used for unit/feature tests. |
 | Platforms | Linux `x86-64`, `ARM64` | Verified on Linux `x86-64` (Ubuntu 26.04.1 LTS dev host). |
-| Integrations | Laravel Scout (compatible versions), Laravel Octane, PHP-FPM | Pending tests. |
+| Integrations | Laravel Scout (`^10.0 \|\| ^11.0`), Laravel Octane, PHP-FPM | Laravel Scout driver & Artisan install verified across Laravel `11.x`–`13.x`. |
 
 ## CI Testing Matrix (10 Combinations)
 

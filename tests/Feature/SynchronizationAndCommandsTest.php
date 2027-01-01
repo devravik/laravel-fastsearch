@@ -146,7 +146,10 @@ final class SynchronizationAndCommandsTest extends TestCase
         $this->assertCommandSucceedsWithOutput('fastsearch:verify', [], 'Verified index products.');
         $this->assertCommandSucceedsWithOutput('fastsearch:sync', [], 'Processed 1 change(s)');
         $this->assertCommandSucceedsWithOutput('fastsearch:status', [], 'Laravel FastSearch');
-        $this->assertCommandSucceedsWithOutput('fastsearch:doctor', [], 'Outbox table:       present');
+        $doctorBuffer = new BufferedOutput;
+        $doctorExit = Artisan::call('fastsearch:doctor', [], $doctorBuffer);
+        $this->assertSame(1, $doctorExit);
+        $this->assertStringContainsString('Outbox table: present', $doctorBuffer->fetch());
         $this->assertCommandSucceedsWithOutput('fastsearch:reindex', ['model' => Product::class], 'Reindexed 1 record(s)');
         $this->assertCommandSucceedsWithOutput('fastsearch:drop', ['model' => Product::class], 'Dropped index');
         $this->assertCommandSucceedsWithOutput('fastsearch:benchmark', ['model' => Product::class, '--query' => 'CLI', '--iterations' => 5], 'SQL LIKE:');
@@ -159,6 +162,8 @@ final class SynchronizationAndCommandsTest extends TestCase
         mkdir($tempDir, 0700, true);
         $destBinary = $tempDir.'/bin/fastsearchd';
         config()->set('fastsearch.binary', $destBinary);
+        config()->set('fastsearch.socket', $tempDir.'/sockets/engine.sock');
+        config()->set('fastsearch.index_path', $tempDir.'/indexes');
         $this->app->forgetInstance(EngineLifecycle::class);
         $this->app->forgetInstance(FastSearchManager::class);
 
@@ -181,6 +186,7 @@ final class SynchronizationAndCommandsTest extends TestCase
         $insecureExit = Artisan::call('fastsearch:install', [
             '--url' => 'http://releases.example.test/v1.0.0/fastsearchd',
             '--sha256' => $digest,
+            '--no-start' => true,
         ]);
         $this->assertSame(1, $insecureExit);
 
@@ -188,7 +194,8 @@ final class SynchronizationAndCommandsTest extends TestCase
         $this->assertCommandSucceedsWithOutput('fastsearch:install', [
             '--url' => 'https://releases.example.test/v1.0.0/fastsearchd',
             '--checksums-url' => 'https://releases.example.test/v1.0.0/SHA256SUMS.txt',
-        ], 'Downloaded, verified SHA-256, and installed fastsearchd.');
+            '--no-start' => true,
+        ], 'Installation completed successfully.');
 
         $this->assertFileExists($destBinary);
         $this->assertSame($digest, hash_file('sha256', $destBinary));

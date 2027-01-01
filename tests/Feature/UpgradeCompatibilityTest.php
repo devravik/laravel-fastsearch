@@ -46,7 +46,40 @@ final class UpgradeCompatibilityTest extends TestCase
 
     public function test_install_command_runs_idempotently_across_reinstalls(): void
     {
-        $this->assertSame(0, Artisan::call('fastsearch:install'));
-        $this->assertSame(0, Artisan::call('fastsearch:install', ['--force' => true]));
+        $tempDir = sys_get_temp_dir().'/fastsearch-idempotent-'.bin2hex(random_bytes(5));
+        mkdir($tempDir, 0700, true);
+
+        $hostArch = strtolower(php_uname('m'));
+        $hostMachine = match ($hostArch) {
+            'aarch64', 'arm64' => 0xB7,
+            default => 0x3E,
+        };
+        $sourceBinary = $tempDir.'/fastsearchd-src';
+        file_put_contents(
+            $sourceBinary,
+            "\x7fELF\x02\x01\x01".str_repeat("\x00", 9).pack('vv', 2, $hostMachine).str_repeat("\x00", 44).'payload',
+        );
+        $digest = (string) hash_file('sha256', $sourceBinary);
+
+        config()->set('fastsearch.binary', $tempDir.'/engine/fastsearchd');
+        config()->set('fastsearch.socket', $tempDir.'/sockets/engine.sock');
+        config()->set('fastsearch.index_path', $tempDir.'/indexes');
+
+        $params = [
+            '--binary' => $sourceBinary,
+            '--sha256' => $digest,
+            '--no-start' => true,
+        ];
+
+        $this->assertSame(0, Artisan::call('fastsearch:install', $params));
+        $this->assertSame(0, Artisan::call('fastsearch:install', $params + ['--force' => true]));
+
+        @unlink($tempDir.'/engine/fastsearchd');
+        @unlink($sourceBinary);
+        @rmdir($tempDir.'/engine');
+        @rmdir($tempDir.'/sockets');
+        @rmdir($tempDir.'/indexes');
+        @rmdir($tempDir.'/logs');
+        @rmdir($tempDir);
     }
 }

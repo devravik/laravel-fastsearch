@@ -1,0 +1,61 @@
+{
+    "benchmark": "FS-129 Constrained Memory Cgroup v2 Validation",
+    "timestamp": "2027-01-01T10:52:38+00:00",
+    "config": {
+        "docs": 1000000,
+        "memory_budget_mb": 32,
+        "cgroup_memory_max": "256M",
+        "cgroup_memory_high": "192M",
+        "index_filesystem": "ext4"
+    },
+    "indexing": {
+        "elapsed_sec": 63.34,
+        "docs_per_sec": 15787
+    },
+    "search": {
+        "cold_ms": 10.25,
+        "warm_p50_ms": 0.394,
+        "warm_p95_ms": 3.872,
+        "warm_p99_ms": 4.116,
+        "parity_ok": true
+    },
+    "memory": {
+        "idle": {
+            "vm_rss_kb": 3264,
+            "vm_hwm_kb": 3264,
+            "rss_anon_kb": 472,
+            "rss_file_kb": 1632,
+            "pss_kb": 1639,
+            "cgroup_memory_current_bytes": 2084864,
+            "cgroup_memory_peak_bytes": 2084864
+        },
+        "after_commit": {
+            "vm_rss_kb": 178076,
+            "vm_hwm_kb": 196076,
+            "rss_anon_kb": 1520,
+            "rss_file_kb": 175396,
+            "pss_kb": 176328,
+            "cgroup_memory_current_bytes": 201105408,
+            "cgroup_memory_peak_bytes": 202113024
+        },
+        "after_cold_search": {
+            "vm_rss_kb": 177680,
+            "vm_hwm_kb": 196076,
+            "rss_anon_kb": 1904,
+            "rss_file_kb": 174616,
+            "pss_kb": 175928,
+            "cgroup_memory_current_bytes": 201097216,
+            "cgroup_memory_peak_bytes": 202113024
+        },
+        "after_warm_searches": {
+            "vm_rss_kb": 177584,
+            "vm_hwm_kb": 196076,
+            "rss_anon_kb": 3856,
+            "rss_file_kb": 172568,
+            "pss_kb": 175832,
+            "cgroup_memory_current_bytes": 201158656,
+            "cgroup_memory_peak_bytes": 202113024
+        },
+        "observed_max_cgroup_peak_bytes": 201707520
+    }
+}

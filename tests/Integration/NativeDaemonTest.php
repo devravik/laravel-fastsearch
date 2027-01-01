@@ -458,6 +458,54 @@ final class NativeDaemonTest extends TestCase
         $this->sendShutdown();
     }
 
+    public function test_fuzzy_search_handles_edit_distances_multi_field_and_limits(): void
+    {
+        $engine = new SocketEngine(new SocketConnection($this->socketPath, 5000));
+
+        $engine->indexBatch('fuzzy_products', [
+            ['id' => '1', 'fields' => ['name' => 'Apple iPhone', 'description' => 'Flagship smartphone']],
+            ['id' => '2', 'fields' => ['name' => 'Apple iPhona', 'description' => 'Variant model']],
+            ['id' => '3', 'fields' => ['name' => 'Samsung Galaxy', 'description' => 'Android flagship with keyboard']],
+            ['id' => '4', 'fields' => ['name' => 'Google Pixel', 'description' => 'Camera phone']],
+        ]);
+        $engine->commit('fuzzy_products');
+
+        // Distance 0: exact match only
+        $exact = $engine->fuzzy('fuzzy_products', 'iphone', ['name'], 0, 10);
+        $this->assertSame(['1'], $exact['ids']);
+
+        // Distance 1: transposition ('iphoen'), deletion ('iphon'), insertion ('iphhone'), substitution ('iphona')
+        foreach (['iphoen', 'iphon', 'iphhone'] as $typo) {
+            $res = $engine->fuzzy('fuzzy_products', $typo, ['name'], 1, 10);
+            $this->assertContains('1', $res['ids'], "Expected id 1 for typo '{$typo}'");
+        }
+
+        // Distance 2 ('iphxxe') rejected at maxDistance=1, matched at maxDistance=2
+        $dist1Miss = $engine->fuzzy('fuzzy_products', 'iphxxe', ['name'], 1, 10);
+        $this->assertSame([], $dist1Miss['ids']);
+        $dist2Hit = $engine->fuzzy('fuzzy_products', 'iphxxe', ['name'], 2, 10);
+        $this->assertContains('1', $dist2Hit['ids']);
+
+        // Multi-field fuzzy search matches description ('keybord' -> 'keyboard')
+        $multiField = $engine->fuzzy('fuzzy_products', 'keybord', ['name', 'description'], 1, 10);
+        $this->assertSame(['3'], $multiField['ids']);
+
+        // Ranking order: exact match ('1') before distance-1 matches ('2', '4')
+        $ranked = $engine->fuzzy('fuzzy_products', 'iphone', ['name'], 1, 10);
+        $this->assertSame(['1', '2', '4'], $ranked['ids']);
+        $this->assertGreaterThan($ranked['scores'][1], $ranked['scores'][0]);
+
+        // Limit enforcement throws CandidateLimitExceededException when truncated
+        try {
+            $engine->fuzzy('fuzzy_products', 'iphone', ['name'], 1, 1);
+            $this->fail('Expected CandidateLimitExceededException when limit < matches');
+        } catch (CandidateLimitExceededException $e) {
+            $this->assertStringContainsString('exceeded', $e->getMessage());
+        }
+
+        $this->sendShutdown();
+    }
+
     private function startDaemon(string $binary): void
     {
         if (file_exists($this->socketPath)) {

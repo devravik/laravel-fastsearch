@@ -139,6 +139,7 @@ final readonly class SocketEngine implements EngineInterface
             $payload['count_mode'] = $countMode;
             $payload['count_limit'] = max(0, $countLimit);
         }
+        $payload['timeout_ms'] = $this->searchTimeoutMs;
 
         $response = $this->request('search', $index, $payload);
 
@@ -225,7 +226,7 @@ final readonly class SocketEngine implements EngineInterface
     }
 
     /**
-     * @param  array<int, array{id: string, fields: array<string, string>, filters?: array<string, int|float|bool|string|null>, sorts?: array<string, int|float|bool|string|null>, stored?: array<string, mixed>}>  $documents
+     * @param  array<int, array{id: string|int, fields: array<string, string>, filters?: array<string, int|float|bool|string|null>, sorts?: array<string, int|float|bool|string|null>, stored?: array<string, mixed>}>  $documents
      * @param  array<string, string>  $filterSchema
      * @param  array<string, string>  $sortSchema
      * @return array<string, mixed>
@@ -234,8 +235,14 @@ final readonly class SocketEngine implements EngineInterface
     {
         ProtocolFrame::validateIndexName($index);
 
+        $normalizedDocs = [];
+        foreach ($documents as $doc) {
+            $doc['id'] = ProtocolFrame::normalizeDocumentId($doc['id']);
+            $normalizedDocs[] = $doc;
+        }
+
         $payload = [
-            'documents' => array_values($documents),
+            'documents' => $normalizedDocs,
         ];
         if ($filterSchema !== []) {
             $payload['filter_schema'] = $filterSchema;
@@ -248,15 +255,20 @@ final readonly class SocketEngine implements EngineInterface
     }
 
     /**
-     * @param  array<int, string>  $ids
+     * @param  array<int, string|int>  $ids
      * @return array<string, mixed>
      */
     public function deleteBatch(string $index, array $ids): array
     {
         ProtocolFrame::validateIndexName($index);
 
+        $normalizedIds = [];
+        foreach ($ids as $id) {
+            $normalizedIds[] = ProtocolFrame::normalizeDocumentId($id);
+        }
+
         return $this->extractData($this->request('delete_batch', $index, [
-            'ids' => array_values($ids),
+            'ids' => $normalizedIds,
         ]));
     }
 
@@ -552,7 +564,7 @@ final readonly class SocketEngine implements EngineInterface
                 throw new CandidateLimitExceededException($message);
             }
 
-            if ($code === 'TIMEOUT') {
+            if ($code === 'TIMEOUT' || $code === 'DEADLINE_EXCEEDED') {
                 throw new EngineUnavailableException($message);
             }
 

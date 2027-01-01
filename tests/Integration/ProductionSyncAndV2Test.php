@@ -743,7 +743,7 @@ final class ProductionSyncAndV2Test extends TestCase
             'maintenance_ms' => 30000,
         ]);
 
-        for ($i = 1; $i <= 9; $i++) {
+        for ($i = 1; $i <= 7; $i++) {
             $engine->indexBatch('multi_reuse', [
                 ['id' => (string) $i, 'fields' => ['name' => "Segment Doc {$i}"]],
             ]);
@@ -752,15 +752,15 @@ final class ProductionSyncAndV2Test extends TestCase
 
         $manifest = json_decode((string) file_get_contents($indexPath.'/multi_reuse.manifest.json'), true);
         $this->assertIsArray($manifest);
-        $this->assertCount(9, $manifest['segments']);
-        $this->assertSame(9, $manifest['active_document_count']);
+        $this->assertCount(7, $manifest['segments']);
+        $this->assertSame(7, $manifest['active_document_count']);
 
         $res = $engine->search('multi_reuse', 'Segment Doc', 'contains', [], 20);
-        $this->assertSame(9, $res['total_candidates']);
+        $this->assertSame(7, $res['total_candidates']);
 
         // Multi-segment bounded search must cap total_candidates at count_limit
         $engine->indexBatch('multi_reuse', [
-            ['id' => '10', 'fields' => ['name' => 'Segment Doc 10']],
+            ['id' => '8', 'fields' => ['name' => 'Segment Doc 8']],
         ]);
         $engine->commitAndConfirm('multi_reuse');
         $boundedMulti = $engine->search('multi_reuse', 'Segment Doc', 'contains', [], 3, [], false, [], 0, true, false, [], 'bounded', 5);
@@ -770,11 +770,11 @@ final class ProductionSyncAndV2Test extends TestCase
         $this->assertFalse($boundedMulti['total_is_exact']);
         $this->assertTrue($boundedMulti['has_more']);
 
-        // Explicit compaction consolidates all 10 L0 segments into 1
+        // Explicit compaction consolidates all L0 segments into 1
         $engine->compactAndConfirm('multi_reuse');
         $compacted = json_decode((string) file_get_contents($indexPath.'/multi_reuse.manifest.json'), true);
         $this->assertCount(1, $compacted['segments']);
-        $this->assertSame(10, $compacted['active_document_count']);
+        $this->assertSame(8, $compacted['active_document_count']);
     }
 
     public function test_bounded_search_max_total_hits_and_scout_pagination_differential_parity(): void

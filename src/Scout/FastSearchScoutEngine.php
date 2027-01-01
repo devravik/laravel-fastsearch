@@ -285,10 +285,22 @@ final class FastSearchScoutEngine extends Engine
         /** @var array<string, int> $positions */
         $positions = array_flip($ids);
 
-        /** @var EloquentCollection<int, Model> $models */
-        $models = method_exists($model, 'getScoutModelsByIds')
-            ? $model->getScoutModelsByIds($builder, $ids)
-            : $model->newQuery()->whereIn($model->getQualifiedKeyName(), $ids)->get();
+        $typedIds = $model->getKeyType() === 'int'
+            ? array_map(static fn (string $id): int|string => ctype_digit($id) ? (int) $id : $id, $ids)
+            : $ids;
+
+        if (method_exists($model, 'getScoutModelsByIds')) {
+            /** @var EloquentCollection<int, Model> $models */
+            $models = $model->getScoutModelsByIds($builder, $typedIds);
+        } elseif (count($typedIds) === 1) {
+            /** @var EloquentCollection<int, Model> $models */
+            $models = $model->newQuery()->where($model->getQualifiedKeyName(), '=', $typedIds[0])->get();
+
+            return $models;
+        } else {
+            /** @var EloquentCollection<int, Model> $models */
+            $models = $model->newQuery()->whereIn($model->getQualifiedKeyName(), $typedIds)->get();
+        }
 
         return $models->filter(static function (Model $m) use ($positions): bool {
             $key = method_exists($m, 'getScoutKey') ? (string) $m->getScoutKey() : (string) $m->getKey();

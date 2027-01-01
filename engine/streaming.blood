@@ -1749,11 +1749,12 @@ priv fn is_newer_version(cand_seq: u64, cand_order: u64, best_seq: u64, best_ord
 /// - a final immutable FSS1 segment (`as_final_fss = true`), dropping tombstones and emitting compact IDs 1..=active
 ///
 /// Returns `(bytes_written, active_doc_count)`.
-pub fn merge_run_group(
+priv fn merge_run_group(
     run_paths: [str],
     out_path: str,
     as_final_fss: bool,
     fallback_schema: [str],
+    force_v2: bool,
 ) -> (u64, u64) needs { std.sys.Fs } fails { StreamError } {
     let readers = Vec.new_linear<RunReader>()
     let unified_schema: Vec<str> = []
@@ -1874,7 +1875,7 @@ pub fn merge_run_group(
         .None => { close_readers(move readers); fail StreamError.Io }
     }
 
-    let write_v2 = as_final_fss && (!unified_filter_fields.is_empty() || !unified_sort_fields.is_empty())
+    let write_v2 = as_final_fss && (force_v2 || !unified_filter_fields.is_empty() || !unified_sort_fields.is_empty())
     let has_stored_docs = false
     let stored_blobs: Vec<str> = []
     let sort_rows: Vec<Map<str, FilterVal>> = []
@@ -2476,6 +2477,7 @@ pub struct StreamingBuilder {
     pub run_sizes: Vec<u64>,
     pub next_run_seq: u64,
     pub current_temp_bytes: u64,
+    pub has_stored: bool,
     pub stats: StreamingStats,
 }
 
@@ -2504,6 +2506,7 @@ pub fn StreamingBuilder.new(
         run_sizes: [],
         next_run_seq: 1,
         current_temp_bytes: 0,
+        has_stored: false,
         stats: StreamingStats.zero(),
     }
 }
@@ -2616,6 +2619,9 @@ pub fn StreamingBuilder.upsert_complete(
     sorts: Map<str, FilterVal>,
     stored_json: str,
 ) needs { std.sys.Fs } fails { StreamError } {
+    if !stored_json.is_empty() {
+        sb.has_stored = true
+    }
     sb.buf.upsert_complete(external_id, fields, filters, sorts, stored_json)?
     sb.stats.docs_ingested += 1
     record_heap_watermark(mut sb)
@@ -2672,7 +2678,7 @@ pub fn StreamingBuilder.finalize(mut sb: StreamingBuilder, output_segment_path: 
                         gi += 1
                     }
                     let merged_path = std.path.join(sb.build_dir, "merge-p${pass}-${group_idx}.fsr")
-                    let (wrote, _active) = merge_run_group(group_paths.view_of(), merged_path, false, sb.buf.schema_fields.view_of())?
+                    let (wrote, _active) = merge_run_group(group_paths.view_of(), merged_path, false, sb.buf.schema_fields.view_of(), false)?
                     record_temp_added(mut sb, wrote)?
                     // Delete consumed input runs immediately to reclaim disk space.
                     let di: u64 = 0
@@ -2697,6 +2703,7 @@ pub fn StreamingBuilder.finalize(mut sb: StreamingBuilder, output_segment_path: 
             tmp_out,
             true,
             sb.buf.schema_fields.view_of(),
+            sb.has_stored,
         )?
         sb.stats.merge_passes += 1
         sb.stats.final_active_docs = active_docs

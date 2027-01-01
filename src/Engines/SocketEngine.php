@@ -70,7 +70,8 @@ final readonly class SocketEngine implements EngineInterface
      * @param  array<int, string>  $fields
      * @param  array<string, mixed>  $filters
      * @param  array<int, array{field: string, direction: string}>  $sort
-     * @return array{ids: array<int, string>, scores?: array<int, int>, hits?: array<int, array{id: string, document: array<string, mixed>|null}>, total_candidates: int, truncated: bool, generation?: int, latency_us?: int}
+     * @param  array<int, string>  $facets
+     * @return array{ids: array<int, string>, scores?: array<int, int>, hits?: array<int, array{id: string, document: array<string, mixed>|null}>, facets?: array<string, array<string, int>>, total_candidates: int, truncated: bool, generation?: int, latency_us?: int}
      */
     public function search(
         string $index,
@@ -83,7 +84,8 @@ final readonly class SocketEngine implements EngineInterface
         array $sort = [],
         int $offset = 0,
         bool $paginate = false,
-        bool $rank = false
+        bool $rank = false,
+        array $facets = []
     ): array {
         ProtocolFrame::validateIndexName($index);
 
@@ -110,6 +112,9 @@ final readonly class SocketEngine implements EngineInterface
         }
         if ($rank) {
             $payload['rank'] = true;
+        }
+        if ($facets !== []) {
+            $payload['facets'] = array_values($facets);
         }
 
         $response = $this->request('search', $index, $payload);
@@ -164,6 +169,22 @@ final readonly class SocketEngine implements EngineInterface
                 }
             }
             $result['hits'] = $hits;
+        }
+
+        if ($facets !== [] && is_array($data['facets'] ?? null)) {
+            $parsedFacets = [];
+            foreach ($data['facets'] as $field => $buckets) {
+                if (is_string($field) && is_array($buckets)) {
+                    $parsedBuckets = [];
+                    foreach ($buckets as $val => $cnt) {
+                        if (is_int($cnt)) {
+                            $parsedBuckets[(string) $val] = $cnt;
+                        }
+                    }
+                    $parsedFacets[$field] = $parsedBuckets;
+                }
+            }
+            $result['facets'] = $parsedFacets;
         }
 
         if (is_int($data['generation'] ?? null)) {

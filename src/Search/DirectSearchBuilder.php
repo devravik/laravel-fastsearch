@@ -28,6 +28,9 @@ final class DirectSearchBuilder
     /** @var array<int, array{field: string, direction: string}> */
     private array $sorts = [];
 
+    /** @var array<int, string> */
+    private array $facets = [];
+
     private bool $includeStored = true;
 
     private bool $rank = false;
@@ -205,6 +208,16 @@ final class DirectSearchBuilder
         return $this;
     }
 
+    /**
+     * @param  array<int, string>  $fields
+     */
+    public function facets(array $fields): self
+    {
+        $this->facets = array_values($fields);
+
+        return $this;
+    }
+
     public function get(int $limit = 5000): SearchResult
     {
         return $this->execute($limit, 0, 1, false);
@@ -236,6 +249,7 @@ final class DirectSearchBuilder
             $offset,
             $paginate,
             $useRank,
+            $this->facets,
         );
 
         $scores = $res['scores'] ?? [];
@@ -265,6 +279,7 @@ final class DirectSearchBuilder
             $page,
             $res['latency_us'] ?? 0,
             $res['generation'] ?? null,
+            $res['facets'] ?? [],
         );
     }
 

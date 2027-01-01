@@ -17,6 +17,7 @@ final readonly class SearchResult implements Countable, IteratorAggregate
 {
     /**
      * @param  array<int, SearchHit>  $hits
+     * @param  array<string, array<string, int>>  $facets
      */
     public function __construct(
         private array $hits,
@@ -25,7 +26,16 @@ final readonly class SearchResult implements Countable, IteratorAggregate
         private int $currentPage,
         private int $latencyUs = 0,
         private ?int $generation = null,
+        private array $facets = [],
     ) {}
+
+    /**
+     * @return array<string, array<string, int>>
+     */
+    public function facets(): array
+    {
+        return $this->facets;
+    }
 
     /**
      * @return array<int, SearchHit>

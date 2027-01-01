@@ -1,0 +1,75 @@
+{
+    "benchmark": "FS-124 End-to-End Search Modes Comparison",
+    "timestamp": "2027-01-01T10:47:49+00:00",
+    "environment": {
+        "php_version": "8.5.4",
+        "laravel_version": "13.50.0",
+        "blood_version": "blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)",
+        "sqlite_version": "3.46.1",
+        "os": "Linux x86_64",
+        "docs": 50000,
+        "warmup": 5,
+        "iterations": 100,
+        "seed_elapsed_ms": 2438.82,
+        "external_engines": {
+            "meilisearch": "not_installed",
+            "typesense": "not_installed"
+        }
+    },
+    "results": [
+        {
+            "mode": "sqlite_like",
+            "p50_ms": 13.344,
+            "p95_ms": 13.718,
+            "p99_ms": 14.312,
+            "total_hits": 250,
+            "page_count": 20,
+            "sql_queries_per_search": 2
+        },
+        {
+            "mode": "sqlite_fts5",
+            "p50_ms": 78.997,
+            "p95_ms": 80.956,
+            "p99_ms": 86.706,
+            "total_hits": 250,
+            "page_count": 20,
+            "sql_queries_per_search": 2
+        },
+        {
+            "mode": "mode_a_eloquent_fastsearch",
+            "p50_ms": 18.397,
+            "p95_ms": 19.815,
+            "p99_ms": 21.126,
+            "total_hits": 250,
+            "page_count": 20,
+            "sql_queries_per_search": 2
+        },
+        {
+            "mode": "mode_b_laravel_scout",
+            "p50_ms": 0.782,
+            "p95_ms": 1.106,
+            "p99_ms": 1.368,
+            "total_hits": 250,
+            "page_count": 20,
+            "sql_queries_per_search": 1
+        },
+        {
+            "mode": "mode_c_direct_native",
+            "p50_ms": 0.597,
+            "p95_ms": 1.068,
+            "p99_ms": 1.721,
+            "total_hits": 250,
+            "page_count": 20,
+            "sql_queries_per_search": 0
+        },
+        {
+            "mode": "mode_c_direct_native_with_facets",
+            "p50_ms": 0.733,
+            "p95_ms": 0.801,
+            "p99_ms": 0.861,
+            "total_hits": 250,
+            "page_count": 20,
+            "sql_queries_per_search": 0
+        }
+    ]
+}

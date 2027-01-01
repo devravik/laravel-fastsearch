@@ -27,7 +27,8 @@ interface EngineInterface
      * @param  array<int, string>  $fields
      * @param  array<string, mixed>  $filters
      * @param  array<int, array{field: string, direction: string}>  $sort
-     * @return array{ids: array<int, string>, scores?: array<int, int>, hits?: array<int, array{id: string, document: array<string, mixed>|null}>, total_candidates: int, truncated: bool, generation?: int, latency_us?: int}
+     * @param  array<int, string>  $facets
+     * @return array{ids: array<int, string>, scores?: array<int, int>, hits?: array<int, array{id: string, document: array<string, mixed>|null}>, facets?: array<string, array<string, int>>, total_candidates: int, truncated: bool, generation?: int, latency_us?: int}
      */
     public function search(
         string $index,
@@ -40,7 +41,8 @@ interface EngineInterface
         array $sort = [],
         int $offset = 0,
         bool $paginate = false,
-        bool $rank = false
+        bool $rank = false,
+        array $facets = []
     ): array;
 
     /**

@@ -54,10 +54,21 @@ pub struct SearchOptions {
     pub rank: bool,
 }
 
+pub struct FacetBucket {
+    pub value: str,
+    pub count: u64,
+}
+
+pub struct FacetGroup {
+    pub field: str,
+    pub buckets: Vec<FacetBucket>,
+}
+
 pub struct NativeSearchResult {
     pub ids: Vec<str>,
     pub stored: Vec<str>,
     pub scores: Vec<u64>,
+    pub facets: Vec<FacetGroup>,
     pub total_candidates: u64,
     pub truncated: bool,
 }
@@ -255,7 +266,7 @@ pub fn MappedSegment.search_with_stored(
         paginate: false,
         include_stored: include_stored,
         rank: false,
-    })
+    }, [])
     StoredSearchResult {
         ids: r.ids,
         stored: r.stored,
@@ -277,13 +288,14 @@ pub fn MappedSegment.search_native(
     sort_specs: [SortSpec],
     offset: u64,
     opts: SearchOptions,
+    facet_fields: [str],
 ) -> NativeSearchResult {
     let paginate = opts.paginate
     let include_stored = opts.include_stored
     let rank = opts.rank
     let norm_query = normalize_text(req.query)
     if norm_query.is_empty() && filter_opt.is_none() {
-        return NativeSearchResult { ids: [], stored: [], scores: [], total_candidates: 0, truncated: false }
+        return NativeSearchResult { ids: [], stored: [], scores: [], facets: [], total_candidates: 0, truncated: false }
     }
     let target_fields = if req.fields.is_empty() {
         seg.schema_fields.clone()
@@ -314,6 +326,7 @@ pub fn MappedSegment.search_native(
                                 ids: [],
                                 stored: [],
                                 scores: [],
+                                facets: [],
                                 total_candidates: matched.len(),
                                 truncated: true,
                             }
@@ -348,6 +361,7 @@ pub fn MappedSegment.search_native(
                             ids: [],
                             stored: [],
                             scores: [],
+                            facets: [],
                             total_candidates: matched.len(),
                             truncated: true,
                         }
@@ -356,6 +370,19 @@ pub fn MappedSegment.search_native(
             }
             i += 1
         }
+    }
+
+    let facets = if facet_fields.is_empty() {
+        []
+    } else {
+        let matched_ids: Vec<u64> = Vec.with_capacity(matched.len())
+        let mi: u64 = 0
+        while mi < matched.len() {
+            matched_ids.push(matched[mi].internal_id)
+            mi += 1
+        }
+        matched_ids.sort()
+        mmap_compute_facets(seg, data, matched_ids.view_of(), facet_fields)
     }
 
     let total = matched.len()
@@ -416,9 +443,66 @@ pub fn MappedSegment.search_native(
         ids: out_ids,
         stored: out_stored,
         scores: out_scores,
+        facets: facets,
         total_candidates: total,
         truncated: false,
     }
+}
+
+priv fn count_intersect_sorted(a: [u64], b: [u64]) -> u64 {
+    let i: u64 = 0
+    let j: u64 = 0
+    let cnt: u64 = 0
+    while i < a.len() && j < b.len() {
+        if a[i] == b[j] {
+            cnt += 1
+            i += 1
+            j += 1
+        } else if a[i] < b[j] {
+            i += 1
+        } else {
+            j += 1
+        }
+    }
+    cnt
+}
+
+priv fn mmap_compute_facets(
+    seg: MappedSegment,
+    data: [u8],
+    matched_ids: [u64],
+    facet_fields: [str],
+) -> Vec<FacetGroup> {
+    let groups: Vec<FacetGroup> = []
+    let fi: u64 = 0
+    while fi < facet_fields.len() {
+        let fname = facet_fields[fi]
+        let buckets: Vec<FacetBucket> = []
+        if seg.filter_bitmaps.get_view_str(fname) is .Some(fbm) {
+            let vkeys = fbm.values.keys_view()
+            let vi: u64 = 0
+            while vi < vkeys.len() {
+                let vk = vkeys[vi]
+                if fbm.values.get_view_str(vk) is .Some(span) {
+                    let ids = mmap_decode_posting(data, span)
+                    let cnt = count_intersect_sorted(matched_ids, ids.view_of())
+                    if cnt > 0 {
+                        buckets.push(FacetBucket {
+                            value: vk.clone(),
+                            count: cnt,
+                        })
+                    }
+                }
+                vi += 1
+            }
+        }
+        groups.push(FacetGroup {
+            field: fname.clone(),
+            buckets: buckets,
+        })
+        fi += 1
+    }
+    groups
 }
 
 pub fn MappedSegment.suggest(seg: MappedSegment, prefix: str, limit: u64) -> Vec<str> {

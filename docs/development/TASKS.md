@@ -175,10 +175,10 @@
 - `FS-119` - Native pagination and result counts (DONE: `offset` / `limit` / `paginate` in `MappedSegment.search_native`, exact `total_candidates`, page-sliced `stored` retrieval)
 - `FS-120` - Configurable SQL search policies (DONE: `native` default / `verified` / `fallback` in `config/fastsearch.php`, `QueryPlanner`, `CandidateResolver`, `SearchBuilder`; verified zero SQL `LIKE` in `native` mode via `EloquentSearchTest` & `QueryPlannerTest`)
 - `FS-121` - Scout migration compatibility tests (DONE: `tests/Feature/ScoutDriverTest.php` covering `EngineManager`, `Searchable`, `where`/`orderBy`/`paginate`, `unsearchable`/`flush`, double-sync prevention, and live `fastsearchd` end-to-end)
-- `FS-122` - Faceted search and aggregation (`P1`)
+- `FS-122` - Faceted search and aggregation (DONE: `mmap_compute_facets` in `engine/mapped.blood`, `"facets"` protocol support in `engine/daemon.blood` & `SocketEngine`, `DirectSearchBuilder::facets()` & `SearchResult::facets()`, tenant-isolated facet aggregation verified in `NativeDaemonTest::test_faceted_search_respects_tenant_isolation`)
 - `FS-123` - Direct search authorization (DONE: `forTenant()`, `authorizeIndex()`, `direct_search.require_tenant`, pre-pagination tenant filter injection verified in `DirectSearchTest.php` and `NativeDaemonTest.php`)
-- `FS-124` - End-to-end search mode benchmarks (`P0`)
-- `FS-125` - Meilisearch and Algolia migration documentation (`P1`)
+- `FS-124` - End-to-end search mode benchmarks (DONE: `benchmarks/scenarios/m15_modes_compare.php` & `benchmarks/results/m15_modes.json` comparing Mode A/B/C vs SQLite `LIKE` & `FTS5` at 50K docs with exact 250-hit parity; Meilisearch/Typesense noted as not installed on host)
+- `FS-125` - Meilisearch and Algolia migration documentation (DONE: `docs/migration-from-scout.md` 5-minute migration guide, Mode A/B/C comparison, attribute mapping, and known limitations)
 
 ## M16 - Competitive Application Benchmarks (`P1`)
 

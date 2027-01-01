@@ -2448,6 +2448,29 @@ priv fn handle_search_snapshot(
             })
         }
     }
+    let facet_fields: Vec<str> = []
+    let facets_opt = payload.opt_field("facets") catch {
+        std.json.Bad { .. } => { release_snapshot(move snap); return json_error("BAD_REQUEST", "Invalid facets array.") }
+    }
+    if facets_opt is .Some(fcur) {
+        let cur = fcur
+        loop {
+            let elem_opt = cur.next_elem() catch {
+                std.json.Bad { .. } => { break }
+            }
+            let elem = match elem_opt {
+                .Some(e) => e,
+                .None => { break }
+            }
+            let fname = elem.as_str() catch {
+                std.json.Bad { .. } => { continue }
+            }
+            if facet_fields.len() >= MAX_FIELDS_PER_DOC {
+                break
+            }
+            facet_fields.push(move fname)
+        }
+    }
     let req = SearchRequest {
         query: query,
         mode: mode,
@@ -2460,7 +2483,7 @@ priv fn handle_search_snapshot(
         rank: rank,
     }
     let t0 = std.perf.now_ns()
-    let (result, gen) = std.sync.Shared.with_mutex(snap, |mut seg| (seg.search_native(req, filter_opt, sort_specs.view_of(), offset, opts), seg.generation))
+    let (result, gen) = std.sync.Shared.with_mutex(snap, |mut seg| (seg.search_native(req, filter_opt, sort_specs.view_of(), offset, opts, facet_fields.view_of()), seg.generation))
     let elapsed_us = (std.perf.now_ns() - t0) / 1000
     release_snapshot(move snap)
 
@@ -2505,7 +2528,34 @@ priv fn handle_search_snapshot(
             hi += 1
         }
     }
-    d.push_str("],\"total_candidates\":")
+    if !facet_fields.is_empty() {
+        d.push_str("],\"facets\":{")
+        let fgi: u64 = 0
+        while fgi < result.facets.len() {
+            if fgi > 0 {
+                d.push_byte(',')
+            }
+            let grp = result.facets[fgi]
+            std.json.push_str(mut d, grp.field)
+            d.push_str(":{")
+            let fbi: u64 = 0
+            while fbi < grp.buckets.len() {
+                if fbi > 0 {
+                    d.push_byte(',')
+                }
+                std.json.push_str(mut d, grp.buckets[fbi].value)
+                d.push_byte(':')
+                d.push_u64(grp.buckets[fbi].count)
+                fbi += 1
+            }
+            d.push_byte('}')
+            fgi += 1
+        }
+        d.push_byte('}')
+        d.push_str(",\"total_candidates\":")
+    } else {
+        d.push_str("],\"total_candidates\":")
+    }
     d.push_u64(result.total_candidates)
     d.push_str(",\"truncated\":")
     d.push_str(if result.truncated { "true" } else { "false" })

@@ -90,7 +90,8 @@ final class FakeEngine implements EngineInterface
         array $sort = [],
         int $offset = 0,
         bool $paginate = false,
-        bool $rank = false
+        bool $rank = false,
+        array $facets = []
     ): array {
         $this->searchCount++;
 

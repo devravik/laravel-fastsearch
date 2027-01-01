@@ -396,6 +396,68 @@ final class NativeDaemonTest extends TestCase
         $this->sendShutdown();
     }
 
+    public function test_faceted_search_respects_tenant_isolation(): void
+    {
+        $engine = new SocketEngine(new SocketConnection($this->socketPath, 5000));
+
+        $indexName = 'faceted_products';
+        $filterSchema = [
+            'category_id' => 'integer',
+            'tenant_id' => 'integer',
+        ];
+        $engine->indexBatch($indexName, [
+            [
+                'id' => '1',
+                'fields' => ['name' => 'Apple iPhone 15'],
+                'filters' => ['category_id' => 10, 'tenant_id' => 1],
+                'stored' => ['id' => 1, 'name' => 'Apple iPhone 15', 'category_id' => 10, 'tenant_id' => 1],
+            ],
+            [
+                'id' => '2',
+                'fields' => ['name' => 'Apple iPhone 14'],
+                'filters' => ['category_id' => 10, 'tenant_id' => 1],
+                'stored' => ['id' => 2, 'name' => 'Apple iPhone 14', 'category_id' => 10, 'tenant_id' => 1],
+            ],
+            [
+                'id' => '3',
+                'fields' => ['name' => 'Apple iPhone 13'],
+                'filters' => ['category_id' => 20, 'tenant_id' => 1],
+                'stored' => ['id' => 3, 'name' => 'Apple iPhone 13', 'category_id' => 20, 'tenant_id' => 1],
+            ],
+            // Tenant 2 should never appear in Tenant 1's facet counts
+            [
+                'id' => '4',
+                'fields' => ['name' => 'Apple iPhone 16'],
+                'filters' => ['category_id' => 99, 'tenant_id' => 2],
+                'stored' => ['id' => 4, 'name' => 'Apple iPhone 16', 'category_id' => 99, 'tenant_id' => 2],
+            ],
+            [
+                'id' => '5',
+                'fields' => ['name' => 'Apple iPhone 12'],
+                'filters' => ['category_id' => 10, 'tenant_id' => 2],
+                'stored' => ['id' => 5, 'name' => 'Apple iPhone 12', 'category_id' => 10, 'tenant_id' => 2],
+            ],
+        ], $filterSchema);
+        $engine->commit($indexName);
+
+        $result = (new DirectSearchBuilder($engine, $indexName))
+            ->forTenant(1)
+            ->search('iphone')
+            ->facets(['category_id', 'tenant_id'])
+            ->paginate(10);
+
+        $this->assertSame(3, $result->total());
+        $facets = $result->facets();
+        $this->assertArrayHasKey('category_id', $facets);
+        $this->assertArrayHasKey('tenant_id', $facets);
+        $this->assertSame(['10' => 2, '20' => 1], $facets['category_id']);
+        $this->assertArrayNotHasKey('99', $facets['category_id']);
+        $this->assertSame(['1' => 3], $facets['tenant_id']);
+        $this->assertArrayNotHasKey('2', $facets['tenant_id']);
+
+        $this->sendShutdown();
+    }
+
     private function startDaemon(string $binary): void
     {
         if (file_exists($this->socketPath)) {

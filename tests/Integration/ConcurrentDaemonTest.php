@@ -10,11 +10,11 @@ use PHPUnit\Framework\TestCase;
 
 final class ConcurrentDaemonTest extends TestCase
 {
-    private string $tempDir;
+    private string $tempDir = '';
 
-    private string $socketPath;
+    private string $socketPath = '';
 
-    private string $indexPath;
+    private string $indexPath = '';
 
     /** @var resource|null */
     private $daemonProcess = null;
@@ -39,7 +39,9 @@ final class ConcurrentDaemonTest extends TestCase
     protected function tearDown(): void
     {
         $this->stopDaemon();
-        $this->deleteDirectory($this->tempDir);
+        if ($this->tempDir !== '') {
+            $this->deleteDirectory($this->tempDir);
+        }
         parent::tearDown();
     }
 

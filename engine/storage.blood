@@ -5,7 +5,7 @@ pub const SEGMENT_HEADER_BYTES: u64 = 24
 pub const SEGMENT_TRAILER_BYTES: u64 = 4
 pub const MAX_SEGMENT_DOCS: u64 = 10000000
 pub const MAX_SEGMENT_FIELDS: u64 = 256
-pub const MAX_SEGMENT_TERMS: u64 = 5000000
+pub const MAX_SEGMENT_TERMS: u64 = 50000000
 pub const MAX_SEGMENT_POSTINGS: u64 = 10000000
 
 @derive(Copy, Eq, Show)

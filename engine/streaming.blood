@@ -825,8 +825,6 @@ pub fn flush_run_buffer(path: str, mut buf: RunBuffer, run_seq: u64) -> u64 need
             if rec.deleted {
                 w.write_u16_le(0)?
             } else {
-                let term_set: Set<str> = Set.new()
-                let tri_set: Set<str> = Set.new()
                 let fkeys = rec.fields.keys_view()
                 w.write_u16_le(fkeys.len().to_u16())?
                 let fi: u64 = 0
@@ -841,28 +839,16 @@ pub fn flush_run_buffer(path: str, mut buf: RunBuffer, run_seq: u64) -> u64 need
                     let toks = tokenize_words(fv)
                     let ti: u64 = 0
                     while ti < toks.len() {
-                        let _ = term_set.insert(toks[ti].clone())
+                        add_run_posting_monotonic(mut terms, toks[ti], doc_id)
                         ti += 1
                     }
                     let tris = extract_trigrams(fv)
                     let gi: u64 = 0
                     while gi < tris.len() {
-                        let _ = tri_set.insert(tris[gi].clone())
+                        add_run_posting_monotonic(mut trigrams, tris[gi], doc_id)
                         gi += 1
                     }
                     fi += 1
-                }
-                let t_items = term_set.items_view()
-                let ti: u64 = 0
-                while ti < t_items.len() {
-                    add_run_posting(mut terms, t_items[ti].clone(), doc_id)
-                    ti += 1
-                }
-                let g_items = tri_set.items_view()
-                let gi: u64 = 0
-                while gi < g_items.len() {
-                    add_run_posting(mut trigrams, g_items[gi].clone(), doc_id)
-                    gi += 1
                 }
             }
             // Drop field contents eagerly so docs and postings do not linger together.
@@ -933,11 +919,14 @@ pub fn flush_run_buffer(path: str, mut buf: RunBuffer, run_seq: u64) -> u64 need
     wrote_bytes
 }
 
-priv fn add_run_posting(mut map: Map<str, Vec<u64>>, key: str, doc_id: u64) {
-    match map.remove(key) {
-        .Some(list) => {
-            posting_insert(mut list, doc_id)
-            map.insert(key.clone(), move list)
+priv fn add_run_posting_monotonic(mut map: Map<str, Vec<u64>>, key: str, doc_id: u64) {
+    match map.index_of_str_opt(key) {
+        .Some(idx) => {
+            let existing = map.values_view()[idx]
+            let n = existing.len()
+            if n == 0 || existing[n - 1] != doc_id {
+                map.push_at(idx, doc_id)
+            }
         }
         .None => {
             let created: Vec<u64> = [doc_id]

@@ -392,7 +392,7 @@ final readonly class SocketEngine implements EngineInterface
     /**
      * @return array{job_id: string, index: string, op: string, status: string, generation: int, active_docs: int, elapsed_ms: int, error_code: string, error_message: string}
      */
-    public function waitForJob(string $index, string $jobId, int $timeoutSeconds = 600, int $pollIntervalMs = 50): array
+    public function waitForJob(string $index, string $jobId, int $timeoutSeconds = 600, int $pollIntervalMs = 10): array
     {
         $deadline = microtime(true) + max(1, $timeoutSeconds);
         $sleepUs = max(10, $pollIntervalMs) * 1000;

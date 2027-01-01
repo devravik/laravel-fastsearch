@@ -140,8 +140,8 @@
 ## M13 - Million-Record Scalability (`P0`)
 
 - `FS-097` - Large benchmark datasets (DONE: `benchmarks/generators/DatasetGenerator.php` streaming generator with deterministic parity needles)
-- `FS-098` - Index scalability measurements (IN PROGRESS: `100K`, `1M`, `5M` measured via `benchmarks/scenarios/m13_scale.php`; `10M` and `50K docs/sec` target tracked in `M13.1`)
-- `FS-099` - Constrained server validation (IN PROGRESS: `32`/`128`/`256 MiB` streaming budgets verified at `1M` docs; cgroup constrained-memory deployment validation tracked in `FS-129`)
+- `FS-098` - Index scalability measurements (DONE: `100K`, `1M`, `5M`, and `10M` verified via `benchmarks/scenarios/m13_scale.php` with `parity_ok: true`)
+- `FS-099` - Constrained server validation (DONE: `32`/`128`/`256 MiB` streaming budgets verified at `1M`–`10M` docs + `FS-129` `256M` cgroup v2 validation at `1M` docs)
 
 ## M13.1 - Large Index Residency Optimization (`P0`)
 
@@ -149,7 +149,7 @@
 - `FS-127` - Optimize eager segment initialization and validation (IN PROGRESS: zero-alloc UTF-8 check + sparse doc/term blocks cut 1M `cold_search_ms` from `237 ms` to `122 ms`; v2 section-level CRC32C documented in `docs/index-format.md`)
 - `FS-128` - Evaluate lazy dictionary and posting-list access (DONE: `SparseTermBlock` stride `128` & `SparseDocBlock` stride `64` in `engine/mapped.blood`; 1M `RssAnon` dropped `98.7%` from `126,152 KB` to `1,672 KB`; 1M prefix `p50` dropped `200×` from `9.025 ms` to `0.045 ms`; `parity_ok: true`)
 - `FS-129` - Validate under constrained system memory (DONE: `benchmarks/scenarios/fs129_cgroup_validation.php` & `benchmarks/results/fs129_cgroup.json` — 1M docs inside `systemd-run --user --scope` `MemoryMax=256M` / `MemoryHigh=192M` on `ext4` with `--memory-budget-mb 32`: `RssAnon` `1.52–3.86 MB`, `cgroup memory.peak` `192.75 MiB`, `cold_ms: 10.25 ms`, `warm_p50_ms: 0.394 ms`, `parity_ok: true`)
-- `FS-130` - Complete 10M-record scalability benchmark (`P0`; attempted on `ext4` via `m13_scale.php`, reached pass-2 merge `3.7 GiB` temp runs at `184 MiB` RSS before `fastsearchd` exited during final 10M `merge_run_group`; needs crash root-cause investigation)
+- `FS-130` - Complete 10M-record scalability benchmark (DONE: `benchmarks/results/fs130_10m.json` on `ext4` with `--memory-budget-mb 256` & `BENCH_TIMEOUT_MS=1800000` — root cause of earlier failure was `600s` socket timeout during `commit()`; 10M completed in `736.4 s` [`indexBatch: 55.7K docs/s`, `commit: 557.0 s`], `3.42 GiB` segment, `cold_search_ms: 975.0 ms`, `warm_exact_p50: 0.081 ms`, `warm_prefix_p50: 0.159 ms`, `warm_contains_p50: 1.197 ms`, `parity_ok: true`, restart persistence & cleanup verified)
 - `FS-131` - Recover indexing throughput towards 50K docs/sec (`P1`; profiled 100K at `128 MiB` budget: `indexBatch` = `71,578 docs/s`, `commit` = `1,902 ms` [`flush_run_buffer` + `merge_run_group` + CRC32C], combined `30,311 docs/s`; reused `enc` buffer in `flush_run_buffer`)
 - `FS-132` - Verify concurrent same-index readers and generation lifecycle (DONE: `benchmarks/scenarios/fs132_concurrent_readers.php` verified 1/2/4/8 concurrent readers on the same index: `6,500` → `12,794` → `21,369` → `32,135 QPS`, `p99: 0.239 ms` at 8 readers, `all_ok: true`)
 

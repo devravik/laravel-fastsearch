@@ -104,24 +104,34 @@ $percentile = static function (array $values, float $p): float {
     return round($values[$idx], 3);
 };
 
+$timeoutMs = (int) (getenv('BENCH_TIMEOUT_MS') ?: 1800000);
 $daemon = $startDaemon();
-$engine = new SocketEngine(new SocketConnection($socketPath, 600000));
+$engine = new SocketEngine(new SocketConnection($socketPath, $timeoutMs));
 $generator = new DatasetGenerator($docCount);
 
 $peakTmpBytes = 0;
 $batchCount = 0;
 
 $tIndex0 = hrtime(true);
-foreach ($generator->batches($batchSize) as $batch) {
-    $engine->indexBatch('products', $batch);
-    $batchCount++;
-    if ($batchCount % 20 === 0) {
-        $peakTmpBytes = max($peakTmpBytes, $dirBytes($indexPath));
+try {
+    foreach ($generator->batches($batchSize) as $batch) {
+        $engine->indexBatch('products', $batch);
+        $batchCount++;
+        if ($batchCount % 20 === 0) {
+            $peakTmpBytes = max($peakTmpBytes, $dirBytes($indexPath));
+        }
     }
+    $tCommit0 = hrtime(true);
+    $engine->commit('products');
+    $commitMs = (hrtime(true) - $tCommit0) / 1e6;
+} catch (Throwable $e) {
+    usleep(50000);
+    $st = proc_get_status($daemon['proc']);
+    fwrite(STDERR, "\n[DIAGNOSTIC] Daemon status: ".json_encode($st)."\n");
+    fwrite(STDERR, '[DIAGNOSTIC] err.log: '.(@file_get_contents($tempDir.'/err.log') ?: '(empty)')."\n");
+    fwrite(STDERR, '[DIAGNOSTIC] out.log: '.(@file_get_contents($tempDir.'/out.log') ?: '(empty)')."\n");
+    throw $e;
 }
-$tCommit0 = hrtime(true);
-$engine->commit('products');
-$commitMs = (hrtime(true) - $tCommit0) / 1e6;
 $totalIndexMs = (hrtime(true) - $tIndex0) / 1e6;
 $batchOnlyMs = $totalIndexMs - $commitMs;
 

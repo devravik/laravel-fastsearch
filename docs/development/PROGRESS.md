@@ -32,7 +32,7 @@ Gates `G00`–`G04`, `G08` (alpha), and `G09` (100k native/IPC scope) are passed
 1. **`M11` (`FS-092`)**: remote CI run of 10-combo PHP/Laravel matrix + Oracle MySQL `8.0`/`8.4` + Blood job
 2. **`M13` (`FS-097`–`FS-099`)**: `1M` / `5M` / `10M` datasets, throughput optimization (`39K` → `50K+ docs/sec`), and constrained VPS validation (512 MB–4 GB)
 3. **`M14` (`FS-100`–`FS-102`)**: separate read/write execution paths, concurrent readers, online maintenance tail-latency benchmarks
-4. **`M15` (`FS-054`–`FS-058`, `FS-060`)**: persist bitmap/numeric filters, hybrid pushdown, ranked PHP API, Laravel Scout adapter
+4. **`M15` (`FS-054`–`FS-058`, `FS-060`, `FS-116`–`FS-125`)**: first-class Laravel Scout driver, Direct Index Search, native-first SQL policies (`native` default / `verified` / `fallback`), stored docs, native filtering/ranking/sorting/pagination, and direct-search authorization (see [ADR-006](../decisions/ADR-006-native-first-search-and-scout.md))
 5. **`M16` (`FS-103`–`FS-105`)**: end-to-end Eloquent benchmarks vs MySQL `FULLTEXT`, Scout DB, FTS5, Meilisearch, Typesense
 6. **`M17` (`FS-106`–`FS-115`)**: remote verified installer, ARM64 releases, fresh Laravel 11–13 installs, sync stress tests, beta release
 - `FS-004.8` (`laravel/boost`): deferred to dev/test Laravel fixture app setup
@@ -63,6 +63,7 @@ Gates `G00`–`G04`, `G08` (alpha), and `G09` (100k native/IPC scope) are passed
 - Persistent storage uses immutable segments - see [ADR-003](../decisions/ADR-003-index-storage-format.md).
 - SQL remains the authoritative record store - see [ADR-004](../decisions/ADR-004-sql-authority.md).
 - Index synchronization follows an explicit eventual-consistency model - see [ADR-005](../decisions/ADR-005-index-consistency.md).
+- Native-first text search (`native` default policy), first-class Laravel Scout driver, and Direct Index Search - see [ADR-006](../decisions/ADR-006-native-first-search-and-scout.md).
 
 ## Known limitations
 

@@ -26,7 +26,7 @@
 | `M12` | Memory-bounded indexing | `P0` | `G12` | Streaming runs (`FSR1`), external k-way merge, `128 MiB` configurable budget |
 | `M13` | Million-record scalability | `P0` | `G13` | 100K/1M/5M/10M datasets and constrained VPS validation |
 | `M14` | Non-blocking search and indexing | `P0` | `G14` | Separated read/write paths, concurrent readers, online maintenance tail latency |
-| `M15` | Native filter integration | `P1` | `G15` | Complete `M07` (`FS-054`–`FS-058`, `FS-060`) |
+| `M15` | First-class Scout, Direct Search & native filters | `P0` | `G15` | Complete `M07` (`FS-054`–`FS-058`, `FS-060`) + Direct Search, stored docs, native sorting/pagination, SQL policies, Scout migration (`FS-116`–`FS-125`) |
 | `M16` | Competitive application benchmarks | `P1` | `G16` | End-to-end Eloquent vs FULLTEXT/Scout/FTS5/Meilisearch/Typesense |
 | `M17` | Production deployment and beta | `P1` | `G17` | Remote verified installer, ARM64, L11–13 fresh installs, sync stress, beta |
 

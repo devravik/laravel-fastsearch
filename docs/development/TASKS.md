@@ -1,6 +1,6 @@
 # Task Index
 
-> Authoritative individual task state should live in GitHub Issues (`.github/ISSUE_TEMPLATE/development-task.md`). This file provides the master task breakdown (`FS-001`–`FS-115`).
+> Authoritative individual task state should live in GitHub Issues (`.github/ISSUE_TEMPLATE/development-task.md`). This file provides the master task breakdown (`FS-001`–`FS-125`).
 
 ## M00 - Project Foundation (`P0`)
 
@@ -149,9 +149,26 @@
 - `FS-101` - Concurrent reader handling (Blood concurrency primitives, bounded simultaneous requests, snapshot lifetime, graceful shutdown)
 - `FS-102` - Online maintenance benchmarks (search during indexing, compaction, rebuilding, sync; p95/p99 tail latency)
 
-## M15 - Complete Native Filter Integration (`P1`)
+## M15 - First-Class Scout, Direct Search & Native Filter Integration (`P0`)
 
-- Finishes `M07` tasks: `FS-054` (persist bitmap filters), `FS-055` (persist numeric filters), `FS-056` (hybrid query planner pushdown), `FS-057` (verify public ranked-search API), `FS-058` (expand fuzzy integration tests), `FS-060` (Laravel Scout adapter)
+> Expanded after `M13` and `M14` per [ADR-006](../decisions/ADR-006-native-first-search-and-scout.md). Stored fields and filter metadata require an explicitly versioned, backward-compatible index-format strategy or a documented reindexing process. Also includes `FS-058` fuzzy integration test expansion from `M07`.
+
+- `FS-054` - Native bitmap filtering integration (`P0`)
+- `FS-055` - Native numeric filtering (`P0`)
+- `FS-056` - Hybrid query planner (`P0`)
+- `FS-057` - Expose native relevance ranking (`P0`)
+- `FS-058` - Expand fuzzy integration tests (`P1`, carried from `M07`)
+- `FS-060` - Laravel Scout driver (`P0`, `src/Scout/*` + `EngineManager` registration, optional `laravel/scout` dependency, contract verified across supported Scout versions)
+- `FS-116` - Persistent stored document fields (`P0`)
+- `FS-117` - Direct native search builder (`P0`, `src/Search/DirectSearchBuilder.php`, `SearchResult.php`, `SearchHit.php`, `src/Facades/FastSearch.php`)
+- `FS-118` - Native sorting (`P0`)
+- `FS-119` - Native pagination and result counts (`P0`)
+- `FS-120` - Configurable SQL search policies (`P0`, `native` default / `verified` / `fallback`)
+- `FS-121` - Scout migration compatibility tests (`P0`)
+- `FS-122` - Faceted search and aggregation (`P1`)
+- `FS-123` - Direct search authorization (`P0`, pre-pagination tenant restrictions, no unauthorized stored docs/counts/facets)
+- `FS-124` - End-to-end search mode benchmarks (`P0`)
+- `FS-125` - Meilisearch and Algolia migration documentation (`P1`)
 
 ## M16 - Competitive Application Benchmarks (`P1`)
 

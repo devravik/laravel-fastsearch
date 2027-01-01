@@ -30,10 +30,12 @@ Product::fastSearch('iphone')
 
 ## Why Laravel FastSearch?
 
-- **Accelerates slow SQL wildcard queries**: Uses native trigram, prefix, and inverted indexes to narrow candidate primary keys on large MySQL tables before Eloquent hydrates models.
+- **Three search modes (Eloquent, Scout, Direct)**:
+  - **Eloquent Search (`FastSearchable`)**: Accelerates Eloquent `fastSearch()` queries while preserving scopes, soft deletes, relationships, and model hydration.
+  - **Laravel Scout Driver (`SCOUT_DRIVER=fastsearch`, planned `M15`)**: First-class Scout driver for migrating existing `Searchable` models from Meilisearch, Algolia, or Typesense without requiring `FastSearchable`.
+  - **Direct Index Search (`FastSearch::index(...)`, planned `M15`)**: Executes search, filtering, ranking, sorting, and pagination directly in Blood with stored documents—no SQL query required.
 - **Zero extra infrastructure**: Runs as a lightweight local daemon on the same application server over a Unix domain socket—no separate Elasticsearch, OpenSearch, or Meilisearch cluster to host.
-- **SQL remains authoritative**: Your SQL database stays the single source of truth. Global/local scopes, soft deletes, tenant isolation, relationship filters, ordering, and exact pagination counts are always preserved.
-- **Graceful SQL fallback**: If the native daemon is unavailable, an index is missing/stale, or a query requires unsupported semantics, FastSearch falls back safely to SQL.
+- **Native-first with configurable SQL policies**: Blood handles text search by default (`native` policy planned in `M15`, with opt-in `verified` and `fallback` policies); SQL remains authoritative for Eloquent model hydration, scopes, and tenant isolation.
 - **Modern compatibility**: Single shared PHP `8.2+` codebase supporting **Laravel 11.x, 12.x, and 13.x**, backed by an engine independent of PHP and Laravel versions.
 
 ---

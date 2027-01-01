@@ -19,6 +19,6 @@ A milestone is complete only when its corresponding gate passes with recorded ev
 | `G12` | `M12` | Memory-bounded streaming indexing (internal budget `128 MiB` configurable, 1M/10M parity, temp cleanup, crash recovery) | In Progress (`FS-094`–`FS-096` verified at `100k`: `27/27` native tests, `109.0 MiB` `VmHWM` at `128 MiB` budget / `45.6 MiB` at `8 MiB`; `1M`–`10M` & `50K/sec` tuning remain) |
 | `G13` | `M13` | Million-record scalability verified (100K/1M/5M/10M datasets, constrained VPS 512 MB–4 GB) | Pending |
 | `G14` | `M14` | Non-blocking concurrent search during indexing/compaction/rebuild with bounded tail latency | Pending |
-| `G15` | `M15` | Persisted native bitmap/numeric filters, hybrid pushdown, ranked PHP API, Scout adapter | Pending |
+| `G15` | `M15` | First-class Scout driver, Direct Search, persisted native bitmap/numeric filters, stored docs, native sorting/pagination, configurable SQL policies (`native`/`verified`/`fallback`), and direct-search authorization | Pending |
 | `G16` | `M16` | Reproducible end-to-end Eloquent benchmarks vs FULLTEXT, Scout, FTS5, Meilisearch, Typesense | Pending |
 | `G17` | `M17` | Production deployment & public beta (remote verified installer, ARM64, fresh L11–13 installs, extended reliability) | Pending |

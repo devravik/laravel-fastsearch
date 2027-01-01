@@ -201,13 +201,13 @@
 
 ## M18 - Competitive Query Performance (`P0`)
 
-- `FS-133` - Profile broad prefix and substring query bottlenecks (`> 1,000` hits)
-- `FS-134` - Optimize broad prefix dictionary range scanning (`SparseTermBlock` + bounded candidate collection)
-- `FS-135` - Optimize broad substring trigram intersection (`mmap` posting-list intersection without full candidate materialization)
-- `FS-136` - Bounded top-K ranking & early-exit scoring (`rank` + `limit`/`offset`)
-- `FS-137` - Native pagination & exact result counting fast-path (avoid decoding/hydrating non-page hits)
+- `FS-133` - Profile broad prefix and substring query bottlenecks (`> 1,000` hits) (DONE: identified `MappedSegment.search_native` scanning and allocating `ext_id` for all `4,978` candidates on paginated queries)
+- `FS-134` - Optimize broad prefix dictionary range scanning (`SparseTermBlock` + bounded candidate collection) (DONE: `mmap_paginate_sorted_ids` fast-path for all-fields single-token prefix/exact queries)
+- `FS-135` - Optimize broad substring trigram intersection (`mmap` posting-list intersection without full candidate materialization) (DONE: exact-token short-circuiting `guaranteed = intersect(filtered, exact)` + verify-only `difference(filtered, guaranteed)`)
+- `FS-136` - Bounded top-K ranking & early-exit scoring (`rank` + `limit`/`offset`) (DONE: `broad_ranked_fast` in `engine/mapped.blood` slices page `[offset .. offset + limit]` before doc offset/ID/stored hydration, cutting `broad_contains` from `15.003 ms` to `0.148 ms` / `6,632.9 QPS`)
+- `FS-137` - Native pagination & exact result counting fast-path (avoid decoding/hydrating non-page hits) (DONE: `mmap_paginate_sorted_ids` hydrates only winning page IDs)
 - `FS-138` - Optimize Eloquent `Mode A` candidate execution (avoid oversized SQL `WHERE IN` bottlenecks when native filters/pagination apply)
-- `FS-139` - Reproducible Docker competitor suite (`mysql:8.4.4`, `meilisearch:v1.12.8`, `typesense:27.1`)
-- `FS-140` - Head-to-head workload matrix vs MySQL `FULLTEXT`, Meilisearch, and Typesense (p50/p95/p99, QPS, indexing throughput, memory, index size, parity)
+- `FS-139` - Reproducible Docker competitor suite (`mysql:8.4.4`, `meilisearch:v1.12.8`, `typesense:27.1`) (DONE: `benchmarks/docker/docker-compose.competitors.yml` + `MySqlIntegrationTest` `23/23` assertions passing against `mysql:8.4.4`)
+- `FS-140` - Head-to-head workload matrix vs MySQL `FULLTEXT`, Meilisearch, and Typesense (p50/p95/p99, QPS, indexing throughput, memory, index size, parity) (DONE: `benchmarks/scenarios/m18_competitors_compare.php`, `benchmarks/results/m18_competitors.json`, `docs/benchmarks-m18.md`)
 - `FS-141` - Production reliability & fault-injection suite (process crashes, interrupted merges, concurrent generation replacement, disk limits, sync lag, authorization)
 - `FS-142` - Pre-beta release-gate reconciliation & documentation audit

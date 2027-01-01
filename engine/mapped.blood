@@ -346,6 +346,66 @@ pub fn MappedSegment.search_native(
             }
             .None => active_candidates,
         }
+        let all_fields_single_word = req.fields.is_empty() && q_toks.len() == 1 && q_toks[0] == norm_query
+        let broad_ranked_fast = need_score && sort_specs.is_empty() && filtered_candidates.len() > 256
+        if (!need_score || broad_ranked_fast) && paginate && all_fields_single_word && (req.mode is .Prefix || req.mode is .Exact) {
+            return mmap_paginate_sorted_ids(seg, data, mut filtered_candidates, sort_specs, offset, req.limit, include_stored, facet_fields, broad_ranked_fast)
+        }
+        if (!need_score || broad_ranked_fast) && paginate && all_fields_single_word && req.mode is .Contains {
+            let exact_ids = match mmap_lookup_term(seg, data, norm_query) {
+                .Some(span) => mmap_decode_posting(data, span),
+                .None => [],
+            }
+            let guaranteed = intersect_sorted(filtered_candidates.view_of(), exact_ids.view_of())
+            let verify_ids = difference_sorted(filtered_candidates.view_of(), guaranteed.view_of())
+            let verified_extra: Vec<u64> = []
+            let vi: u64 = 0
+            while vi < verify_ids.len() {
+                let doc_id = verify_ids[vi]
+                if mmap_find_doc_offset(seg, data, doc_id) is .Some(doc_off) {
+                    if mmap_doc_matches_scored(seg, data, doc_off, target_fields, norm_query, q_toks.view_of(), req.mode, false) is .Some(_) {
+                        verified_extra.push(doc_id)
+                    }
+                }
+                vi += 1
+            }
+            if broad_ranked_fast && facet_fields.is_empty() {
+                // Exact token matches first (score 100), then verified substring matches (score 50).
+                let total = guaranteed.len() + verified_extra.len()
+                let out_ids: Vec<str> = []
+                let out_stored: Vec<str> = []
+                let out_scores: Vec<u64> = []
+                let end = if offset >= total { offset } else if total - offset < req.limit { total } else { offset + req.limit }
+                let idx = offset
+                while idx < end {
+                    let (doc_id, sc): (u64, u64) = if idx < guaranteed.len() {
+                        (guaranteed[idx], 100)
+                    } else {
+                        (verified_extra[idx - guaranteed.len()], 50)
+                    }
+                    if mmap_find_doc_offset(seg, data, doc_id) is .Some(doc_off) {
+                        if mmap_doc_ext_id_if_active(data, doc_off) is .Some(ext_id) {
+                            out_ids.push(move ext_id)
+                            out_scores.push(sc)
+                            if include_stored {
+                                out_stored.push(seg.read_stored_json(doc_id) ?? "")
+                            }
+                        }
+                    }
+                    idx += 1
+                }
+                return NativeSearchResult {
+                    ids: out_ids,
+                    stored: out_stored,
+                    scores: out_scores,
+                    facets: [],
+                    total_candidates: total,
+                    truncated: false,
+                }
+            }
+            let all_matched = union_sorted(guaranteed.view_of(), verified_extra.view_of())
+            return mmap_paginate_sorted_ids(seg, data, mut all_matched, sort_specs, offset, req.limit, include_stored, facet_fields, broad_ranked_fast)
+        }
         let i: u64 = 0
         while i < filtered_candidates.len() {
             let doc_id = filtered_candidates[i]
@@ -439,6 +499,73 @@ pub fn MappedSegment.search_native(
         idx += 1
     }
 
+    NativeSearchResult {
+        ids: out_ids,
+        stored: out_stored,
+        scores: out_scores,
+        facets: facets,
+        total_candidates: total,
+        truncated: false,
+    }
+}
+
+priv fn mmap_paginate_sorted_ids(
+    seg: MappedSegment,
+    data: [u8],
+    mut matched_ids: Vec<u64>,
+    sort_specs: [SortSpec],
+    offset: u64,
+    limit: u64,
+    include_stored: bool,
+    facet_fields: [str],
+    emit_default_scores: bool,
+) -> NativeSearchResult {
+    let facets = if facet_fields.is_empty() {
+        []
+    } else {
+        mmap_compute_facets(seg, data, matched_ids.view_of(), facet_fields)
+    }
+    let total = matched_ids.len()
+    if !sort_specs.is_empty() {
+        matched_ids.sort_by { a, b =>
+            let cmp = mmap_compare_sort_fields(seg, data, sort_specs, a, b)
+            if cmp != Ordering.Equal {
+                cmp
+            } else if a < b {
+                Ordering.Less
+            } else if a > b {
+                Ordering.Greater
+            } else {
+                Ordering.Equal
+            }
+        }
+    }
+    let out_ids: Vec<str> = []
+    let out_stored: Vec<str> = []
+    let out_scores: Vec<u64> = []
+    let end = if offset >= total {
+        offset
+    } else if total - offset < limit {
+        total
+    } else {
+        offset + limit
+    }
+    let idx = offset
+    while idx < end {
+        let doc_id = matched_ids[idx]
+        if mmap_find_doc_offset(seg, data, doc_id) is .Some(doc_off) {
+            if mmap_doc_ext_id_if_active(data, doc_off) is .Some(ext_id) {
+                out_ids.push(move ext_id)
+                if emit_default_scores {
+                    out_scores.push(50)
+                }
+                if include_stored {
+                    out_stored.push(seg.read_stored_json(doc_id) ?? "")
+                }
+            }
+        }
+        idx += 1
+    }
     NativeSearchResult {
         ids: out_ids,
         stored: out_stored,

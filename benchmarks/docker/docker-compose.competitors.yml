@@ -1,0 +1,38 @@
+services:
+  mysql84:
+    image: mysql:8.4.4
+    container_name: fastsearch-bench-mysql84
+    environment:
+      MYSQL_ROOT_PASSWORD: root_secret
+      MYSQL_DATABASE: fastsearch_test
+      MYSQL_USER: fastsearch
+      MYSQL_PASSWORD: fastsearch_secret
+    ports:
+      - "127.0.0.1:33084:3306"
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-proot_secret"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  meilisearch:
+    image: getmeili/meilisearch:v1.12.8
+    container_name: fastsearch-bench-meilisearch
+    environment:
+      MEILI_MASTER_KEY: fastsearch-meili-key
+      MEILI_ENV: production
+      MEILI_NO_ANALYTICS: "true"
+    ports:
+      - "127.0.0.1:7700:7700"
+
+  typesense:
+    image: typesense/typesense:27.1
+    container_name: fastsearch-bench-typesense
+    command: "--data-dir /data --api-key=fastsearch-typesense-key --enable-cors"
+    ports:
+      - "127.0.0.1:8108:8108"
+    volumes:
+      - typesense_data:/data
+
+volumes:
+  typesense_data:

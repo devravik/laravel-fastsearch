@@ -678,6 +678,110 @@ final class NativeDaemonTest extends TestCase
         $this->sendShutdown();
     }
 
+    public function test_generation_invalidation_lifecycle_across_workers_compaction_and_restart(): void
+    {
+        $binary = getenv('FASTSEARCH_BINARY');
+        if (! is_string($binary) || $binary === '' || ! is_executable($binary)) {
+            $this->markTestSkipped('Set FASTSEARCH_BINARY to a built fastsearchd binary to run native daemon integration tests.');
+        }
+
+        $this->startDaemon($binary);
+        $conn = new SocketConnection($this->socketPath, 5000);
+        $engine = new SocketEngine($conn);
+
+        $filterSchema = ['tenant_id' => 'integer', 'category_id' => 'integer', 'status' => 'string'];
+        $engine->indexBatch('products', [
+            [
+                'id' => '1',
+                'fields' => ['name' => 'Seed Baseline Product'],
+                'filters' => ['tenant_id' => 1, 'category_id' => 1, 'status' => 'active'],
+            ],
+        ], $filterSchema);
+        $engine->commit('products');
+
+        // 1. Search for nonexistent product -> empty
+        $this->assertSame([], $engine->search('products', 'zxqnonexistent99', 'contains', [], 10)['ids']);
+
+        // 2. Insert matching product and commit -> immediately visible across repeated worker requests
+        $engine->indexBatch('products', [
+            [
+                'id' => '9001',
+                'fields' => ['name' => 'zxqnonexistent99 Alpha'],
+                'filters' => ['tenant_id' => 1, 'category_id' => 10, 'status' => 'active'],
+            ],
+        ], $filterSchema);
+        $engine->commit('products');
+
+        for ($w = 0; $w < 10; $w++) {
+            $res = $engine->search('products', 'zxqnonexistent99', 'contains', [], 10, [
+                'op' => 'and',
+                'clauses' => [
+                    ['field' => 'tenant_id', 'op' => 'eq', 'value' => 1],
+                    ['field' => 'category_id', 'op' => 'eq', 'value' => 10],
+                ],
+            ]);
+            $this->assertSame(['9001'], $res['ids']);
+        }
+
+        // 3. Update searchable fields -> old term disappears, new term matches
+        $engine->indexBatch('products', [
+            [
+                'id' => '9001',
+                'fields' => ['name' => 'updatedkeyword88 Beta'],
+                'filters' => ['tenant_id' => 1, 'category_id' => 10, 'status' => 'active'],
+            ],
+        ], $filterSchema);
+        $engine->commit('products');
+
+        $this->assertSame([], $engine->search('products', 'zxqnonexistent99', 'contains', [], 10)['ids']);
+        $this->assertSame(['9001'], $engine->search('products', 'updatedkeyword88', 'contains', [], 10)['ids']);
+
+        // 4. Update filter & tenant -> tenant 1 isolated, tenant 2 matches (multi-segment AND)
+        $engine->indexBatch('products', [
+            [
+                'id' => '9001',
+                'fields' => ['name' => 'updatedkeyword88 Beta'],
+                'filters' => ['tenant_id' => 2, 'category_id' => 20, 'status' => 'active'],
+            ],
+        ], $filterSchema);
+        $engine->commit('products');
+
+        $this->assertSame([], $engine->search('products', 'updatedkeyword88', 'contains', [], 10, [
+            'field' => 'tenant_id',
+            'op' => 'eq',
+            'value' => 1,
+        ])['ids']);
+        $this->assertSame(['9001'], $engine->search('products', 'updatedkeyword88', 'contains', [], 10, [
+            'op' => 'and',
+            'clauses' => [
+                ['field' => 'tenant_id', 'op' => 'eq', 'value' => 2],
+                ['field' => 'category_id', 'op' => 'eq', 'value' => 20],
+            ],
+        ])['ids']);
+
+        // 5. Delete product, compact, restart daemon, and verify durability
+        $engine->deleteBatch('products', ['9001']);
+        $this->assertSame([], $engine->search('products', 'updatedkeyword88', 'contains', [], 10)['ids']);
+
+        $engine->compact('products');
+        $this->assertSame([], $engine->search('products', 'updatedkeyword88', 'contains', [], 10)['ids']);
+        $this->assertSame(['1'], $engine->search('products', 'Baseline', 'contains', [], 10)['ids']);
+
+        $this->sendShutdown();
+        $this->stopDaemon();
+        $this->startDaemon($binary);
+        $restartedEngine = new SocketEngine(new SocketConnection($this->socketPath, 5000));
+
+        $this->assertSame([], $restartedEngine->search('products', 'updatedkeyword88', 'contains', [], 10)['ids']);
+        $this->assertSame(['1'], $restartedEngine->search('products', 'Baseline', 'contains', [], 10, [
+            'field' => 'tenant_id',
+            'op' => 'eq',
+            'value' => 1,
+        ])['ids']);
+
+        $this->sendShutdown();
+    }
+
     private function startDaemon(string $binary): void
     {
         if (file_exists($this->socketPath)) {

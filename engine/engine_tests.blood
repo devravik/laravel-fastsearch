@@ -592,6 +592,40 @@ test "compare_external_ids orders numeric IDs naturally and strings lexicographi
     assert compare_external_ids("01", "1") == Ordering.Less
     assert compare_external_ids("alpha", "beta") == Ordering.Less
     assert compare_external_ids("beta", "alpha") == Ordering.Greater
+
+    // Mixed numeric + string IDs must form a strict total order (no cycle on 2, 10, 1a).
+    let sample = ["0", "01", "1", "2", "10", "100", "1a", "2b", "a", "alpha", "beta"]
+    let n = sample.len()
+    let i: u64 = 0
+    while i < n {
+        let a = sample[i]
+        assert compare_external_ids(a, a) == Ordering.Equal
+        let j: u64 = 0
+        while j < n {
+            let b = sample[j]
+            let ab = compare_external_ids(a, b)
+            let ba = compare_external_ids(b, a)
+            if ab == Ordering.Less {
+                assert ba == Ordering.Greater
+            } else if ab == Ordering.Greater {
+                assert ba == Ordering.Less
+            } else {
+                assert ba == Ordering.Equal
+            }
+            if ab == Ordering.Less {
+                let k: u64 = 0
+                while k < n {
+                    let c = sample[k]
+                    if compare_external_ids(b, c) == Ordering.Less {
+                        assert compare_external_ids(a, c) == Ordering.Less
+                    }
+                    k += 1
+                }
+            }
+            j += 1
+        }
+        i += 1
+    }
 }
 
 @tag("native")

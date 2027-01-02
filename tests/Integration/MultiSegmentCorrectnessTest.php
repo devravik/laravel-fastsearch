@@ -588,6 +588,84 @@ final class MultiSegmentCorrectnessTest extends TestCase
         $this->assertArrayHasKey('map_epoch', $stats);
     }
 
+    public function test_mixed_external_ids_sort_with_strict_total_order_pre_and_post_compaction(): void
+    {
+        $engine = new SocketEngine(new SocketConnection($this->socketPath, 5000));
+        $fs = ['created_at' => 'integer'];
+        $ss = ['created_at' => 'integer'];
+
+        // Include the classic cycle trio ("2", "10", "1a") plus zero-padded and alpha IDs
+        $engine->indexBatch('mixed_ids', [
+            ['id' => '1a', 'fields' => ['title' => 'item'], 'filters' => ['created_at' => 100], 'sorts' => ['created_at' => 100]],
+            ['id' => '10', 'fields' => ['title' => 'item'], 'filters' => ['created_at' => 100], 'sorts' => ['created_at' => 100]],
+            ['id' => '2b', 'fields' => ['title' => 'item'], 'filters' => ['created_at' => 100], 'sorts' => ['created_at' => 100]],
+        ], $fs, $ss);
+        $engine->commit('mixed_ids');
+
+        $engine->indexBatch('mixed_ids', [
+            ['id' => '2', 'fields' => ['title' => 'item'], 'filters' => ['created_at' => 100], 'sorts' => ['created_at' => 100]],
+            ['id' => '01', 'fields' => ['title' => 'item'], 'filters' => ['created_at' => 100], 'sorts' => ['created_at' => 100]],
+            ['id' => '1', 'fields' => ['title' => 'item'], 'filters' => ['created_at' => 100], 'sorts' => ['created_at' => 100]],
+            ['id' => '100', 'fields' => ['title' => 'item'], 'filters' => ['created_at' => 100], 'sorts' => ['created_at' => 100]],
+        ], $fs, $ss);
+        $engine->commit('mixed_ids');
+
+        $expected = ['01', '1', '2', '10', '100', '1a', '2b'];
+        $verify = function () use ($engine, $expected): void {
+            $res = $engine->search('mixed_ids', 'item', 'contains', [], 20, [], false, [['field' => 'created_at', 'direction' => 'desc']], 0, true);
+            $this->assertSame($expected, $res['ids']);
+        };
+
+        $verify();
+        $engine->compact('mixed_ids');
+        $verify();
+    }
+
+    public function test_multimatch_fuzzy_d2_field_restriction_and_bounded_counting_parity(): void
+    {
+        $engine = new SocketEngine(new SocketConnection($this->socketPath, 5000));
+        $docs = [];
+        // Multi-match dictionary terms for "iphoen" d=2: "iphone" (d=1), "phone" (d=2), "iphones" (d=2)
+        for ($i = 1; $i <= 400; $i++) {
+            if ($i % 20 === 0) {
+                $docs[] = ['id' => $i, 'fields' => ['name' => "Apple iPhone {$i}", 'description' => 'Smartphone']];
+            } elseif ($i % 20 === 10) {
+                $docs[] = ['id' => $i, 'fields' => ['name' => "Generic Phone {$i}", 'description' => 'Accessory']];
+            } else {
+                $docs[] = ['id' => $i, 'fields' => ['name' => "Samsung Gadget {$i}", 'description' => 'Compatible with Apple iPhone and phone cases']];
+            }
+        }
+        $engine->indexBatch('fuzzy_d2_multi', $docs);
+        $engine->commit('fuzzy_d2_multi');
+
+        $verify = function () use ($engine): void {
+            // Exact 20 "iphone" (higher score) + 20 "phone" (lower score) = 40 matches in name only
+            $res = $engine->fuzzy('fuzzy_d2_multi', 'iphoen', ['name'], 2, 50);
+            $this->assertSame(40, $res['total_candidates']);
+            $this->assertSame(40, count($res['ids']));
+            // First 20 must all be distance-1 ("iphone", divisible by 20)
+            for ($k = 0; $k < 20; $k++) {
+                $this->assertSame(0, ((int) $res['ids'][$k]) % 20);
+            }
+            // Next 20 must all be distance-2 ("phone", mod 20 === 10)
+            for ($k = 20; $k < 40; $k++) {
+                $this->assertSame(10, ((int) $res['ids'][$k]) % 20);
+            }
+
+            // Bounded & none count modes must return identical page IDs to exact mode
+            $exact = $engine->search('fuzzy_d2_multi', 'dget', 'contains', [], 10, [], false, [], 0, true, false, [], 'exact');
+            $bounded = $engine->search('fuzzy_d2_multi', 'dget', 'contains', [], 10, [], false, [], 0, true, false, [], 'bounded', 50);
+            $none = $engine->search('fuzzy_d2_multi', 'dget', 'contains', [], 10, [], false, [], 0, true, false, [], 'none');
+            $this->assertSame($exact['ids'], $bounded['ids']);
+            $this->assertSame($exact['ids'], $none['ids']);
+            $this->assertSame(50, $bounded['total_candidates']);
+        };
+
+        $verify();
+        $engine->compact('fuzzy_d2_multi');
+        $verify();
+    }
+
     public function test_deterministic_tie_breaking_across_segments_and_compaction(): void
     {
         $engine = new SocketEngine(new SocketConnection($this->socketPath, 5000));

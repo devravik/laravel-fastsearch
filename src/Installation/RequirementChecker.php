@@ -160,12 +160,22 @@ final class RequirementChecker
         }
 
         $version = is_string($health['engine_version'] ?? null) ? $health['engine_version'] : 'unknown';
+        $release = is_string($health['package_release'] ?? null) ? $health['package_release'] : null;
+        $sha = is_string($health['git_sha'] ?? null) ? $health['git_sha'] : null;
+        $extra = [];
+        if ($release !== null && $release !== '') {
+            $extra[] = 'release '.$release;
+        }
+        if ($sha !== null && $sha !== '') {
+            $extra[] = 'sha '.$sha;
+        }
+        $suffix = $extra !== [] ? ', '.implode(', ', $extra) : '';
 
         return RequirementResult::pass(
             'engine',
             'engine_daemon',
             'Engine daemon & protocol',
-            sprintf('running (engine %s, protocol v%d)', $version, $protocol),
+            sprintf('running (engine %s, protocol v%d%s)', $version, $protocol, $suffix),
             $health,
         );
     }

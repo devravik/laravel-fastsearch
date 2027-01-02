@@ -37,6 +37,7 @@ jobs:
       - name: Check, lint, test, and build release artifacts
         working-directory: engine
         run: |
+          printf 'namespace fastsearch_engine\n\npub const PACKAGE_RELEASE: str = "%s"\npub const GIT_SHA: str = "%s"\npub const BLOOD_TOOLCHAIN_VERSION: str = "%s"\n' "${GITHUB_REF_NAME}" "${GITHUB_SHA::12}" "${BLOOD_VERSION}" > build_info.blood
           blood check
           blood lint
           blood test --engine native --all-reaching
@@ -89,6 +90,7 @@ jobs:
       - name: Check, lint, test, and build release artifacts
         working-directory: engine
         run: |
+          printf 'namespace fastsearch_engine\n\npub const PACKAGE_RELEASE: str = "%s"\npub const GIT_SHA: str = "%s"\npub const BLOOD_TOOLCHAIN_VERSION: str = "%s"\n' "${GITHUB_REF_NAME}" "${GITHUB_SHA::12}" "${BLOOD_VERSION}" > build_info.blood
           blood check
           blood lint
           blood test --engine native --all-reaching

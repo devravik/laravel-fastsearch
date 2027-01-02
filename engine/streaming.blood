@@ -205,10 +205,31 @@ priv fn ensure_run_schema_field(mut buf: RunBuffer, field: str) fails { StreamEr
     buf.schema_fields.push(field.clone())
 }
 
-priv fn estimate_doc_bytes(external_id: str, fields: Map<str, str>) -> u64 {
-    // Accounts for Blood Map/Vec/Set heap structures, allocator overhead, and
-    // transient flush-time inverted index so configured budget tracks VmRSS closely.
-    let total: u64 = 384 + external_id.len()
+priv fn estimate_filter_map_bytes(filters: Map<str, FilterVal>) -> u64 {
+    let total: u64 = 0
+    let keys = filters.keys_view()
+    let i: u64 = 0
+    while i < keys.len() {
+        let k = keys[i]
+        let vcost: u64 = match filters.get_view_str(k) {
+            .Some(.Str { val }) => 16 + val.len(),
+            .Some(_) => 16,
+            .None => 0,
+        }
+        total += 32 + k.len() + vcost
+        i += 1
+    }
+    total
+}
+
+priv fn estimate_doc_bytes_full(
+    external_id: str,
+    fields: Map<str, str>,
+    filters: Map<str, FilterVal>,
+    sorts: Map<str, FilterVal>,
+    stored_json: str,
+) -> u64 {
+    let total: u64 = 384 + external_id.len() + stored_json.len()
     let keys = fields.keys_view()
     let i: u64 = 0
     while i < keys.len() {
@@ -220,11 +241,13 @@ priv fn estimate_doc_bytes(external_id: str, fields: Map<str, str>) -> u64 {
         total += 160 + k.len() + vlen * 8
         i += 1
     }
+    total += estimate_filter_map_bytes(filters)
+    total += estimate_filter_map_bytes(sorts)
     total
 }
 
 priv fn estimate_existing_entry_bytes(entry: view RunDocRecord) -> u64 {
-    let total: u64 = 384 + entry.external_id.len()
+    let total: u64 = 384 + entry.external_id.len() + entry.stored_json.len()
     let keys = entry.fields.keys_view()
     let i: u64 = 0
     while i < keys.len() {
@@ -236,6 +259,8 @@ priv fn estimate_existing_entry_bytes(entry: view RunDocRecord) -> u64 {
         total += 160 + k.len() + vlen * 8
         i += 1
     }
+    total += estimate_filter_map_bytes(entry.filters)
+    total += estimate_filter_map_bytes(entry.sorts)
     total
 }
 
@@ -334,7 +359,7 @@ pub fn RunBuffer.upsert_complete(
     }
     let order = buf.next_local_order
     buf.next_local_order += 1
-    let new_cost = estimate_doc_bytes(external_id, normalized) + (fkeys.len() + skeys.len()) * 64 + stored_json.len()
+    let new_cost = estimate_doc_bytes_full(external_id, normalized, filters, sorts, stored_json)
 
     match buf.ext_to_pos.lookup(external_id) {
         .Some(pos) => {

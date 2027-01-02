@@ -1,0 +1,5 @@
+namespace fastsearch_engine
+
+pub const PACKAGE_RELEASE: str = "dev"
+pub const GIT_SHA: str = "dev"
+pub const BLOOD_TOOLCHAIN_VERSION: str = "0.0.28"

@@ -1,8 +1,10 @@
 # Laravel FastSearch
 
+> **Release Candidate (`v0.3.0-rc.1`)** — Feature-frozen for 7-day production soak & community validation before `v0.3.0`. Install with `^0.3@RC` (see Quick Start below).
+
 **High-performance native search for Laravel.**
 
-FastSearch is a lightweight, self-hosted search engine powered by Blood. It integrates with Laravel Scout and Eloquent, providing fast full-text search, typo tolerance, filtering, sorting, pagination, and faceted search without requiring a separate search server.
+FastSearch is a lightweight, self-hosted search engine powered by Blood. It integrates with Laravel Scout and Eloquent, providing fast full-text search, typo tolerance, filtering, sorting, pagination, and Direct Index facets without requiring a separate search server.
 
 ```php
 Product::search('iphone')
@@ -18,7 +20,7 @@ Product::search('iphone')
 - **Drop-in Laravel Scout driver**: Switch `SCOUT_DRIVER=fastsearch` and keep existing `Searchable` models and `Model::search()` queries.
 - **No dedicated search server required**: Runs as a lightweight local `fastsearchd` daemon over Unix domain sockets (or optional embedded FFI).
 - **Exact, prefix, substring, and typo-tolerant search**: Backed by disk-mapped inverted and trigram indexes.
-- **Native filtering, ranking, sorting, pagination, and facets**: Execute filtered, sorted queries directly in the engine.
+- **Native filtering, ranking, sorting, pagination, and Direct facets**: Execute filtered, sorted queries directly in the engine (`DirectSearchBuilder::facets()`; Scout-native facet builder integration is planned for `v0.4.0`).
 - **Direct Index Search with zero SQL queries**: Query stored documents directly via `FastSearch::index(...)`.
 - **Eloquent integration**: Preserve global scopes, soft deletes, relationships, and tenant constraints with `FastSearchable`.
 - **Memory-bounded indexing**: Configurable indexing memory budgets with streaming compaction and tested up to 10 million documents.
@@ -68,8 +70,12 @@ Only required if you compile `fastsearchd` yourself instead of using a prebuilt 
 
 ### 1. Install the packages
 
+Because `v0.3.0-rc.1` is currently a release candidate, specify the `@RC` stability constraint (or pin `0.3.0-rc.1`) in standard Laravel projects:
+
 ```bash
-composer require laravel/scout devravik/laravel-fastsearch
+composer require laravel/scout devravik/laravel-fastsearch:^0.3@RC
+# Or pin the exact release candidate:
+# composer require laravel/scout devravik/laravel-fastsearch:0.3.0-rc.1
 ```
 
 Publish Scout's configuration if you have not already done so:
@@ -163,7 +169,7 @@ $products = Product::search('iphone')
 
 If your application already uses Laravel Scout:
 
-1. Install FastSearch and the native engine (`composer require devravik/laravel-fastsearch` and `php artisan fastsearch:install`).
+1. Install FastSearch and the native engine (`composer require devravik/laravel-fastsearch:^0.3@RC` and `php artisan fastsearch:install`).
 2. Configure any indexable/filterable/sortable attributes needed by your queries.
 3. Change `SCOUT_DRIVER=fastsearch` in `.env`.
 4. Run `php artisan scout:import "App\Models\YourModel"`.
@@ -233,20 +239,33 @@ See [docs/pagination-and-counting.md](docs/pagination-and-counting.md) for `coun
 
 When multi-tenant enforcement is enabled (`FASTSEARCH_DIRECT_REQUIRE_TENANT=true`), direct index queries require an explicit tenant filter before returning hits, counts, or facets.
 
+### Current Search Limitations (`v0.3.0-rc.1`)
+
+- **Fuzzy search (`search(..., 'fuzzy')` / `fuzzy()`)**: Runs as an unfiltered, relevance-ranked search capped at 50,000 candidates. Combining fuzzy mode with `where()`, `forTenant()`, `orderBy()`, or `facets()` throws `FastSearchException` rather than silently ignoring constraints; filtered fuzzy search is planned for `v0.4.0`.
+- **Facets**: Native facet aggregation is available in `DirectSearchBuilder::facets(['category_id', 'status'])` and `SocketEngine::search()`; Scout-native facet builder integration is planned for `v0.4.0`.
+
 ---
 
 ## Performance Benchmarks
 
-Measured on a 1,000,000-record dataset comparing FastSearch (`fastsearchd`), `mysql:8.4.4` (`FULLTEXT` + B-tree), `meilisearch:v1.12.8`, and `typesense:27.1` (full methodology, hardware details, and both favorable and unfavorable results in [docs/benchmarks-m19.md](docs/benchmarks-m19.md)):
+### Latest Application Benchmark (`v0.3.0-beta.26`, 300,000 Products)
 
-| Metric (1M documents) | FastSearch | MySQL 8.4.4 | Meilisearch v1.12.8 | Typesense 27.1 |
+Measured in the Laravel benchmark suite comparing FastSearch (`fastsearchd`), `meilisearch`, and `typesense` on 300,000 products (reproducible benchmark scripts under [`benchmarks/`](benchmarks/)):
+
+| Metric (300K products) | FastSearch Direct | FastSearch Scout | Meilisearch | Typesense |
 | --- | ---: | ---: | ---: | ---: |
-| Indexing throughput | `14,553 docs/s` | `2,888 docs/s` | `1,663 docs/s` | `11,039 docs/s` |
-| Broad contains search (p50) | `2.341 ms` | `121.349 ms` | `0.85 ms` *(1,000 hit cap)* | `17.624 ms` |
-| Filtered + sorted + paginated (p50) | `7.097–9.562 ms` | `1,687–3,272 ms` | `0.88 ms` *(1,000 hit cap)* | `31.341 ms` |
-| Fuzzy search (p50) | `22.161 ms` | — | `0.461 ms` | — |
+| Search p50 | **`2.269 ms`** | `3.909 ms` | `2.873 ms` | `15.315 ms` |
+| Search p95 | **`3.010 ms`** | `4.961 ms` | `3.987 ms` | `16.384 ms` |
+| Maximum QPS | `603.74` | `489.26` | **`604.08`** | `213.84` |
+| CRUD synchronization | **`10.290 ms`** | — | `159.635 ms` | `10.521 ms` |
+| Serving memory (PSS) | **`170.02 MiB`** | — | `792.18 MiB`* | `534.07 MiB`* |
+| Index storage | **`180.26 MiB`** | `180.26 MiB` | `595.28 MiB` | — |
 
-At 5M–10M documents, FastSearch maintains sub-millisecond warm contains search (`0.305 ms` p50 at 5M) under bounded `256 MiB` container memory limits (`192.75 MiB` peak at 1M). See [docs/benchmarks-m18.md](docs/benchmarks-m18.md) and [docs/benchmarks-m19.md](docs/benchmarks-m19.md).
+\*Meilisearch (`792.18 MiB`) and Typesense (`534.07 MiB`) serving PSS values are from Suite #20 on the identical 300K dataset (`Beta.25` FastSearch Direct PSS: `169.91 MiB`).
+
+### Historical Scale Benchmarks (1M–10M Documents)
+
+At 1M–10M documents (`FSS1` v1 baseline; full methodology, hardware details, and both favorable and unfavorable results in [docs/benchmarks-m18.md](docs/benchmarks-m18.md) and [docs/benchmarks-m19.md](docs/benchmarks-m19.md)), FastSearch achieves `14,553 docs/s` bulk indexing, `2.341 ms` p50 broad contains search at 1M, and `0.305 ms` warm contains search at 5M under `256 MiB` container memory limits (`192.75 MiB` peak at 1M).
 
 ---
 
@@ -254,9 +273,14 @@ At 5M–10M documents, FastSearch maintains sub-millisecond warm contains search
 
 Choose the synchronization strategy in `config/fastsearch.php` (`FASTSEARCH_SYNC_DRIVER`):
 
-- **`manual`**: Index explicitly via `fastsearch:import`, `fastsearch:index`, `scout:import`, or model calls.
+- **`manual`** *(default for quick-start development)*: Index explicitly via `fastsearch:import`, `fastsearch:index`, `scout:import`, or model calls.
 - **`queue`**: Dispatch Eloquent/Scout index updates to your Laravel queue.
-- **`outbox`**: Transactional outbox table (`fastsearch_changes`) processed by `fastsearch:sync` so rolled-back SQL transactions never pollute the index (set `FASTSEARCH_SCOUT_DURABLE_SYNC=true` to route Scout mutations through the outbox). Run `php artisan migrate` when using `outbox`.
+- **`outbox`** *(recommended for production)*: Transactional outbox table (`fastsearch_changes`) processed by `fastsearch:sync` so rolled-back SQL transactions never pollute the index and transient daemon outages recover automatically:
+  ```dotenv
+  FASTSEARCH_SYNC_DRIVER=outbox
+  FASTSEARCH_SCOUT_DURABLE_SYNC=true
+  ```
+  Run `php artisan migrate` and supervise `php artisan fastsearch:sync` alongside your queue workers.
 - **Bulk SQL triggers & reconciliation**: On MySQL 8.0/8.4, install optional triggers with `php artisan fastsearch:watch "App\Models\Product"` (`fastsearch:unwatch` to remove) to capture direct SQL `UPDATE`/`DELETE` queries, and run `php artisan fastsearch:reconcile --all --repair` to detect and repair any drift.
 
 ---

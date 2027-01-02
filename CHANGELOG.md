@@ -18,9 +18,9 @@ All notable changes to `devravik/laravel-fastsearch` are documented in this file
 - **Query Planning & Performance**:
   - `O(limit)` single-term fuzzy fast path, selectivity-based text-vs-filter execution ordering (`mmap_trigram_min_count`), candidate-driven `sort_columns` range probing, and early-stop trigram intersection for long identifier/SKU queries.
 - **Deferred to `v0.4.0`**:
-  - Native faceted aggregation API, higher-throughput batch indexing pipeline, additional block compression, advanced relevance ranking, and distributed deployment.
+  - Filtered fuzzy search (`where`/`forTenant` combined with `fuzzy`), Scout-native facet builder integration (`DirectSearchBuilder::facets()` is already available in Mode C), higher-throughput batch indexing pipeline, additional block compression, advanced relevance ranking, and distributed deployment.
 
-## Unreleased (`v0.1.0-alpha` target)
+## [0.1.0-alpha] - 2027-01-01
 
 ### Added
 - **Native Blood `0.0.28` Engine (`engine/`)**:

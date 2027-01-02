@@ -300,6 +300,14 @@ final class DirectSearchBuilder
      */
     public function fuzzy(?string $query = null, ?array $fields = null, int $maxDistance = 1, int $limit = 50): SearchResult
     {
+        $filterAst = $this->buildAuthorizedFilterAst();
+        if ($filterAst !== []) {
+            throw new FastSearchException('Direct fuzzy search does not currently support pre-filtered tenant or where constraints.');
+        }
+        if ($this->sorts !== [] || $this->facets !== []) {
+            throw new FastSearchException('Direct fuzzy search does not currently support orderBy or facets.');
+        }
+
         $q = $query ?? $this->query;
         $f = $fields !== null ? array_values($fields) : $this->fields;
         $res = $this->engine->fuzzy($this->index, $q, $f, $maxDistance, $limit);
@@ -356,6 +364,9 @@ final class DirectSearchBuilder
         if ($this->mode === 'fuzzy') {
             if ($filterAst !== []) {
                 throw new FastSearchException('Direct fuzzy search does not currently support pre-filtered tenant or where constraints.');
+            }
+            if ($this->sorts !== [] || $this->facets !== []) {
+                throw new FastSearchException('Direct fuzzy search does not currently support orderBy or facets.');
             }
             $res = $this->engine->fuzzy($this->index, $this->query, $this->fields, $this->fuzzyDistance, min(50000, $offset + $effectiveLimit));
             $scores = $res['scores'];

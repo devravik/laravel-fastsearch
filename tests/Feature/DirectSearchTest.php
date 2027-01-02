@@ -110,4 +110,35 @@ final class DirectSearchTest extends TestCase
         $this->assertSame(1769903999, $filters['clauses'][0]['max'] ?? null);
         $this->assertSame(1768435200, $filters['clauses'][1]['min'] ?? null);
     }
+
+    public function test_direct_fuzzy_search_rejects_unsupported_filters_sorts_and_facets(): void
+    {
+        try {
+            FastSearch::index('products')->search('iphoen', null, 'fuzzy')->where('status', 'active')->paginate(10);
+            $this->fail('Expected FastSearchException for filtered fuzzy search.');
+        } catch (FastSearchException $e) {
+            $this->assertStringContainsString('pre-filtered', $e->getMessage());
+        }
+
+        try {
+            FastSearch::index('products')->search('iphoen')->where('status', 'active')->fuzzy();
+            $this->fail('Expected FastSearchException for fuzzy() with filters.');
+        } catch (FastSearchException $e) {
+            $this->assertStringContainsString('pre-filtered', $e->getMessage());
+        }
+
+        try {
+            FastSearch::index('products')->search('iphoen', null, 'fuzzy')->orderBy('price', 'asc')->paginate(10);
+            $this->fail('Expected FastSearchException for sorted fuzzy search.');
+        } catch (FastSearchException $e) {
+            $this->assertStringContainsString('orderBy or facets', $e->getMessage());
+        }
+
+        try {
+            FastSearch::index('products')->search('iphoen', null, 'fuzzy')->facets(['category_id'])->paginate(10);
+            $this->fail('Expected FastSearchException for faceted fuzzy search.');
+        } catch (FastSearchException $e) {
+            $this->assertStringContainsString('orderBy or facets', $e->getMessage());
+        }
+    }
 }

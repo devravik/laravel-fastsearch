@@ -2,6 +2,24 @@
 
 All notable changes to `devravik/laravel-fastsearch` are documented in this file.
 
+## [0.3.0-rc.1] - 2027-01-02 (Feature Freeze)
+
+### Added & Improved (`v0.3.0-beta.17` – `v0.3.0-beta.26` + RC.1)
+- **Concurrency & Mapped Storage**:
+  - Shared immutable `MappedSegment` metadata, worker-local `mmap` caches, and generation-aware stale mapping cleanup.
+  - `FSS1` v2 compact `NUMERIC_INDEX` (`u32` doc IDs), Zstd block-compressed `STORED_DOCS` with bounded `StoredBlockCache` reuse across queries and `export_live_docs_range()`, and strict `flags > 1` `UnsupportedVersion` rejection.
+  - Independent `searchableAttributes`, `filterableAttributes`, and `sortableAttributes` configuration in `ScoutIndexSettings` / `ScoutModelMapper`, eliminating redundant numeric exact postings.
+- **Correctness & Schema Validation**:
+  - Field-restricted fuzzy matching verification (`mmap_doc_has_token_in_fields`), transposition-safe pigeonhole pruning, and sound ASCII bitmask + length pre-filtering for `d=1` / `d=2` dictionary scans.
+  - Strict total-order external ID tie-breaking across segments (`compare_external_id_bytes`), deterministic date sorting, and 1,200-doc multi-filter `AND`/`OR`/nested range matrix tests.
+  - Persisted `filterable_fields` and `sortable_fields` in `Manifest` / `SnapshotMeta`, returning structured `FIELD_NOT_FILTERABLE`, `FIELD_NOT_SORTABLE`, and `FIELD_NOT_SEARCHABLE` errors translated by `SocketEngine` into actionable `FastSearchException` messages.
+  - ISO-8601 date string normalization in `DirectSearchBuilder::normalizeNumeric()` and timezone normalization regression tests (`TimezoneNormalizationTest`) across `UTC`, `Asia/Kolkata`, and `America/New_York`.
+  - Live generation invalidation lifecycle test across workers, compaction, and daemon restart (`NativeDaemonTest`).
+- **Query Planning & Performance**:
+  - `O(limit)` single-term fuzzy fast path, selectivity-based text-vs-filter execution ordering (`mmap_trigram_min_count`), candidate-driven `sort_columns` range probing, and early-stop trigram intersection for long identifier/SKU queries.
+- **Deferred to `v0.4.0`**:
+  - Native faceted aggregation API, higher-throughput batch indexing pipeline, additional block compression, advanced relevance ranking, and distributed deployment.
+
 ## Unreleased (`v0.1.0-alpha` target)
 
 ### Added

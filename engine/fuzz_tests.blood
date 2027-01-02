@@ -14,6 +14,8 @@ test "manifest round trip and path traversal rejection" {
         index_name: "products",
         generation: 7,
         searchable_fields: ["name", "description", "sku"],
+        filterable_fields: ["status", "category_id"],
+        sortable_fields: ["price", "created_at"],
         document_count: 100,
         active_document_count: 95,
         tombstone_count: 5,

@@ -7,6 +7,8 @@ pub struct Manifest {
     pub index_name: str,
     pub generation: u64,
     pub searchable_fields: Vec<str>,
+    pub filterable_fields: Vec<str>,
+    pub sortable_fields: Vec<str>,
     pub document_count: u64,
     pub active_document_count: u64,
     pub tombstone_count: u64,
@@ -52,6 +54,24 @@ pub fn encode_manifest(m: Manifest) -> Vec<u8> {
         }
         std.json.push_str(mut out, m.searchable_fields[i])
         i += 1
+    }
+    out.push_str("],\"filterable_fields\":[")
+    let ffi: u64 = 0
+    while ffi < m.filterable_fields.len() {
+        if ffi > 0 {
+            out.push_byte(',')
+        }
+        std.json.push_str(mut out, m.filterable_fields[ffi])
+        ffi += 1
+    }
+    out.push_str("],\"sortable_fields\":[")
+    let sfi: u64 = 0
+    while sfi < m.sortable_fields.len() {
+        if sfi > 0 {
+            out.push_byte(',')
+        }
+        std.json.push_str(mut out, m.sortable_fields[sfi])
+        sfi += 1
     }
     out.push_str("],\"document_count\":")
     out.push_u64(m.document_count)
@@ -157,6 +177,8 @@ pub fn decode_manifest(data: [u8]) -> Manifest fails { StorageError } {
         std.json.Bad { .. } => { fail StorageError.Malformed }
     }
     let fields = decode_json_str_array(cur, "searchable_fields", MAX_SEGMENT_FIELDS)? ?? []
+    let filterable_fields = decode_json_str_array(cur, "filterable_fields", MAX_SEGMENT_FIELDS)? ?? []
+    let sortable_fields = decode_json_str_array(cur, "sortable_fields", MAX_SEGMENT_FIELDS)? ?? []
     let default_segs: Vec<str> = []
     default_segs.push(segment_file.clone())
     let segments = match decode_json_str_array(cur, "segments", 256)? {
@@ -183,6 +205,8 @@ pub fn decode_manifest(data: [u8]) -> Manifest fails { StorageError } {
         index_name: index_name,
         generation: generation,
         searchable_fields: fields,
+        filterable_fields: filterable_fields,
+        sortable_fields: sortable_fields,
         document_count: document_count,
         active_document_count: active_document_count,
         tombstone_count: tombstone_count,

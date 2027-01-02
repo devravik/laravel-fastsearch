@@ -728,6 +728,21 @@ final readonly class SocketEngine implements EngineInterface
                 throw new ProtocolException($message);
             }
 
+            if (in_array($code, ['FIELD_NOT_FILTERABLE', 'FIELD_NOT_SORTABLE', 'FIELD_NOT_SEARCHABLE'], true)) {
+                $settingKey = match ($code) {
+                    'FIELD_NOT_FILTERABLE' => 'filterableAttributes',
+                    'FIELD_NOT_SORTABLE' => 'sortableAttributes',
+                    'FIELD_NOT_SEARCHABLE' => 'searchableAttributes',
+                };
+                $details = is_array($response['details'] ?? null) ? $response['details'] : [];
+                $field = is_string($details['field'] ?? null) ? $details['field'] : '';
+                $hint = $field !== ''
+                    ? " Add '{$field}' to {$settingKey} in config/scout.php and reindex."
+                    : " Add the field to {$settingKey} in config/scout.php and reindex.";
+
+                throw new FastSearchException($message.$hint.' (code: '.$code.')');
+            }
+
             throw new FastSearchException($message.' (code: '.$code.')');
         }
 

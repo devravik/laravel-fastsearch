@@ -373,11 +373,15 @@ final class MultiSegmentCorrectnessTest extends TestCase
         $this->assertSame(1, $skuFiltered->total());
         $this->assertSame('101', $skuFiltered->hits()[0]->id());
 
-        $nameFiltered = (new DirectSearchBuilder($engine, 'flat_direct'))
-            ->search('', null, 'contains')
-            ->where('name', '=', 'Wireless Headphones Pro')
-            ->paginate(10, 1);
-        $this->assertSame(0, $nameFiltered->total());
+        try {
+            (new DirectSearchBuilder($engine, 'flat_direct'))
+                ->search('', null, 'contains')
+                ->where('name', '=', 'Wireless Headphones Pro')
+                ->paginate(10, 1);
+            $this->fail('Expected FIELD_NOT_FILTERABLE for non-filterable prose field.');
+        } catch (FastSearchException $e) {
+            $this->assertStringContainsString('FIELD_NOT_FILTERABLE', $e->getMessage());
+        }
 
         // DirectSearchBuilder::search(..., 'fuzzy') must execute native fuzzy search cleanly
         $fuzzyRes = (new DirectSearchBuilder($engine, 'flat_direct'))

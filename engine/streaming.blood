@@ -1730,8 +1730,20 @@ priv fn push_section_entry(
     crc32c: u32,
     entry_count: u32,
 ) {
+    push_section_entry_flags(mut buf, section_id, 0, offset, length, crc32c, entry_count)
+}
+
+priv fn push_section_entry_flags(
+    mut buf: std.bytes.Bytes,
+    section_id: u16,
+    flags: u16,
+    offset: u64,
+    length: u64,
+    crc32c: u32,
+    entry_count: u32,
+) {
     buf.push_u16_le(section_id)
-    buf.push_u16_le(0)
+    buf.push_u16_le(flags)
     buf.push_u32_le(0)
     buf.push_u64_le(offset)
     buf.push_u64_le(length)
@@ -2365,7 +2377,7 @@ priv fn merge_run_group(
             let sec7_len = w.written - sec7_offset
 
             let sec8_offset = w.written
-            let num_bytes = encode_numeric_index_section(filter_idx) catch {
+            let num_bytes = encode_numeric_index_section_compact(filter_idx) catch {
                 std.Malformed { .. } => { fail StreamError.Malformed }
             }
             w.write_bytes(num_bytes.view_of())?
@@ -2373,22 +2385,38 @@ priv fn merge_run_group(
 
             let sec12_offset = w.written
             let stored_cnt: u32 = if has_stored_docs { emitted_docs.to_u32() } else { 0 }
+            let stored_block_size: u64 = 64
+            let stored_flags: u16 = if has_stored_docs { 1 } else { 0 }
             w.write_u32_le(stored_cnt)?
             if has_stored_docs {
+                let block_cnt = (stored_blobs.len() + stored_block_size - 1) / stored_block_size
+                w.write_u32_le(stored_block_size.to_u32())?
+                w.write_u32_le(block_cnt.to_u32())?
                 let off_table_pos = w.written
-                let zero_offs = Vec.filled<u8>(stored_blobs.len() * 8, 0)
+                let zero_offs = Vec.filled<u8>(block_cnt * 8, 0)
                 w.write_bytes(zero_offs)?
-                let off_buf = std.bytes.Bytes.with_capacity(stored_blobs.len() * 8)
-                let sbi: u64 = 0
-                while sbi < stored_blobs.len() {
-                    let blob = stored_blobs[sbi]
-                    if blob.is_empty() {
-                        off_buf.push_u64_le(0)
-                    } else {
-                        off_buf.push_u64_le(w.written)
-                        w.write_str_u32(blob)?
+                let off_buf = std.bytes.Bytes.with_capacity(block_cnt * 8)
+                let blk_raw = std.bytes.Bytes.with_capacity(16384)
+                let bi: u64 = 0
+                while bi < block_cnt {
+                    blk_raw.clear()
+                    let s_start = bi * stored_block_size
+                    let s_end = s_start + stored_block_size
+                    let actual_end = if s_end < stored_blobs.len() { s_end } else { stored_blobs.len() }
+                    let si = s_start
+                    while si < actual_end {
+                        let blob = stored_blobs[si]
+                        blk_raw.push_u32_le(blob.len().to_u32())
+                        if !blob.is_empty() {
+                            blk_raw.push_bytes(std.bytes.of_str(blob).view_of())
+                        }
+                        si += 1
                     }
-                    sbi += 1
+                    let comp = std.compress.zstd.compress(blk_raw.view_of())
+                    off_buf.push_u64_le(w.written)
+                    w.write_u32_le(comp.len().to_u32())?
+                    w.write_bytes(comp.view_of())?
+                    bi += 1
                 }
                 w.flush()?
                 let _ = std.sys.Fs.write_at(w.fd, off_table_pos, off_buf.view_of()) catch {
@@ -2471,8 +2499,8 @@ priv fn merge_run_group(
             push_section_entry(mut dir_buf, SECTION_TRIGRAMS, sec4_offset, sec4_len, compute_crc32c_fd(w.fd, sec4_offset, sec4_len)?, emitted_tris.to_u32())
             push_section_entry(mut dir_buf, SECTION_TOMBSTONES, sec5_offset, sec5_len, compute_crc32c_fd(w.fd, sec5_offset, sec5_len)?, 0)
             push_section_entry(mut dir_buf, SECTION_FILTER_BITMAPS, sec7_offset, sec7_len, compute_crc32c_fd(w.fd, sec7_offset, sec7_len)?, unified_filter_fields.len().to_u32())
-            push_section_entry(mut dir_buf, SECTION_NUMERIC_INDEX, sec8_offset, sec8_len, compute_crc32c_fd(w.fd, sec8_offset, sec8_len)?, filter_idx.numeric.len().to_u32())
-            push_section_entry(mut dir_buf, SECTION_STORED_DOCS, sec12_offset, sec12_len, compute_crc32c_fd(w.fd, sec12_offset, sec12_len)?, stored_cnt)
+            push_section_entry_flags(mut dir_buf, SECTION_NUMERIC_INDEX, 1, sec8_offset, sec8_len, compute_crc32c_fd(w.fd, sec8_offset, sec8_len)?, filter_idx.numeric.len().to_u32())
+            push_section_entry_flags(mut dir_buf, SECTION_STORED_DOCS, stored_flags, sec12_offset, sec12_len, compute_crc32c_fd(w.fd, sec12_offset, sec12_len)?, stored_cnt)
             push_section_entry(mut dir_buf, SECTION_SORT_COLUMNS, sec9_offset, sec9_len, compute_crc32c_fd(w.fd, sec9_offset, sec9_len)?, unified_sort_fields.len().to_u32())
             let _ = std.sys.Fs.write_at(w.fd, dir_offset + 4, dir_buf.view_of()) catch {
                 std.sys.IoError { kind, .. } => { fail map_io_kind(kind) }

@@ -10,6 +10,7 @@ use DevRavik\FastSearch\Contracts\EngineInterface;
 use DevRavik\FastSearch\Engines\SocketEngine;
 use DevRavik\FastSearch\FastSearchManager;
 use DevRavik\FastSearch\Scout\FastSearchScoutEngine;
+use DevRavik\FastSearch\Scout\ScoutModelMapper;
 use DevRavik\FastSearch\Synchronization\ChangeRepository;
 use DevRavik\FastSearch\Synchronization\IndexReconciler;
 use DevRavik\FastSearch\Tests\Fixtures\FakeEngine;
@@ -222,6 +223,41 @@ final class ScoutDriverTest extends TestCase
 
         $this->assertSame(0, $manager->indexes()->stats('scout_products')['active_docs'] ?? 0);
         $this->assertNotNull($p1->id);
+    }
+
+    public function test_scout_model_mapper_respects_explicit_filterable_attributes_and_preserves_tenant_and_soft_delete(): void
+    {
+        $this->app['config']->set('scout.fastsearch.index-settings.scout_products', [
+            'filterableAttributes' => [
+                'category_id' => 'integer',
+                'status' => 'string',
+            ],
+            'sortableAttributes' => [
+                'price' => 'integer',
+            ],
+        ]);
+
+        $mapper = $this->app->make(ScoutModelMapper::class);
+        $model = new ScoutProduct([
+            'name' => 'Apple iPhone 16 Pro',
+            'category_id' => 10,
+            'status' => 'active',
+            'price' => 999,
+        ]);
+        $model->id = 42;
+        $model->setAttribute('tenant_id', 7);
+
+        $doc = $mapper->map($model, 'scout_products');
+
+        $this->assertArrayHasKey('name', $doc['fields']);
+        $this->assertArrayHasKey('category_id', $doc['filters'] ?? []);
+        $this->assertArrayHasKey('status', $doc['filters'] ?? []);
+        $this->assertArrayHasKey('tenant_id', $doc['filters'] ?? []);
+        $this->assertArrayNotHasKey('name', $doc['filters'] ?? []);
+        $this->assertArrayNotHasKey('price', $doc['filters'] ?? []);
+
+        $inferred = $mapper->inferBatchFilterSchema($model, 'scout_products', [$doc]);
+        $this->assertSame(['category_id', 'status', 'tenant_id'], array_keys($inferred));
     }
 }
 

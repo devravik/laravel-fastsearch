@@ -361,7 +361,7 @@ final readonly class SocketEngine implements EngineInterface
                         $filters[$colName] = $val;
                     }
                     $filterTypes[$colName] = $ftype;
-                } elseif (strlen($val) <= 64 && preg_match('/\s/', $val) !== 1) {
+                } elseif ($existingFilterSchema === [] && strlen($val) <= 64 && preg_match('/\s/', $val) !== 1) {
                     $inferred = preg_match('/^-?\d+\.\d+$/', $val) === 1 ? 'float' : 'string';
                     $filters[$colName] = $inferred === 'float' ? (float) $val : $val;
                     $filterTypes[$colName] = $inferred;

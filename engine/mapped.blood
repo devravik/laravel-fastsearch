@@ -1564,21 +1564,35 @@ pub fn MappedSegment.search_fuzzy_with_hidden_diag(
                     let out_ids: Vec<str> = []
                     let out_scores: Vec<u64> = []
                     let use_topk = limit > 0 && limit <= 256
-                    let worst_idx: u64 = 0
-                    let oi: u64 = 0
-                    while oi < active.len() && (use_topk || out_ids.len() < limit) {
-                        if mmap_find_doc_offset(seg, data, active[oi]) is .Some(off) {
-                            if use_topk {
-                                let ext_raw = mmap_doc_ext_bytes(data, off)
-                                worst_idx = top_ext_offer_raw(mut out_ids, worst_idx, limit, ext_raw)
-                            } else if mmap_doc_ext_id_if_active(data, off) is .Some(eid) {
-                                out_ids.push(move eid)
+                    if seg.ext_ids_total_ordered {
+                        let oi: u64 = 0
+                        while oi < active.len() && out_ids.len() < limit {
+                            if mmap_find_doc_offset(seg, data, active[oi]) is .Some(off) {
+                                if mmap_doc_ext_id_if_active(data, off) is .Some(eid) {
+                                    out_ids.push(move eid)
+                                }
                             }
+                            oi += 1
                         }
-                        oi += 1
+                    } else if use_topk && active.len() > 256 {
+                        out_ids = mmap_fuzzy_top_k_ext_seq(seg, data, active.view_of(), limit)
+                    } else {
+                        let worst_idx: u64 = 0
+                        let oi: u64 = 0
+                        while oi < active.len() && (use_topk || out_ids.len() < limit) {
+                            if mmap_find_doc_offset(seg, data, active[oi]) is .Some(off) {
+                                if use_topk {
+                                    let ext_raw = mmap_doc_ext_bytes(data, off)
+                                    worst_idx = top_ext_offer_raw(mut out_ids, worst_idx, limit, ext_raw)
+                                } else if mmap_doc_ext_id_if_active(data, off) is .Some(eid) {
+                                    out_ids.push(move eid)
+                                }
+                            }
+                            oi += 1
+                        }
                     }
                     let tr0 = std.perf.now_ns()
-                    if use_topk {
+                    if !seg.ext_ids_total_ordered && use_topk {
                         out_ids.sort_by { a, b => compare_external_ids(a, b) }
                     }
                     let si: u64 = 0
@@ -3870,6 +3884,56 @@ priv fn top_ext_offer_raw(mut top: Vec<str>, cur_worst_idx: u64, limit: u64, ext
         worst_idx = top_ext_find_worst(top.view_of())
     }
     worst_idx
+}
+
+priv fn mmap_fuzzy_top_k_ext_seq(
+    seg: MappedSegment,
+    data: [u8],
+    sorted_ids: [u64],
+    limit: u64,
+) -> Vec<str> {
+    let out_ids: Vec<str> = []
+    let worst_idx: u64 = 0
+    let blocks = seg.doc_blocks.view_of()
+    let vi: u64 = 0
+    let bi: u64 = 0
+    while bi < blocks.len() && vi < sorted_ids.len() {
+        let next_first = if bi + 1 < blocks.len() { blocks[bi + 1].first_id } else { seg.doc_count + 1 }
+        if sorted_ids[vi] >= next_first {
+            bi += 1
+            continue
+        }
+        let blk = blocks[bi]
+        let r = std.bytes.Reader.new(data[blk.offset..seg.docs_end])
+        let di: u64 = 0
+        while di < blk.count && vi < sorted_ids.len() {
+            let cur_id = r.u64_le() ?? break
+            let ext_len = (r.u16_le() ?? break).to_u64()
+            let ext_raw = r.take(ext_len) ?? break
+            let del_byte = r.u8() ?? break
+            let fcount = (r.u16_le() ?? break).to_u64()
+            while vi < sorted_ids.len() && sorted_ids[vi] < cur_id {
+                vi += 1
+            }
+            let want = vi < sorted_ids.len() && sorted_ids[vi] == cur_id
+            let fi: u64 = 0
+            while fi < fcount {
+                let _ = r.u16_le() ?? break
+                let vlen = (r.u32_le() ?? break).to_u64()
+                let _ = r.skip(vlen) ?? break
+                fi += 1
+            }
+            if want {
+                vi += 1
+                if del_byte == 0 {
+                    worst_idx = top_ext_offer_raw(mut out_ids, worst_idx, limit, ext_raw)
+                }
+            }
+            di += 1
+        }
+        bi += 1
+    }
+    out_ids
 }
 
 priv fn mmap_fuzzy_filter_single_token(

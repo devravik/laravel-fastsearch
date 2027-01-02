@@ -1104,10 +1104,14 @@ priv fn mmap_fuzzy_pigeonhole_candidates(seg: MappedSegment, data: [u8], qt: str
     if !is_ascii_str(qt) {
         return .None
     }
-    if cap == 1 && qlen >= 6 {
+    // Transposition-safe pigeonhole pruning: leave at least a 1-byte gap between
+    // adjacent partitions so no single adjacent transposition can cross two pieces.
+    //   cap == 1: 3 + 1 + 3 = 7 bytes minimum.
+    //   cap == 2: 3 + 1 + 3 + 1 + 3 = 11 bytes minimum.
+    if cap == 1 && qlen >= 7 {
         let mid = qlen / 2
         let left = qt[0..mid]
-        let right = qt[mid..qlen]
+        let right = qt[mid + 1..qlen]
         let d0 = mmap_trigram_substring_docs(seg, data, left, .None)
         let d1 = mmap_trigram_substring_docs(seg, data, right, .None)
         let combined = union_sorted(d0.view_of(), d1.view_of())
@@ -1115,12 +1119,13 @@ priv fn mmap_fuzzy_pigeonhole_candidates(seg: MappedSegment, data: [u8], qt: str
         if active.len() <= 2048 {
             return .Some(active)
         }
-    } else if cap == 2 && qlen >= 9 {
-        let t1 = qlen / 3
-        let t2 = (qlen * 2) / 3
+    } else if cap == 2 && qlen >= 11 {
+        let avail = qlen - 2
+        let t1 = avail / 3
+        let t2 = t1 + 1 + (avail - t1) / 2
         let p0 = qt[0..t1]
-        let p1 = qt[t1..t2]
-        let p2 = qt[t2..qlen]
+        let p1 = qt[t1 + 1..t2]
+        let p2 = qt[t2 + 1..qlen]
         let d0 = mmap_trigram_substring_docs(seg, data, p0, .None)
         let d1 = mmap_trigram_substring_docs(seg, data, p1, .None)
         let d2 = mmap_trigram_substring_docs(seg, data, p2, .None)
@@ -1353,6 +1358,21 @@ priv fn mmap_doc_has_token_in_fields(
     false
 }
 
+pub struct FuzzyDiagnostics {
+    pub execution_path: str,
+    pub query_token_count: u64,
+    pub candidate_count: u64,
+    pub verified_count: u64,
+    pub dictionary_scan_us: u64,
+    pub candidate_verification_us: u64,
+    pub ranking_us: u64,
+}
+
+pub struct FuzzySearchOutput {
+    pub result: RankedSearchResult,
+    pub diag: FuzzyDiagnostics,
+}
+
 pub fn MappedSegment.search_fuzzy(
     seg: MappedSegment,
     data: [u8],
@@ -1373,10 +1393,27 @@ pub fn MappedSegment.search_fuzzy_with_hidden(
     limit: u64,
     extra_tombstones: [u64],
 ) -> RankedSearchResult {
+    let out = seg.search_fuzzy_with_hidden_diag(data, query, fields, max_distance, limit, extra_tombstones)
+    out.result
+}
+
+pub fn MappedSegment.search_fuzzy_with_hidden_diag(
+    seg: MappedSegment,
+    data: [u8],
+    query: str,
+    fields: Vec<str>,
+    max_distance: u64,
+    limit: u64,
+    extra_tombstones: [u64],
+) -> FuzzySearchOutput {
     let norm = normalize_text(query)
     let q_toks = tokenize_words(norm)
+    let q_tok_count = q_toks.len()
     if q_toks.is_empty() || limit == 0 {
-        return RankedSearchResult { ids: [], scores: [], total_candidates: 0, truncated: false }
+        return FuzzySearchOutput {
+            result: RankedSearchResult { ids: [], scores: [], total_candidates: 0, truncated: false },
+            diag: FuzzyDiagnostics { execution_path: "empty", query_token_count: q_tok_count, candidate_count: 0, verified_count: 0, dictionary_scan_us: 0, candidate_verification_us: 0, ranking_us: 0 },
+        }
     }
     let cap = if max_distance > 2 { 2 } else { max_distance }
     let target_fields = if fields.is_empty() {
@@ -1387,12 +1424,13 @@ pub fn MappedSegment.search_fuzzy_with_hidden(
     let restrict_fields = !fields.is_empty() && !fields_cover_all_schema(fields.view_of(), seg.schema_fields.view_of())
     let field_allowed = build_field_allowed(seg.schema_fields.view_of(), target_fields.view_of())
 
-    // Fast path for single-token fuzzy queries that match exactly one dictionary term
-    // (common for typo queries on high-frequency terms like "elecronics" -> "electronics").
+    // Fast path for single-token fuzzy queries that match dictionary terms directly
+    // (avoids per-document Damerau-Levenshtein when pigeonhole pruning is too broad or ineligible).
     if q_toks.len() == 1 && cap > 0 {
         let qt = q_toks[0]
         let p_cands = mmap_fuzzy_pigeonhole_candidates(seg, data, qt, cap)
         if p_cands.is_none() {
+            let td0 = std.perf.now_ns()
             let q_chars = utf8_char_count(qt)
             let q_blen = qt.len()
             let qt_ascii = is_ascii_str(qt)
@@ -1499,18 +1537,27 @@ pub fn MappedSegment.search_fuzzy_with_hidden(
                 }
                 bi += 1
             }
+            let dict_us = (std.perf.now_ns() - td0) / 1000
             if match_count == 0 {
-                return RankedSearchResult { ids: [], scores: [], total_candidates: 0, truncated: false }
+                return FuzzySearchOutput {
+                    result: RankedSearchResult { ids: [], scores: [], total_candidates: 0, truncated: false },
+                    diag: FuzzyDiagnostics { execution_path: "single_tok_dict_miss", query_token_count: 1, candidate_count: 0, verified_count: 0, dictionary_scan_us: dict_us, candidate_verification_us: 0, ranking_us: 0 },
+                }
             }
             if match_count == 1 {
+                let tv0 = std.perf.now_ns()
                 let raw_ids = mmap_decode_posting(data, single_span)
                 let active = difference_sorted(raw_ids, seg.tombstones)
                 if !extra_tombstones.is_empty() {
                     active = difference_sorted(active, extra_tombstones)
                 }
                 if active.is_empty() {
-                    return RankedSearchResult { ids: [], scores: [], total_candidates: 0, truncated: false }
+                    return FuzzySearchOutput {
+                        result: RankedSearchResult { ids: [], scores: [], total_candidates: 0, truncated: false },
+                        diag: FuzzyDiagnostics { execution_path: "single_term_empty", query_token_count: 1, candidate_count: 0, verified_count: 0, dictionary_scan_us: dict_us, candidate_verification_us: (std.perf.now_ns() - tv0) / 1000, ranking_us: 0 },
+                    }
                 }
+                let cand_cnt = active.len()
                 let capped_bonus = if single_bonus > 100 { 100 } else { single_bonus }
                 let score: u64 = (1000 / (1 + single_d)) + capped_bonus
                 if !restrict_fields {
@@ -1530,6 +1577,7 @@ pub fn MappedSegment.search_fuzzy_with_hidden(
                         }
                         oi += 1
                     }
+                    let tr0 = std.perf.now_ns()
                     if use_topk {
                         out_ids.sort_by { a, b => compare_external_ids(a, b) }
                     }
@@ -1538,11 +1586,16 @@ pub fn MappedSegment.search_fuzzy_with_hidden(
                         out_scores.push(score)
                         si += 1
                     }
-                    return RankedSearchResult {
-                        ids: out_ids,
-                        scores: out_scores,
-                        total_candidates: active.len(),
-                        truncated: false,
+                    let rank_us = (std.perf.now_ns() - tr0) / 1000
+                    let ver_us = if tr0 > tv0 { (tr0 - tv0) / 1000 } else { 0 }
+                    return FuzzySearchOutput {
+                        result: RankedSearchResult {
+                            ids: out_ids,
+                            scores: out_scores,
+                            total_candidates: active.len(),
+                            truncated: false,
+                        },
+                        diag: FuzzyDiagnostics { execution_path: "single_term_fast", query_token_count: 1, candidate_count: cand_cnt, verified_count: cand_cnt, dictionary_scan_us: dict_us, candidate_verification_us: ver_us, ranking_us: rank_us },
                     }
                 }
                 let (out_ids, total_matches) = mmap_fuzzy_filter_single_token(
@@ -1559,11 +1612,15 @@ pub fn MappedSegment.search_fuzzy_with_hidden(
                     out_scores.push(score)
                     si += 1
                 }
-                return RankedSearchResult {
-                    ids: out_ids,
-                    scores: out_scores,
-                    total_candidates: total_matches,
-                    truncated: false,
+                let ver_us = (std.perf.now_ns() - tv0) / 1000
+                return FuzzySearchOutput {
+                    result: RankedSearchResult {
+                        ids: out_ids,
+                        scores: out_scores,
+                        total_candidates: total_matches,
+                        truncated: false,
+                    },
+                    diag: FuzzyDiagnostics { execution_path: "single_term_field_seq", query_token_count: 1, candidate_count: cand_cnt, verified_count: total_matches, dictionary_scan_us: dict_us, candidate_verification_us: ver_us, ranking_us: 0 },
                 }
             }
             if restrict_fields {
@@ -1571,8 +1628,13 @@ pub fn MappedSegment.search_fuzzy_with_hidden(
                     multi_ids = difference_sorted(multi_ids, extra_tombstones)
                 }
                 if multi_ids.is_empty() {
-                    return RankedSearchResult { ids: [], scores: [], total_candidates: 0, truncated: false }
+                    return FuzzySearchOutput {
+                        result: RankedSearchResult { ids: [], scores: [], total_candidates: 0, truncated: false },
+                        diag: FuzzyDiagnostics { execution_path: "multi_term_dict_field_seq_empty", query_token_count: 1, candidate_count: 0, verified_count: 0, dictionary_scan_us: dict_us, candidate_verification_us: 0, ranking_us: 0 },
+                    }
                 }
+                let tv0 = std.perf.now_ns()
+                let cand_cnt = multi_ids.len()
                 matched_terms.sort_by { a, b =>
                     if a.dist < b.dist {
                         Ordering.Less
@@ -1594,11 +1656,15 @@ pub fn MappedSegment.search_fuzzy_with_hidden(
                     matched_terms.view_of(),
                     limit,
                 )
-                return RankedSearchResult {
-                    ids: out_ids,
-                    scores: out_scores,
-                    total_candidates: total_matches,
-                    truncated: false,
+                let ver_us = (std.perf.now_ns() - tv0) / 1000
+                return FuzzySearchOutput {
+                    result: RankedSearchResult {
+                        ids: out_ids,
+                        scores: out_scores,
+                        total_candidates: total_matches,
+                        truncated: false,
+                    },
+                    diag: FuzzyDiagnostics { execution_path: "multi_term_dict_field_seq", query_token_count: 1, candidate_count: cand_cnt, verified_count: total_matches, dictionary_scan_us: dict_us, candidate_verification_us: ver_us, ranking_us: 0 },
                 }
             }
             if !extra_tombstones.is_empty() {
@@ -1606,8 +1672,13 @@ pub fn MappedSegment.search_fuzzy_with_hidden(
                 multi_ids = difference_sorted(multi_ids, extra_tombstones)
             }
             if multi_ids.is_empty() {
-                return RankedSearchResult { ids: [], scores: [], total_candidates: 0, truncated: false }
+                return FuzzySearchOutput {
+                    result: RankedSearchResult { ids: [], scores: [], total_candidates: 0, truncated: false },
+                    diag: FuzzyDiagnostics { execution_path: "multi_term_dict_empty", query_token_count: 1, candidate_count: 0, verified_count: 0, dictionary_scan_us: dict_us, candidate_verification_us: 0, ranking_us: 0 },
+                }
             }
+            let tr0 = std.perf.now_ns()
+            let cand_cnt = multi_ids.len()
             let scored_m: Vec<ScoredDoc> = Vec.with_capacity(multi_ids.len())
             let smi: u64 = 0
             while smi < multi_ids.len() {
@@ -1642,15 +1713,21 @@ pub fn MappedSegment.search_fuzzy_with_hidden(
                 }
                 oi += 1
             }
-            return RankedSearchResult {
-                ids: out_ids,
-                scores: out_scores,
-                total_candidates: total_matches,
-                truncated: false,
+            let rank_us = (std.perf.now_ns() - tr0) / 1000
+            return FuzzySearchOutput {
+                result: RankedSearchResult {
+                    ids: out_ids,
+                    scores: out_scores,
+                    total_candidates: total_matches,
+                    truncated: false,
+                },
+                diag: FuzzyDiagnostics { execution_path: "multi_term_dict_unrestricted", query_token_count: 1, candidate_count: cand_cnt, verified_count: total_matches, dictionary_scan_us: dict_us, candidate_verification_us: 0, ranking_us: rank_us },
             }
         }
     }
 
+    let tg_dict0 = std.perf.now_ns()
+    let used_pigeonhole = false
     let acc_ids: Vec<u64> = []
     let acc_dist: Map<u64, u64> = Map.new()
     let acc_bonus: Map<u64, u64> = Map.new()
@@ -1674,6 +1751,7 @@ pub fn MappedSegment.search_fuzzy_with_hidden(
                 }
             }
         } else if mmap_fuzzy_pigeonhole_candidates(seg, data, qt, cap) is .Some(cand_docs) {
+            used_pigeonhole = true
             let ci: u64 = 0
             while ci < cand_docs.len() {
                 let doc_id = cand_docs[ci]
@@ -1751,7 +1829,12 @@ pub fn MappedSegment.search_fuzzy_with_hidden(
             }
         }
         if tok_ids.is_empty() {
-            return RankedSearchResult { ids: [], scores: [], total_candidates: 0, truncated: false }
+            let g_dict_us = (std.perf.now_ns() - tg_dict0) / 1000
+            let g_path = if cap == 0 { "general_exact_miss" } else if used_pigeonhole { "general_pigeonhole_miss" } else { "general_dict_miss" }
+            return FuzzySearchOutput {
+                result: RankedSearchResult { ids: [], scores: [], total_candidates: 0, truncated: false },
+                diag: FuzzyDiagnostics { execution_path: g_path, query_token_count: q_tok_count, candidate_count: 0, verified_count: 0, dictionary_scan_us: g_dict_us, candidate_verification_us: 0, ranking_us: 0 },
+            }
         }
         tok_ids.sort()
         if qi == 0 {
@@ -1766,7 +1849,12 @@ pub fn MappedSegment.search_fuzzy_with_hidden(
         } else {
             acc_ids = intersect_sorted(acc_ids, tok_ids)
             if acc_ids.is_empty() {
-                return RankedSearchResult { ids: [], scores: [], total_candidates: 0, truncated: false }
+                let g_dict_us = (std.perf.now_ns() - tg_dict0) / 1000
+                let g_path = if cap == 0 { "general_exact_miss" } else if used_pigeonhole { "general_pigeonhole_miss" } else { "general_dict_miss" }
+                return FuzzySearchOutput {
+                    result: RankedSearchResult { ids: [], scores: [], total_candidates: 0, truncated: false },
+                    diag: FuzzyDiagnostics { execution_path: g_path, query_token_count: q_tok_count, candidate_count: 0, verified_count: 0, dictionary_scan_us: g_dict_us, candidate_verification_us: 0, ranking_us: 0 },
+                }
             }
             let k: u64 = 0
             while k < acc_ids.len() {
@@ -1786,10 +1874,25 @@ pub fn MappedSegment.search_fuzzy_with_hidden(
     if !extra_tombstones.is_empty() {
         acc_ids = difference_sorted(acc_ids, extra_tombstones)
         if acc_ids.is_empty() {
-            return RankedSearchResult { ids: [], scores: [], total_candidates: 0, truncated: false }
+            let g_dict_us = (std.perf.now_ns() - tg_dict0) / 1000
+            let g_path = if cap == 0 { "general_exact_empty" } else if used_pigeonhole { "general_pigeonhole_empty" } else { "general_dict_empty" }
+            return FuzzySearchOutput {
+                result: RankedSearchResult { ids: [], scores: [], total_candidates: 0, truncated: false },
+                diag: FuzzyDiagnostics { execution_path: g_path, query_token_count: q_tok_count, candidate_count: 0, verified_count: 0, dictionary_scan_us: g_dict_us, candidate_verification_us: 0, ranking_us: 0 },
+            }
         }
     }
 
+    let g_dict_us = (std.perf.now_ns() - tg_dict0) / 1000
+    let g_ver0 = std.perf.now_ns()
+    let g_cand_cnt = acc_ids.len()
+    let g_path = if cap == 0 {
+        if restrict_fields { "general_exact_field_verify" } else { "general_exact" }
+    } else if used_pigeonhole {
+        if restrict_fields { "general_pigeonhole_field_verify" } else { "general_pigeonhole" }
+    } else {
+        if restrict_fields { "general_dict_field_verify" } else { "general_dict_scan" }
+    }
     let field_allowed_all = build_field_allowed(seg.schema_fields.view_of(), target_fields.view_of())
     let scored: Vec<ScoredDoc> = []
     let si: u64 = 0
@@ -1805,7 +1908,10 @@ pub fn MappedSegment.search_fuzzy_with_hidden(
     let out_ids: Vec<str> = []
     let out_scores: Vec<u64> = []
     let total_matches: u64 = 0
+    let g_ver_us: u64 = 0
+    let g_rank_us: u64 = 0
     if !restrict_fields {
+        let g_r0 = std.perf.now_ns()
         scored.sort_by { a, b =>
             if a.score > b.score {
                 Ordering.Less
@@ -1828,6 +1934,7 @@ pub fn MappedSegment.search_fuzzy_with_hidden(
             }
             oi += 1
         }
+        g_rank_us = (std.perf.now_ns() - g_r0) / 1000
     } else {
         let verified: Vec<(str, u64)> = []
         let oi: u64 = 0
@@ -1840,6 +1947,8 @@ pub fn MappedSegment.search_fuzzy_with_hidden(
             }
             oi += 1
         }
+        let g_r0 = std.perf.now_ns()
+        g_ver_us = (g_r0 - g_ver0) / 1000
         verified.sort_by { a, b =>
             if a.1 > b.1 {
                 Ordering.Less
@@ -1856,13 +1965,17 @@ pub fn MappedSegment.search_fuzzy_with_hidden(
             out_scores.push(verified[vi].1)
             vi += 1
         }
+        g_rank_us = (std.perf.now_ns() - g_r0) / 1000
     }
 
-    RankedSearchResult {
-        ids: out_ids,
-        scores: out_scores,
-        total_candidates: total_matches,
-        truncated: false,
+    FuzzySearchOutput {
+        result: RankedSearchResult {
+            ids: out_ids,
+            scores: out_scores,
+            total_candidates: total_matches,
+            truncated: false,
+        },
+        diag: FuzzyDiagnostics { execution_path: g_path, query_token_count: q_tok_count, candidate_count: g_cand_cnt, verified_count: total_matches, dictionary_scan_us: g_dict_us, candidate_verification_us: g_ver_us, ranking_us: g_rank_us },
     }
 }
 

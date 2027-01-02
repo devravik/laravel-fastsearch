@@ -624,7 +624,7 @@ final readonly class SocketEngine implements EngineInterface
 
     /**
      * @param  array<int, string>  $fields
-     * @return array{ids: array<int, string>, scores: array<int, int>, total_candidates: int, truncated: bool}
+     * @return array{ids: array<int, string>, scores: array<int, int>, total_candidates: int, truncated: bool, diagnostics?: array<string, mixed>}
      */
     public function fuzzy(
         string $index,
@@ -668,12 +668,17 @@ final readonly class SocketEngine implements EngineInterface
             $scores[] = $score;
         }
 
-        return [
+        $result = [
             'ids' => $ids,
             'scores' => $scores,
             'total_candidates' => is_int($data['total_candidates'] ?? null) ? $data['total_candidates'] : count($ids),
             'truncated' => false,
         ];
+        if (is_array($data['diagnostics'] ?? null)) {
+            $result['diagnostics'] = $data['diagnostics'];
+        }
+
+        return $result;
     }
 
     /**

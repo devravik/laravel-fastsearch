@@ -643,6 +643,11 @@ final class MultiSegmentCorrectnessTest extends TestCase
             $res = $engine->fuzzy('fuzzy_d2_multi', 'iphoen', ['name'], 2, 50);
             $this->assertSame(40, $res['total_candidates']);
             $this->assertSame(40, count($res['ids']));
+            $this->assertArrayHasKey('diagnostics', $res);
+            $this->assertSame('multi_term_dict_field_seq', $res['diagnostics']['execution_path']);
+            $this->assertSame(['name'], $res['diagnostics']['requested_fields']);
+            $this->assertSame(2, $res['diagnostics']['max_distance']);
+            $this->assertSame(40, $res['diagnostics']['verified_count']);
             // First 20 must all be distance-1 ("iphone", divisible by 20)
             for ($k = 0; $k < 20; $k++) {
                 $this->assertSame(0, ((int) $res['ids'][$k]) % 20);

@@ -148,14 +148,16 @@ final class DirectSearchBuilder
             return $this;
         }
 
-        if ($op === '>' && is_int($val)) {
-            $this->filters[] = ['field' => $field, 'op' => 'range', 'min' => $val + 1, 'max' => null];
+        if ($op === '>' && (is_int($val) || is_float($val))) {
+            $min = is_int($val) ? $val + 1 : $val + 1e-9;
+            $this->filters[] = ['field' => $field, 'op' => 'range', 'min' => $min, 'max' => null];
 
             return $this;
         }
 
-        if ($op === '<' && is_int($val)) {
-            $this->filters[] = ['field' => $field, 'op' => 'range', 'min' => null, 'max' => $val - 1];
+        if ($op === '<' && (is_int($val) || is_float($val))) {
+            $max = is_int($val) ? $val - 1 : $val - 1e-9;
+            $this->filters[] = ['field' => $field, 'op' => 'range', 'min' => null, 'max' => $max];
 
             return $this;
         }
@@ -282,6 +284,39 @@ final class DirectSearchBuilder
         $offset = ($page - 1) * $perPage;
 
         return $this->execute($perPage, $offset, $page, true, 'none', 0);
+    }
+
+    /**
+     * @param  array<int, string>|null  $fields
+     */
+    public function fuzzy(?string $query = null, ?array $fields = null, int $maxDistance = 1, int $limit = 50): SearchResult
+    {
+        $q = $query ?? $this->query;
+        $f = $fields !== null ? array_values($fields) : $this->fields;
+        $res = $this->engine->fuzzy($this->index, $q, $f, $maxDistance, $limit);
+        $scores = $res['scores'];
+        $hits = [];
+        foreach ($res['ids'] as $i => $id) {
+            $hits[] = new SearchHit(
+                $id,
+                [],
+                $scores[$i] ?? null,
+            );
+        }
+
+        return new SearchResult(
+            $hits,
+            $res['total_candidates'],
+            $limit,
+            1,
+            0,
+            null,
+            [],
+            'exact',
+            true,
+            false,
+            $this->maxTotalHits,
+        );
     }
 
     private function execute(int $limit, int $offset, int $page, bool $paginate, string $countMode, int $countLimit): SearchResult

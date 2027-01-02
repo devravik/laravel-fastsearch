@@ -90,7 +90,8 @@ pub struct NativeSearchResult {
 
 pub enum SortKey {
     Null,
-    Num(i64),
+    Int(i64),
+    Float(f64),
     Str(str),
 }
 
@@ -764,19 +765,31 @@ priv fn mmap_paginate_sorted_ids(
         mmap_compute_facets(seg, data, matched_ids.view_of(), facet_fields)
     }
     let total = matched_ids.len()
-    if !sort_specs.is_empty() {
-        matched_ids.sort_by { a, b =>
-            let cmp = mmap_compare_sort_fields(seg, data, sort_specs, a, b)
-            if cmp != Ordering.Equal {
-                cmp
-            } else if a < b {
-                Ordering.Less
-            } else if a > b {
-                Ordering.Greater
-            } else {
-                Ordering.Equal
+    let selected_ids: Vec<u64> = if !sort_specs.is_empty() && offset + limit > 0 && offset + limit < 256 && total > (offset + limit) * 4 {
+        let top_idx = mmap_select_top_k_sorted_indices(seg, data, sort_specs, matched_ids.view_of(), offset + limit)
+        let s_ids: Vec<u64> = Vec.with_capacity(top_idx.len())
+        let ti: u64 = 0
+        while ti < top_idx.len() {
+            s_ids.push(matched_ids[top_idx[ti]])
+            ti += 1
+        }
+        s_ids
+    } else {
+        if !sort_specs.is_empty() {
+            matched_ids.sort_by { a, b =>
+                let cmp = mmap_compare_sort_fields(seg, data, sort_specs, a, b)
+                if cmp != Ordering.Equal {
+                    cmp
+                } else if a < b {
+                    Ordering.Less
+                } else if a > b {
+                    Ordering.Greater
+                } else {
+                    Ordering.Equal
+                }
             }
         }
+        matched_ids
     }
     let out_ids: Vec<str> = []
     let out_stored: Vec<str> = []
@@ -790,7 +803,7 @@ priv fn mmap_paginate_sorted_ids(
     }
     let idx = offset
     while idx < end {
-        let doc_id = matched_ids[idx]
+        let doc_id = selected_ids[idx]
         if mmap_find_doc_offset(seg, data, doc_id) is .Some(doc_off) {
             if mmap_doc_ext_id_if_active(data, doc_off) is .Some(ext_id) {
                 out_ids.push(move ext_id)
@@ -1241,16 +1254,10 @@ pub fn MappedSegment.search_fuzzy(
         if mmap_find_doc_offset(seg, data, sd.internal_id) is .Some(offset) {
             if mmap_doc_ext_id_if_has_field(seg, data, offset, target_fields) is .Some(ext_id) {
                 total_matches += 1
-                if total_matches > limit {
-                    return RankedSearchResult {
-                        ids: [],
-                        scores: [],
-                        total_candidates: total_matches,
-                        truncated: true,
-                    }
+                if out_ids.len() < limit {
+                    out_ids.push(move ext_id)
+                    out_scores.push(sd.score)
                 }
-                out_ids.push(move ext_id)
-                out_scores.push(sd.score)
             }
         }
         oi += 1
@@ -2785,15 +2792,30 @@ pub fn MappedSegment.export_live_docs(
     seg: MappedSegment,
     skip_external: view Map<str, bool>,
 ) -> Vec<ExportedDoc> fails { StorageError } {
+    seg.export_live_docs_range(skip_external, 1, std.u64.MAX)?
+}
+
+pub fn MappedSegment.export_live_docs_range(
+    seg: MappedSegment,
+    skip_external: view Map<str, bool>,
+    min_internal_id: u64,
+    max_internal_id: u64,
+) -> Vec<ExportedDoc> fails { StorageError } {
+    if seg.doc_count == 0 || min_internal_id > max_internal_id {
+        return []
+    }
     let data = seg.map.view_of()
     let tomb_map: Map<u64, bool> = Map.new()
     let ti: u64 = 0
     while ti < seg.tombstones.len() {
-        tomb_map.insert(seg.tombstones[ti], true)
+        let tid = seg.tombstones[ti]
+        if tid >= min_internal_id && tid <= max_internal_id {
+            tomb_map.insert(tid, true)
+        }
         ti += 1
     }
 
-    // Pre-index bitmap filter values by internal_id
+    // Pre-index bitmap filter values by internal_id (bounded to [min_internal_id..max_internal_id])
     let doc_filters: Map<u64, Map<str, FilterVal>> = Map.new()
     let bkeys = seg.filter_bitmaps.keys_view()
     let bi: u64 = 0
@@ -2806,8 +2828,18 @@ pub fn MappedSegment.export_live_docs(
                 let vstr = vkeys[vi]
                 if fbm.values.get_view_str(vstr) is .Some(span) {
                     let ids = mmap_decode_posting(data, span)
-                    let ii: u64 = 0
-                    while ii < ids.len() {
+                    let lo: u64 = 0
+                    let hi = ids.len()
+                    while lo < hi {
+                        let mid = lo + (hi - lo) / 2
+                        if ids[mid] < min_internal_id {
+                            lo = mid + 1
+                        } else {
+                            hi = mid
+                        }
+                    }
+                    let ii = lo
+                    while ii < ids.len() && ids[ii] <= max_internal_id {
                         let did = ids[ii]
                         let fv = filter_val_from_str(fbm.ftype, vstr)
                         if doc_filters.remove(did) is .Some(m) {
@@ -2827,7 +2859,7 @@ pub fn MappedSegment.export_live_docs(
         bi += 1
     }
 
-    // Pre-index numeric filter values by internal_id
+    // Pre-index numeric filter values by internal_id (bounded to [min_internal_id..max_internal_id])
     let nkeys = seg.filter_numeric.keys_view()
     let ni: u64 = 0
     while ni < nkeys.len() {
@@ -2836,14 +2868,16 @@ pub fn MappedSegment.export_live_docs(
             let ei: u64 = 0
             while ei < nf.entry_count {
                 let (v_i64, did) = mmap_read_numeric_entry(data, nf.data_offset, ei)
-                let fv = filter_val_from_order_i64(nf.ftype, v_i64)
-                if doc_filters.remove(did) is .Some(m) {
-                    m.insert(fname.clone(), move fv)
-                    doc_filters.insert(did, move m)
-                } else {
-                    let m: Map<str, FilterVal> = Map.new()
-                    m.insert(fname.clone(), move fv)
-                    doc_filters.insert(did, move m)
+                if did >= min_internal_id && did <= max_internal_id {
+                    let fv = filter_val_from_order_i64(nf.ftype, v_i64)
+                    if doc_filters.remove(did) is .Some(m) {
+                        m.insert(fname.clone(), move fv)
+                        doc_filters.insert(did, move m)
+                    } else {
+                        let m: Map<str, FilterVal> = Map.new()
+                        m.insert(fname.clone(), move fv)
+                        doc_filters.insert(did, move m)
+                    }
                 }
                 ei += 1
             }
@@ -2851,13 +2885,31 @@ pub fn MappedSegment.export_live_docs(
         ni += 1
     }
 
-    // Scan documents sequentially
+    // Seek to starting doc block for min_internal_id
+    let start_off = seg.docs_start
+    let blocks = seg.doc_blocks.view_of()
+    if !blocks.is_empty() && min_internal_id > blocks[0].first_id {
+        let blo: u64 = 0
+        let bhi = blocks.len()
+        while blo + 1 < bhi {
+            let bmid = blo + (bhi - blo) / 2
+            if blocks[bmid].first_id <= min_internal_id {
+                blo = bmid
+            } else {
+                bhi = bmid
+            }
+        }
+        start_off = blocks[blo].offset
+    }
+
     let out: Vec<ExportedDoc> = []
-    let r = std.bytes.Reader.new(data[seg.docs_start..seg.docs_end])
+    let r = std.bytes.Reader.new(data[start_off..seg.docs_end])
     let skeys = seg.sort_columns.keys_view()
-    let di: u64 = 0
-    while di < seg.doc_count {
+    while r.remaining() > 0 {
         let internal_id = r.u64_le() ?? fail StorageError.Malformed
+        if internal_id > max_internal_id {
+            break
+        }
         let ext_len = (r.u16_le() ?? fail StorageError.Malformed).to_u64()
         let ext_raw = r.take(ext_len) ?? fail StorageError.Malformed
         let ext_id = std.text.from_utf8_slice(ext_raw) catch {
@@ -2871,13 +2923,16 @@ pub fn MappedSegment.export_live_docs(
             let fidx = (r.u16_le() ?? fail StorageError.Malformed).to_u64()
             let vlen = (r.u32_le() ?? fail StorageError.Malformed).to_u64()
             let vraw = r.take(vlen) ?? fail StorageError.Malformed
-            if fidx < seg.schema_fields.len() {
+            if internal_id >= min_internal_id && fidx < seg.schema_fields.len() {
                 let fval = std.text.from_utf8_slice(vraw) catch {
                     std.Malformed { .. } => { fail StorageError.Malformed }
                 }
                 fields.insert(seg.schema_fields[fidx].clone(), move fval)
             }
             fi += 1
+        }
+        if internal_id < min_internal_id {
+            continue
         }
 
         let is_deleted = del_byte == 1 || tomb_map.contains(internal_id) || skip_external.contains(ext_id)
@@ -2929,7 +2984,6 @@ pub fn MappedSegment.export_live_docs(
                 stored_json: stored,
             })
         }
-        di += 1
     }
     out
 }
@@ -3263,7 +3317,11 @@ pub fn mmap_extract_sort_keys(
                         let pres = r.u8() ?? 0
                         if pres != 0 {
                             let v = (r.u64_le() ?? 0).cast_signed()
-                            key = SortKey.Num(v)
+                            if col.ftype == FilterFieldType.Float {
+                                key = SortKey.Float(decode_f64_order_key(v))
+                            } else {
+                                key = SortKey.Int(v)
+                            }
                         }
                     }
                 }
@@ -3285,8 +3343,19 @@ pub fn compare_sort_keys(specs: [SortSpec], ka: [SortKey], kb: [SortKey]) -> Ord
             (.Null, .Null) => Ordering.Equal,
             (.Null, _) => Ordering.Greater,
             (_, .Null) => Ordering.Less,
-            (.Num(va), .Num(vb)) => {
+            (.Int(va), .Int(vb)) => {
                 if va < vb { Ordering.Less } else if va > vb { Ordering.Greater } else { Ordering.Equal }
+            }
+            (.Float(fa), .Float(fb)) => {
+                if fa < fb { Ordering.Less } else if fa > fb { Ordering.Greater } else { Ordering.Equal }
+            }
+            (.Int(va), .Float(fb)) => {
+                let fa = va.to_f64()
+                if fa < fb { Ordering.Less } else if fa > fb { Ordering.Greater } else { Ordering.Equal }
+            }
+            (.Float(fa), .Int(vb)) => {
+                let fb = vb.to_f64()
+                if fa < fb { Ordering.Less } else if fa > fb { Ordering.Greater } else { Ordering.Equal }
             }
             (.Str(sa), .Str(sb)) => std.text.cmp(sa, sb),
             _ => Ordering.Equal,
@@ -3379,6 +3448,56 @@ priv fn mmap_scan_short_contains(
         bi += 1
     }
     (out, false, false)
+}
+
+priv fn mmap_select_top_k_sorted_indices(
+    seg: MappedSegment,
+    data: [u8],
+    specs: [SortSpec],
+    ids: [u64],
+    k: u64,
+) -> Vec<u64> {
+    let top: Vec<u64> = Vec.with_capacity(k + 1)
+    let i: u64 = 0
+    while i < ids.len() {
+        let cand_id = ids[i]
+        if top.len() == k {
+            let worst_id = ids[top[k - 1]]
+            let wcmp = mmap_compare_sort_fields(seg, data, specs, cand_id, worst_id)
+            if wcmp == Ordering.Greater || (wcmp == Ordering.Equal && cand_id >= worst_id) {
+                i += 1
+                continue
+            }
+        }
+        // Binary search insertion position in top
+        let lo: u64 = 0
+        let hi = top.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let mid_id = ids[top[mid]]
+            let cmp = mmap_compare_sort_fields(seg, data, specs, cand_id, mid_id)
+            let is_less = cmp == Ordering.Less || (cmp == Ordering.Equal && cand_id < mid_id)
+            if is_less {
+                hi = mid
+            } else {
+                lo = mid + 1
+            }
+        }
+        top.push(i)
+        let j = top.len() - 1
+        while j > lo {
+            top[j] = top[j - 1]
+            j -= 1
+        }
+        top[lo] = i
+        if top.len() > k {
+            let _ = top.pop() catch {
+                std.NotFound => 0
+            }
+        }
+        i += 1
+    }
+    top
 }
 
 pub fn MappedSegment.search_segment_eval(
@@ -3566,38 +3685,42 @@ pub fn MappedSegment.search_segment_eval(
     }
 
     let win_indices: Vec<u64> = []
-    let wi: u64 = 0
-    while wi < total_visible {
-        win_indices.push(wi)
-        wi += 1
-    }
-    if !sort_specs.is_empty() {
-        win_indices.sort_by { ia, ib =>
-            let cmp = mmap_compare_sort_fields(seg, data, sort_specs, visible_ids[ia], visible_ids[ib])
-            if cmp != Ordering.Equal {
-                cmp
-            } else if visible_ids[ia] < visible_ids[ib] {
-                Ordering.Less
-            } else if visible_ids[ia] > visible_ids[ib] {
-                Ordering.Greater
-            } else {
-                Ordering.Equal
-            }
+    if !sort_specs.is_empty() && top_k > 0 && top_k < 256 && total_visible > top_k * 4 {
+        win_indices = mmap_select_top_k_sorted_indices(seg, data, sort_specs, visible_ids.view_of(), top_k)
+    } else {
+        let wi: u64 = 0
+        while wi < total_visible {
+            win_indices.push(wi)
+            wi += 1
         }
-    } else if need_score && !visible_scores.is_empty() {
-        win_indices.sort_by { ia, ib =>
-            let sa = visible_scores[ia]
-            let sb = visible_scores[ib]
-            if sa > sb {
-                Ordering.Less
-            } else if sa < sb {
-                Ordering.Greater
-            } else if visible_ids[ia] < visible_ids[ib] {
-                Ordering.Less
-            } else if visible_ids[ia] > visible_ids[ib] {
-                Ordering.Greater
-            } else {
-                Ordering.Equal
+        if !sort_specs.is_empty() {
+            win_indices.sort_by { ia, ib =>
+                let cmp = mmap_compare_sort_fields(seg, data, sort_specs, visible_ids[ia], visible_ids[ib])
+                if cmp != Ordering.Equal {
+                    cmp
+                } else if visible_ids[ia] < visible_ids[ib] {
+                    Ordering.Less
+                } else if visible_ids[ia] > visible_ids[ib] {
+                    Ordering.Greater
+                } else {
+                    Ordering.Equal
+                }
+            }
+        } else if need_score && !visible_scores.is_empty() {
+            win_indices.sort_by { ia, ib =>
+                let sa = visible_scores[ia]
+                let sb = visible_scores[ib]
+                if sa > sb {
+                    Ordering.Less
+                } else if sa < sb {
+                    Ordering.Greater
+                } else if visible_ids[ia] < visible_ids[ib] {
+                    Ordering.Less
+                } else if visible_ids[ia] > visible_ids[ib] {
+                    Ordering.Greater
+                } else {
+                    Ordering.Equal
+                }
             }
         }
     }

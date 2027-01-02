@@ -102,6 +102,10 @@ final class EngineLifecycle
                 'binary_installed' => $this->isBinaryInstalled(),
                 'protocol_version' => $ping['protocol_version'] ?? null,
                 'engine_version' => $ping['engine_version'] ?? null,
+                'package_release' => $ping['package_release'] ?? null,
+                'git_sha' => $ping['git_sha'] ?? null,
+                'blood_version' => $ping['blood_version'] ?? null,
+                'segment_format_version' => $ping['segment_format_version'] ?? null,
                 'pid' => $this->readPid(),
             ];
         } catch (FastSearchException $e) {

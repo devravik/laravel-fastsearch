@@ -235,6 +235,41 @@ final class MultiSegmentCorrectnessTest extends TestCase
         $this->assertFalse($fuzzy['truncated']);
     }
 
+    public function test_ping_build_metadata_stats_telemetry_and_fuzzy_hidden_exclusion(): void
+    {
+        $engine = new SocketEngine(new SocketConnection($this->socketPath, 5000));
+
+        $ping = $engine->ping();
+        $this->assertSame('0.0.28', $ping['blood_version']);
+        $this->assertSame(2, $ping['segment_format_version']);
+        $this->assertIsString($ping['package_release']);
+        $this->assertIsString($ping['git_sha']);
+
+        // Segment 0: id 1 (best fuzzy match) and id 2 (second match)
+        $engine->indexBatch('fuzzy_hidden', [
+            ['id' => 1, 'fields' => ['title' => 'iphone']],
+            ['id' => 2, 'fields' => ['title' => 'iphona']],
+        ]);
+        $engine->commit('fuzzy_hidden');
+
+        // Segment 1: supersede id 1 so it no longer matches "iphone"
+        $engine->indexBatch('fuzzy_hidden', [
+            ['id' => 1, 'fields' => ['title' => 'completely unrelated']],
+        ]);
+        $engine->commit('fuzzy_hidden');
+
+        // Requesting limit=1 must exclude hidden id 1 BEFORE capping and return id 2!
+        $fuzzy = $engine->fuzzy('fuzzy_hidden', 'iphone', ['title'], 1, 1);
+        $this->assertSame(['2'], $fuzzy['ids']);
+        $this->assertFalse($fuzzy['truncated']);
+
+        $stats = $engine->stats('fuzzy_hidden');
+        $this->assertArrayHasKey('mapped_segment_bytes', $stats);
+        $this->assertArrayHasKey('visibility_hidden_ids', $stats);
+        $this->assertSame(1, $stats['visibility_hidden_ids']);
+        $this->assertGreaterThan(0, $stats['mapped_segment_bytes']);
+    }
+
     private function startDaemon(string $binary): void
     {
         $cmd = escapeshellarg($binary).' --socket '.escapeshellarg($this->socketPath).' --index-path '.escapeshellarg($this->indexPath);

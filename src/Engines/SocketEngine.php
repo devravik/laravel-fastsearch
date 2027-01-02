@@ -59,13 +59,18 @@ final readonly class SocketEngine implements EngineInterface
     public function ping(): array
     {
         $response = $this->request('ping', null, []);
+        $data = is_array($response['data'] ?? null) ? $response['data'] : [];
 
         return [
             'status' => $response['status'] ?? 'ok',
             'code' => $response['code'] ?? 'OK',
             'protocol_version' => $response['protocol_version'] ?? null,
             'engine_version' => $response['engine_version'] ?? null,
-            'data' => is_array($response['data'] ?? null) ? $response['data'] : [],
+            'package_release' => $data['package_release'] ?? null,
+            'git_sha' => $data['git_sha'] ?? null,
+            'blood_version' => $data['blood_version'] ?? null,
+            'segment_format_version' => $data['segment_format_version'] ?? null,
+            'data' => $data,
         ];
     }
 

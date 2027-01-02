@@ -994,7 +994,7 @@ priv fn run_tiered_background_compaction(
         }
     }
 
-    let new_seg_name = "${name}.compact-${comp_seq}.fss"
+    let new_seg_name = "${name}.compact-g${m.generation}-${comp_seq}.fss"
     let new_seg_path = std.path.join(index_path, new_seg_name)
     let st_opt: Option<StreamingStats> = try {
         Option.Some(sb.finalize(new_seg_path)?)
@@ -1012,8 +1012,12 @@ priv fn run_tiered_background_compaction(
     }
     let st = match st_opt {
         .Some(v) => v,
-        .None => { return false }
+        .None => {
+            let _ = std.mem.trim_heap()
+            return false
+        }
     }
+    let _ = std.mem.trim_heap()
 
     let b = std.bytes.Bytes.new()
     b.push_str("{\"op\":\"publish_compacted\",\"index\":")
@@ -1497,7 +1501,21 @@ priv fn dispatch_read_request(
         std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Invalid JSON request.") }
     }
     if op == "ping" {
-        return json_ok_raw(b"{\"pong\":true}")
+        let d = std.bytes.Bytes.new()
+        d.push_str("{\"pong\":true,\"engine_version\":")
+        std.json.push_str(mut d, ENGINE_VERSION)
+        d.push_str(",\"package_release\":")
+        std.json.push_str(mut d, PACKAGE_RELEASE)
+        d.push_str(",\"git_sha\":")
+        std.json.push_str(mut d, GIT_SHA)
+        d.push_str(",\"blood_version\":")
+        std.json.push_str(mut d, BLOOD_TOOLCHAIN_VERSION)
+        d.push_str(",\"protocol_version\":")
+        d.push_u64(PROTOCOL_VERSION.to_u64())
+        d.push_str(",\"segment_format_version\":")
+        d.push_u64(SEGMENT_FORMAT_VERSION_V2.to_u64())
+        d.push_byte('}')
+        return json_ok_raw(d.view_of())
     }
     let index_opt = root.opt_str("index") catch {
         std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Invalid index field.") }
@@ -1546,12 +1564,16 @@ priv fn dispatch_read_request(
                 let tombstones: u64 = del_ids.len()
                 let term_count: u64 = 0
                 let trigram_count: u64 = 0
+                let mapped_bytes: u64 = 0
+                let hidden_total: u64 = 0
                 let seg_count = segs.len()
                 let si_idx: u64 = 0
                 while si_idx < seg_count {
-                    let st = std.sync.Shared.with_mutex(segs[si_idx], |mut seg| seg.stats())
+                    let (st, mbytes) = std.sync.Shared.with_mutex(segs[si_idx], |mut seg| (seg.stats(), seg.mapped_bytes()))
                     total_docs += st.total_docs
+                    mapped_bytes += mbytes
                     let hid_cnt = if si_idx < hidden_docs.len() { hidden_docs[si_idx].len() } else { 0 }
+                    hidden_total += hid_cnt
                     let seg_active = if st.active_docs > hid_cnt { st.active_docs - hid_cnt } else { 0 }
                     active_docs += seg_active
                     tombstones += st.tombstones
@@ -1576,6 +1598,10 @@ priv fn dispatch_read_request(
                 d.push_u64(trigram_count)
                 d.push_str(",\"segment_count\":")
                 d.push_u64(seg_count)
+                d.push_str(",\"mapped_segment_bytes\":")
+                d.push_u64(mapped_bytes)
+                d.push_str(",\"visibility_hidden_ids\":")
+                d.push_u64(hidden_total)
                 d.push_str(",\"generation\":")
                 d.push_u64(gen)
                 d.push_byte('}')
@@ -2781,31 +2807,48 @@ priv fn handle_delete_batch_snapshot(
         return json_error("INTERNAL_ERROR", "Failed to persist deletion manifest.")
     }
 
-    // Re-publish updated snapshot bundle with new deleted_ids
-    let segs = Vec.new_linear<std.sync.Shared<std.sync.Mutex<MappedSegment>>>()
-    let si: u64 = 0
-    while si < seg_names_copy.len() {
-        let spath = std.path.join(state.index_path, seg_names_copy[si])
-        let seg_opt: Option<MappedSegment> = try {
-            Option.Some(MappedSegment.open_path(name, spath, new_gen)?)
-        } catch {
-            StorageError.Truncated => Option.None
-            StorageError.BadMagic => Option.None
-            StorageError.UnsupportedVersion => Option.None
-            StorageError.LengthMismatch => Option.None
-            StorageError.ChecksumMismatch => Option.None
-            StorageError.Malformed => Option.None
-            StorageError.LimitExceeded => Option.None
-            std.os.Errno { .. } => Option.None
-        }
-        match seg_opt {
-            .Some(s) => { segs.push_linear(std.sync.Shared.new_mutex(move s)) }
-            .None => {
-                release_snapshot_list(move segs)
-                return json_error("INTERNAL_ERROR", "Failed to open segment after deletion.")
+    // Reuse already-open snapshot segment handles (avoids full-file CRC32C re-open on every delete)
+    let reused_opt: Option<Vec<std.sync.Shared<std.sync.Mutex<MappedSegment>>>> = std.sync.Shared.with_mutex(reg_lock, |mut reg| {
+        if find_snapshot_pos(reg.snapshots.view_of(), name) is .Some(pos) {
+            if reg.snapshots[pos].segs.len() == seg_names_copy.len() {
+                Option.Some(share_snapshot_list(reg.snapshots[pos].segs.view_of()))
+            } else {
+                Option.None
             }
+        } else {
+            Option.None
         }
-        si += 1
+    })
+    let segs = match reused_opt {
+        .Some(existing) => existing,
+        .None => {
+            let opened = Vec.new_linear<std.sync.Shared<std.sync.Mutex<MappedSegment>>>()
+            let si: u64 = 0
+            while si < seg_names_copy.len() {
+                let spath = std.path.join(state.index_path, seg_names_copy[si])
+                let seg_opt: Option<MappedSegment> = try {
+                    Option.Some(MappedSegment.open_path(name, spath, new_gen)?)
+                } catch {
+                    StorageError.Truncated => Option.None
+                    StorageError.BadMagic => Option.None
+                    StorageError.UnsupportedVersion => Option.None
+                    StorageError.LengthMismatch => Option.None
+                    StorageError.ChecksumMismatch => Option.None
+                    StorageError.Malformed => Option.None
+                    StorageError.LimitExceeded => Option.None
+                    std.os.Errno { .. } => Option.None
+                }
+                match seg_opt {
+                    .Some(s) => { opened.push_linear(std.sync.Shared.new_mutex(move s)) }
+                    .None => {
+                        release_snapshot_list(move opened)
+                        return json_error("INTERNAL_ERROR", "Failed to open segment after deletion.")
+                    }
+                }
+                si += 1
+            }
+            opened
+        }
     }
     publish_snapshot_bundle(reg_lock, name, move segs, del_copy, new_gen)
 
@@ -3354,6 +3397,7 @@ priv fn handle_commit_op(
         let del_count_pub = del_copy.len()
         bundle_segs.push_linear(std.sync.Shared.new_mutex(move new_seg))
         publish_snapshot_bundle(reg_lock, name, move bundle_segs, del_copy, gen)
+        let _ = std.mem.trim_heap()
 
         if seg_count_pub >= COMPACTION_SOFT_SEGMENTS || (total_docs_sum > 0 && del_count_pub * 100 >= total_docs_sum * COMPACTION_TOMBSTONE_PCT) {
             enqueue_background_compaction(compact_ch, pending_compacts, name)
@@ -3735,6 +3779,7 @@ priv fn handle_publish_compacted_op(
         remove_file_quiet(std.path.join(state.index_path, old_segments_to_delete[ri]))
         ri += 1
     }
+    let _ = std.mem.trim_heap()
     clear_pending_compact(pending_compacts, name)
     if final_seg_count >= COMPACTION_SOFT_SEGMENTS {
         enqueue_background_compaction(compact_ch, pending_compacts, name)
@@ -3914,6 +3959,7 @@ priv fn handle_compact_op(
 ) -> std.bytes.Bytes needs { std.sys.Fs, std.os.Libc } {
     if !state.indexes.contains(name) {
         if compact_manifest_v2(mut state, reg_lock, name) is .Some((active_docs, gen)) {
+            let _ = std.mem.trim_heap()
             let d = std.bytes.Bytes.new()
             d.push_str("{\"compacted\":true,\"active_docs\":")
             d.push_u64(active_docs)
@@ -4355,6 +4401,9 @@ priv fn handle_search_snapshot(
         return json_error("DEADLINE_EXCEEDED", "Search exceeded execution deadline.")
     }
     let elapsed_us = (std.perf.now_ns() - t0) / 1000
+    if result.total_candidates >= 50000 || elapsed_us >= 25000 {
+        let _ = std.mem.trim_heap()
+    }
 
     let d = std.bytes.Bytes.new()
     d.push_str("{\"ids\":[")
@@ -4559,21 +4608,14 @@ priv fn handle_fuzzy_snapshot(
         let rev = segs.len()
         while rev > 0 {
             rev -= 1
-            let sr = std.sync.Shared.with_mutex(segs[rev], |mut seg| seg.search_fuzzy(query.clone(), fields.clone(), max_distance, capped_limit))
             let seg_hidden = if rev < hidden_docs.len() { hidden_docs[rev].view_of() } else { [] }
+            let sr = std.sync.Shared.with_mutex(segs[rev], |mut seg| seg.search_fuzzy_with_hidden(query.clone(), fields.clone(), max_distance, capped_limit, seg_hidden))
             let ri: u64 = 0
             while ri < sr.ids.len() {
                 let doc_id = sr.ids[ri]
-                let is_hid = if seg_hidden.is_empty() {
-                    false
-                } else {
-                    std.sync.Shared.with_mutex(segs[rev], |mut seg| seg.is_ext_id_hidden(doc_id, seg_hidden))
-                }
-                if !is_hid {
-                    let sc = if ri < sr.scores.len() { sr.scores[ri] } else { 0 }
-                    merged_fuzzy.push((doc_id.clone(), sc, rev))
-                    total_fuzzy += 1
-                }
+                let sc = if ri < sr.scores.len() { sr.scores[ri] } else { 0 }
+                merged_fuzzy.push((doc_id.clone(), sc, rev))
+                total_fuzzy += 1
                 ri += 1
             }
         }

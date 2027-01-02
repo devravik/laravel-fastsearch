@@ -235,6 +235,10 @@ pub fn MappedSegment.open_path(name: str, path: str, generation: u64) -> MappedS
     }
 }
 
+pub fn MappedSegment.mapped_bytes(seg: MappedSegment) -> u64 {
+    seg.map.view_of().len()
+}
+
 pub fn MappedSegment.stats(seg: MappedSegment) -> IndexStats {
     let tomb = seg.tombstones.len()
     let total = seg.doc_count
@@ -1105,6 +1109,17 @@ pub fn MappedSegment.search_fuzzy(
     max_distance: u64,
     limit: u64,
 ) -> RankedSearchResult {
+    seg.search_fuzzy_with_hidden(query, fields, max_distance, limit, [])
+}
+
+pub fn MappedSegment.search_fuzzy_with_hidden(
+    seg: MappedSegment,
+    query: str,
+    fields: Vec<str>,
+    max_distance: u64,
+    limit: u64,
+    extra_tombstones: [u64],
+) -> RankedSearchResult {
     let norm = normalize_text(query)
     let q_toks = tokenize_words(norm)
     if q_toks.is_empty() || limit == 0 {
@@ -1214,6 +1229,13 @@ pub fn MappedSegment.search_fuzzy(
             }
         }
         qi += 1
+    }
+
+    if !extra_tombstones.is_empty() {
+        acc_ids = difference_sorted(acc_ids, extra_tombstones)
+        if acc_ids.is_empty() {
+            return RankedSearchResult { ids: [], scores: [], total_candidates: 0, truncated: false }
+        }
     }
 
     let target_fields = if fields.is_empty() {

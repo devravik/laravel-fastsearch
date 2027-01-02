@@ -62,3 +62,13 @@ Product::query()->fastSearch('pro apple', ['name'], 'tokens')->get();
 
 - `$engine->suggest('products', 'ip', 10)` — prefix autocomplete ordered by active doc count then term
 - `$engine->fuzzy('products', 'iphoen', ['name'], 1, 50)` — Damerau-Levenshtein search (max distance capped at `2`)
+
+## Datetime & Timezone Normalization
+
+FastSearch stores all `datetime` filter and sort values internally as signed 64-bit Unix epoch seconds (UTC instants):
+
+- **`DateTimeInterface` / Carbon instances**: converted via `->getTimestamp()`, preserving the exact instant regardless of `app.timezone`.
+- **ISO-8601 strings with explicit offsets** (e.g. `2026-12-03T00:00:00+05:30` or `2026-12-02T18:30:00Z`): parsed with their explicit offset and normalized to the corresponding UTC Unix timestamp.
+- **Naive datetime strings** (e.g. `2026-12-03` or `2026-12-03 00:00:00` without an offset): interpreted using PHP's configured timezone (`config('app.timezone')` / `date_default_timezone_get()`) consistently across both indexing (`ScoutModelMapper`, `DocumentMapper`) and querying (`DirectSearchBuilder`, `FilterPushdown`).
+
+> **Database consistency requirement:** Ensure your Laravel `app.timezone` and your MySQL/MariaDB session/column timezone (`TIMESTAMP` vs `DATETIME`) use matching timezone semantics so SQL `UNIX_TIMESTAMP()` and date-boundary queries match FastSearch's stored Unix instants.

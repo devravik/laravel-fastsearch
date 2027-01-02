@@ -36,12 +36,13 @@ final readonly class ScoutModelMapper
         $filters = [];
         $sorts = [];
 
+        $hasExplicitFilterSchema = $schema['filter_schema'] !== [];
         foreach ($array as $col => $val) {
             $colName = (string) $col;
             $fields[$colName] = $this->toSearchableString($val);
 
             $filterType = $schema['filter_schema'][$colName] ?? $this->inferType($val);
-            if (isset($schema['filter_schema'][$colName]) || $this->isScalarFilterable($val)) {
+            if (isset($schema['filter_schema'][$colName]) || (! $hasExplicitFilterSchema && $this->isScalarFilterable($val))) {
                 $filters[$colName] = $this->coerceTyped($val, $filterType);
             }
 
@@ -99,10 +100,12 @@ final readonly class ScoutModelMapper
     public function inferBatchFilterSchema(Model $model, string $indexName, array $documents): array
     {
         $schema = $this->settings->schemaFor($model, $indexName)['filter_schema'];
+        $hasExplicitSchema = $schema !== [];
+        $tenantCol = $this->settings->tenantConfigFor($model, $indexName)['tenant_column'];
 
         foreach ($documents as $doc) {
             foreach ($doc['filters'] ?? [] as $col => $val) {
-                if (! isset($schema[$col])) {
+                if (! isset($schema[$col]) && (! $hasExplicitSchema || $col === '__soft_deleted' || $col === $tenantCol)) {
                     $schema[$col] = $this->inferType($val);
                 }
             }

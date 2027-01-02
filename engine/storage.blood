@@ -216,6 +216,14 @@ pub fn encode_filter_bitmaps_section(fi: FilterIndex) -> Vec<u8> fails { std.Mal
 }
 
 pub fn encode_numeric_index_section(fi: FilterIndex) -> Vec<u8> fails { std.Malformed } {
+    encode_numeric_index_section_with_stride(fi, 16)?
+}
+
+pub fn encode_numeric_index_section_compact(fi: FilterIndex) -> Vec<u8> fails { std.Malformed } {
+    encode_numeric_index_section_with_stride(fi, 12)?
+}
+
+priv fn encode_numeric_index_section_with_stride(fi: FilterIndex, stride: u64) -> Vec<u8> fails { std.Malformed } {
     let out = std.bytes.Bytes.new()
     let num_keys = sorted_keys(fi.numeric.keys_view())
     out.push_u32_le(num_keys.len().to_u32())
@@ -232,7 +240,11 @@ pub fn encode_numeric_index_section(fi: FilterIndex) -> Vec<u8> fails { std.Malf
             while ei < view_slice.len() {
                 let e = view_slice[ei]
                 out.push_u64_le(e.value.cast_unsigned())
-                out.push_u64_le(e.doc_id)
+                if stride == 12 {
+                    out.push_u32_le(e.doc_id.to_u32())
+                } else {
+                    out.push_u64_le(e.doc_id)
+                }
                 ei += 1
             }
         } else {

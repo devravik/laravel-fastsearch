@@ -230,16 +230,13 @@ pub fn FilterIndex.add_value(mut fi: FilterIndex, field: str, ftype: FilterField
             fi.add_exact(field, if b { "true" } else { "false" }, doc_id)
         }
         .Int { val: n } => {
-            fi.add_exact(field, "${n}", doc_id)
             fi.add_numeric(field, n, doc_id)
         }
         .Datetime { val: ts } => {
-            fi.add_exact(field, "${ts}", doc_id)
             fi.add_numeric(field, ts, doc_id)
         }
         .Float { val: f } => {
             if encode_f64_order_key(f) is .Some(key) {
-                fi.add_exact(field, "${key}", doc_id)
                 fi.add_numeric(field, key, doc_id)
             }
         }
@@ -276,6 +273,17 @@ pub fn FilterIndex.filter_eq(fi: FilterIndex, field: str, value: str) -> Vec<u64
         if inner.get_view_str(value) is .Some(ids) {
             return ids.view_of().to_vec()
         }
+        return []
+    }
+    if fi.numeric.contains_str(field) {
+        let k_opt: Option<i64> = try {
+            Option.Some(std.num.parse_i64(value)?)
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => Option<i64>.None
+        }
+        if k_opt is .Some(k) {
+            return fi.filter_range(field, .Some(k), .Some(k))
+        }
     }
     []
 }
@@ -287,6 +295,21 @@ pub fn FilterIndex.filter_in(fi: FilterIndex, field: str, values: [str]) -> Vec<
         while i < values.len() {
             if inner.get_view_str(values[i]) is .Some(ids) {
                 acc = union_sorted(acc, ids.view_of())
+            }
+            i += 1
+        }
+        return acc
+    }
+    if fi.numeric.contains_str(field) {
+        let i: u64 = 0
+        while i < values.len() {
+            let k_opt: Option<i64> = try {
+                Option.Some(std.num.parse_i64(values[i])?)
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => Option<i64>.None
+            }
+            if k_opt is .Some(k) {
+                acc = union_sorted(acc, fi.filter_range(field, .Some(k), .Some(k)))
             }
             i += 1
         }

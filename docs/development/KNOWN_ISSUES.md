@@ -2,30 +2,11 @@
 
 Only verified open items, architectural boundaries, environment notes, and evidenced resolutions belong here.
 
-## Release Verification Pending
+## Supported Architectural Limitations & RC.1 Boundaries
 
-- **`FS-092`: Remote PHP/Laravel compatibility matrix & Oracle MySQL CI**:
-  - Local Docker `mysql:8.4.4` (`79/79` PHPUnit tests, `607` assertions, `0` skips) and `mysql:8.0.41` (`MySqlIntegrationTest`) are verified, and the 10-combo PHP/Laravel matrix + Blood job passed in GitHub Actions (`53151344177`). Re-running remote CI after the `ProductionSyncAndV2Test` MySQL credential env fix is pending.
-- **`FS-108`: ARM64 build and execution**:
-  - `build-linux-aarch64` (`ubuntu-24.04-arm`) is configured in `.github/workflows/release.yml` and awaits remote GitHub Actions execution and artifact verification.
-
-## Open Performance Optimizations
-
-- **`FS-131`: End-to-end indexing and commit throughput**:
-  - Memory-bounded streaming indexing (`engine/streaming.blood`) is verified up to **10M records** (`FS-130`, `3.42 GiB` segment, `parity_ok: true`) and inside a **`256 MiB` cgroup v2** cap at 1M records (`FS-129`, `1.52–3.86 MiB` `RssAnon`).
-  - End-to-end indexing + commit throughput (`30.3K docs/s` at 100K, `22.3K docs/s` at 1M, `14.6K docs/s` on 1M v2 mixed benchmark, `13.6K docs/s` at 10M, `13.8K docs/s` on 1M v2 stored+filtered+sorted) remains below the `50K docs/s` target because `commit()` performs `.fsr` run flushing, k-way `merge_run_group`, and full CRC32C verification passes (`indexBatch` alone is `55.7K–71.6K docs/s`).
-- **`FS-149`: Large-scale (`10M`) re-benchmark** — Pending re-run after M23/M24 multi-segment + tiered compaction and `beta.16` optimizations to measure against the `736.4 s` baseline (`benchmarks/results/fs130_10m.json`).
-- **Short fuzzy-query dictionary scanning**:
-  - Following pigeonhole trigram pruning (`mmap_fuzzy_pigeonhole_candidates` in `engine/mapped.blood`), longer fuzzy queries (`len >= 6` for `d=1`, `len >= 9` for `d=2`) run at `0.043–0.057 ms` p50 at 100K–1M docs (`21,417 QPS` at 100K in `benchmarks/results/m18_competitors.json`).
-  - Short fuzzy queries (`len < 6` for `d=1`, `len < 9` for `d=2`) still scan the term dictionary, now guarded by raw-byte ASCII pre-filtering (`ascii_fuzzy_bytes_may_match`, cutting 1M `fuzzy_short_ipho` from `16.471 ms` to `10.937 ms`).
-- **High-frequency `m25_diagnose.php` `VmRSS` vs `Pss` on `tmpfs`**:
-  - Per-worker `CachedMap` (`std.ReadMap` is `linear`, non-`Shareable` in Blood `0.0.28`) maps segments separately per active worker thread, so `smaps_rollup` `Rss` can sum duplicate VMAs (`665.68 MB` `Rss` vs `214.39 MB` `Pss` across 260K docs after searches on `tmpfs`). Physical RAM remains ~1× the index size (`Pss`).
-- **Compaction wall time at `1M` docs**:
-  - In `benchmarks/results/m21_mixed_rw.json` (`1M` docs, 4 concurrent readers during writes + full compaction), `compact_sec` is `114.602 s` while keeping `reader_errors: 0` and `reader_p99_ms: 12.069 ms` (`52,941` queries). Incremental batches commit in `50.523 ms` p50 (`50.782 ms` visibility lag, limited by `50 ms` `job_poll_ms`).
-
-## Supported Architectural Limitations
-
-- **Single-host deployment (`v0.3.0-beta`)**: Multi-server shared-index topologies (NFS/EFS or distributed replication) are not supported; see `docs/deployment-topology.md`.
+- **Single-host deployment (`v0.3.0-rc.1`)**: Multi-server shared-index topologies (NFS/EFS or distributed replication) are not supported; see `docs/deployment-topology.md`.
+- **Unfiltered fuzzy search (`v0.3.0-rc.1`)**: `DirectSearchBuilder` (`search(..., 'fuzzy')` / `fuzzy()`) and `FastSearchScoutEngine` reject fuzzy queries when `where()`, `forTenant()`, `orderBy()`, or `facets()` constraints are present (`FastSearchException`) rather than silently ignoring authorization filters; fuzzy candidate retrieval is capped at `50,000`. Filtered fuzzy search is planned for `v0.4.0`.
+- **Direct-only native facets (`v0.3.0-rc.1`)**: `DirectSearchBuilder::facets()` and `SocketEngine::search()` support native facet aggregation across segments (`NativeDaemonTest`, `MultiSegmentCorrectnessTest`, `ProductionSyncAndV2Test`); Scout `Builder` facet integration is planned for `v0.4.0`.
 - **Local Unix domain socket communication**: `fastsearchd` binds a `0600` peer-UID-verified local Unix socket (`ADR-002`).
 - **Bounded concurrent readers & serialized writer**: `fastsearchd` (`engine/daemon.blood`) serves reads concurrently across `MAX_READ_WORKERS = 8` (`32,135 QPS` at 8 readers, `FS-132`), while writes/commits/compactions serialize on a single writer worker (`MAX_WRITE_QUEUE = 32`).
 - **Asynchronous synchronization consistency & synchronous Scout post-commit caveat**:
@@ -51,4 +32,5 @@ Only verified open items, architectural boundaries, environment notes, and evide
 - **Large-scale fuzzy-query performance**: Pigeonhole trigram pruning (`mmap_fuzzy_pigeonhole_candidates`) cut 1M `fuzzy_typo` p50 from `22.161 ms` to `0.048–0.057 ms` (`17,254 QPS`); `beta.16` also eliminated O(N²) `posting_insert` and random-access doc scanning on the dictionary-scan path (`m25_diagnose.php` 260K `fuzzy_d1`: `54.294 ms` → `7.620–7.962 ms`).
 - **Broad substring verification, dense filter bitsets & multi-segment publication (`FS-144`, `FS-145`, `beta.16`)**: Searchable multi-segment publication and independent tiered background compaction shipped in M23/M24. In `beta.16`, sequential `doc_blocks` cursor verification (`mmap_verify_candidates_contains`) + term-dictionary substring matching (`mmap_term_dict_substring_docs`) cut 260K multi-segment `substring_idget` (`259,980` exact hits) from `203.327 ms` to `6.738 ms` (**30.1× faster**); lock-free `Shared<MappedSegment>` reads cut 100K 8-reader `p99` from `0.312 ms` to `0.103 ms` (`30,043.4 QPS`, `benchmarks/results/fs132_readers.json`); and smallest-span `And` filter ordering + streaming varint intersection + bounded dense `u64` filter bitsets (`4 MiB` cap/segment) cut 1M `cat10_and_active` from `3.335 ms` to `0.427 ms` (**7.8×**), `faceted_search` from `7.158 ms` to `2.666 ms` (**2.7×**, vs `9.244 ms` in `fs148`), and `filtered_sorted_paginated` from `4.291 ms` to `2.956 ms` (vs `9.562 ms` in `fs148`).
 - **`m21_mixed_rw.php` observability**: Now records `per_batch_pub_p50_ms` (`50.523 ms`), `visibility_lag_p50_ms` (`50.782 ms`), `index_bytes_after_build` (`427.0 MB`), `index_bytes_after_compact` (`424.4 MB`), and `index_bytes_written_delta` (`428.6 MB`) at `1M` docs with `52,941` concurrent reader queries, `0` errors, and `p99: 12.069 ms` (down from `20.769 ms`).
+- **Remote CI matrix & ARM64 release builds (`FS-092`, `FS-108`)**: Verified on GitHub Actions (`v0.3.0-rc.1`: 3-combo PR / 10-combo main+tag PHP `8.2`–`8.5` × Laravel `11`–`13`, Blood `0.0.28`, Oracle MySQL `8.0` & `8.4`, and Linux `x86-64` + `ARM64` release asset publishing).
 - **Ten-million-record scalability (`FS-130`)**: Completed 10M `m13_scale.php` run (`3.42 GiB` segment, `parity_ok: true`, `benchmarks/results/fs130_10m.json`).

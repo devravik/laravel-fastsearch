@@ -86,6 +86,8 @@ All three modes execute text search, filtering, ranking, sorting, and pagination
 
 ### Mode C Example (Direct Index Search with Facets)
 
+Native facet aggregation is supported in **Mode C (`DirectSearchBuilder`)** and `SocketEngine::search()` (Scout `Builder` facet integration and filtered fuzzy search are planned for `v0.4.0`):
+
 ```php
 use DevRavik\FastSearch\Facades\FastSearch;
 

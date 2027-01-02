@@ -12,7 +12,7 @@ Do **not** open a public GitHub issue for security vulnerabilities. Please repor
 
 See [`docs/security.md`](docs/security.md) for the full threat model and implemented controls:
 
-- SQL remains authoritative for all scopes, soft deletes, tenant predicates, and authorization (`ADR-004`).
+- In Eloquent Mode A, SQL remains authoritative for all scopes, soft deletes, tenant predicates, and authorization (`ADR-004`). In Direct Index Search (Mode C), `forTenant()`, `authorizeIndex()`, and `require_tenant` enforce pre-pagination authorization filters before returning hits, counts, or facets (and reject unfiltered fuzzy queries when tenant/filter constraints are active).
 - Only configured `searchable` columns are exported to `fastsearchd`.
 - Local Unix domain sockets use mode `0600` and peer-UID verification (`std.os.unix_peer`).
 - All frames, batches, segments, and manifests validate magic headers, format versions, bounds, path safety, and CRC32C checksums before trusting data.

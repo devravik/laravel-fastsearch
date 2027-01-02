@@ -2,8 +2,9 @@
 
 ## Database & Tenant Isolation
 
-- SQL enforces all global/local scopes, soft deletes, tenant predicates, authorization, ordering, and exact pagination counts (`ADR-004`).
-- `DocumentMapper` indexes **only** columns declared in `searchable`; sensitive non-searchable columns are never sent to `fastsearchd`.
+- In Eloquent Mode A, SQL enforces all global/local scopes, soft deletes, tenant predicates, authorization, ordering, and exact pagination counts (`ADR-004`).
+- In Direct Index Search (Mode C), `DirectSearchBuilder` enforces `forTenant()`, `authorizeIndex()`, and `FASTSEARCH_DIRECT_REQUIRE_TENANT=true` **before** native pagination and facet aggregation, and rejects `fuzzy` mode whenever tenant or `where` constraints are present.
+- `DocumentMapper` and `ScoutModelMapper` export only configured attributes; sensitive non-searchable columns are never indexed, and native schema validation rejects queries targeting unconfigured `searchable`, `filterable`, or `sortable` fields.
 - Calling `fastSearch()` with unconfigured columns throws `FastSearchException`.
 - `SearchBuilder` validates column identifiers against `/^[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)?$/`, wraps them via the SQL grammar, binds search terms with `?`, and escapes `!`, `%`, `_` using portable `ESCAPE '!'`.
 

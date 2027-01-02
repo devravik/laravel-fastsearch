@@ -3564,8 +3564,12 @@ priv fn handle_commit_op(
         let del_list: Vec<str> = []
         let new_ext_ids_cached: Vec<str> = []
         let del_shrunk = false
+        let final_schema = schema_copy
 
         if old_m_opt is .Some(om) {
+            if final_schema.is_empty() && !om.searchable_fields.is_empty() {
+                final_schema = om.searchable_fields.clone()
+            }
             let oi: u64 = 0
             while oi < om.segments.len() {
                 seg_list.push(om.segments[oi].clone())
@@ -3613,7 +3617,7 @@ priv fn handle_commit_op(
             format_version: MANIFEST_FORMAT_VERSION,
             index_name: name.clone(),
             generation: gen,
-            searchable_fields: schema_copy,
+            searchable_fields: final_schema,
             document_count: total_docs_sum,
             active_document_count: adj_active,
             tombstone_count: del_list.len(),
@@ -3978,6 +3982,8 @@ priv fn handle_publish_compacted_op(
         }
     }
 
+    let drop_empty_compacted = active_docs_in_compacted == 0 && (start_idx > 0 || start_idx + replaced_count < m.segments.len())
+    let inserted_idx: u64 = if drop_empty_compacted { std.u64.MAX } else { start_idx }
     let next_segments: Vec<str> = []
     let old_segments_to_delete: Vec<str> = []
     let si: u64 = 0
@@ -3985,7 +3991,9 @@ priv fn handle_publish_compacted_op(
         next_segments.push(m.segments[si].clone())
         si += 1
     }
-    next_segments.push(new_seg_name.clone())
+    if !drop_empty_compacted {
+        next_segments.push(new_seg_name.clone())
+    }
     while si < start_idx + replaced_count {
         old_segments_to_delete.push(m.segments[si].clone())
         si += 1
@@ -4039,7 +4047,7 @@ priv fn handle_publish_compacted_op(
     let bundle_segs = Vec.new_linear<std.sync.Shared<std.sync.Mutex<MappedSegment>>>()
     let bsi: u64 = 0
     while bsi < next_segments.len() {
-        if bsi == start_idx {
+        if bsi == inserted_idx {
             let ns_opt: Option<MappedSegment> = try {
                 Option.Some(new_seg_box.pop_linear()?)
             } catch {
@@ -4112,6 +4120,11 @@ priv fn handle_publish_compacted_op(
     let next_seg_names_copy = next_segments.clone()
     let next_del_copy = next_deleted.clone()
     let final_seg_count = next_segments.len()
+    let newest_seg_file = if next_segments.is_empty() {
+        new_seg_name.clone()
+    } else {
+        next_segments[next_segments.len() - 1].clone()
+    }
     let new_manifest = Manifest {
         format_version: MANIFEST_FORMAT_VERSION,
         index_name: name.clone(),
@@ -4120,7 +4133,7 @@ priv fn handle_publish_compacted_op(
         document_count: total_docs_sum,
         active_document_count: adj_active,
         tombstone_count: next_deleted.len(),
-        segment_file: new_seg_name.clone(),
+        segment_file: newest_seg_file,
         segment_bytes: new_seg_bytes,
         segments: next_segments,
         deleted_ids: next_deleted,
@@ -4142,6 +4155,9 @@ priv fn handle_publish_compacted_op(
     }
 
     let _ = new_seg_box.drain_with { move rem => let _ = MappedSegment.close(move rem) }
+    if drop_empty_compacted {
+        remove_file_quiet(new_seg_path)
+    }
 
     std.sync.Shared.with_mutex(reg_lock, |mut reg| {
         reg.timings.compact_queue_wait_ms = bg_queue_wait_ms

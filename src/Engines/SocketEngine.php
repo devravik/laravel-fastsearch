@@ -241,22 +241,144 @@ final readonly class SocketEngine implements EngineInterface
         ProtocolFrame::validateIndexName($index);
 
         $normalizedDocs = [];
+        $inferredFilterSchema = $filterSchema;
+        $inferredSortSchema = $sortSchema;
         foreach ($documents as $doc) {
             $doc['id'] = ProtocolFrame::normalizeDocumentId($doc['id']);
+            if ($this->isFlatDocument($doc)) {
+                [$doc, $docFilterTypes, $docSortTypes] = $this->normalizeFlatDocument($doc, $inferredFilterSchema, $inferredSortSchema);
+                foreach ($docFilterTypes as $col => $ftype) {
+                    if (! isset($inferredFilterSchema[$col])) {
+                        $inferredFilterSchema[$col] = $ftype;
+                    }
+                }
+                foreach ($docSortTypes as $col => $stype) {
+                    if (! isset($inferredSortSchema[$col])) {
+                        $inferredSortSchema[$col] = $stype;
+                    }
+                }
+            }
             $normalizedDocs[] = $doc;
         }
 
         $payload = [
             'documents' => $normalizedDocs,
         ];
-        if ($filterSchema !== []) {
-            $payload['filter_schema'] = $filterSchema;
+        if ($inferredFilterSchema !== []) {
+            $payload['filter_schema'] = $inferredFilterSchema;
         }
-        if ($sortSchema !== []) {
-            $payload['sort_schema'] = $sortSchema;
+        if ($inferredSortSchema !== []) {
+            $payload['sort_schema'] = $inferredSortSchema;
         }
 
         return $this->extractData($this->request('index_batch', $index, $payload));
+    }
+
+    /**
+     * Detect flat associative arrays (such as Eloquent toSearchableArray()) passed directly to indexBatch().
+     *
+     * @param  array<string, mixed>  $doc
+     */
+    private function isFlatDocument(array $doc): bool
+    {
+        if (array_key_exists('fields', $doc) && is_array($doc['fields'])) {
+            return false;
+        }
+        foreach (['filters', 'sorts', 'stored'] as $reserved) {
+            if (array_key_exists($reserved, $doc) && is_array($doc[$reserved])) {
+                return false;
+            }
+        }
+
+        foreach ($doc as $key => $_) {
+            if ($key !== 'id') {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Normalize a flat document array into the canonical engine shape (fields, filters, sorts, stored).
+     *
+     * @param  array<string, mixed>  $doc
+     * @param  array<string, string>  $existingFilterSchema
+     * @param  array<string, string>  $existingSortSchema
+     * @return array{0: array{id: string, fields: array<string, string>, filters?: array<string, int|float|bool|string|null>, sorts?: array<string, int|float|bool|string|null>, stored: array<string, mixed>}, 1: array<string, string>, 2: array<string, string>}
+     */
+    private function normalizeFlatDocument(array $doc, array $existingFilterSchema, array $existingSortSchema): array
+    {
+        $id = (string) $doc['id'];
+        $fields = [];
+        $filters = [];
+        $sorts = [];
+        $filterTypes = [];
+        $sortTypes = [];
+
+        foreach ($doc as $col => $val) {
+            $colName = (string) $col;
+            if ($val === null) {
+                $fields[$colName] = '';
+                $filters[$colName] = null;
+
+                continue;
+            }
+            if (is_bool($val)) {
+                $fields[$colName] = $val ? '1' : '0';
+                $filters[$colName] = $val;
+                $filterTypes[$colName] = $existingFilterSchema[$colName] ?? 'boolean';
+
+                continue;
+            }
+            if (is_int($val)) {
+                $fields[$colName] = (string) $val;
+                $filters[$colName] = $val;
+                $sorts[$colName] = $val;
+                $filterTypes[$colName] = $existingFilterSchema[$colName] ?? 'integer';
+                $sortTypes[$colName] = $existingSortSchema[$colName] ?? 'integer';
+
+                continue;
+            }
+            if (is_float($val)) {
+                $fields[$colName] = (string) $val;
+                $filters[$colName] = $val;
+                $sorts[$colName] = $val;
+                $filterTypes[$colName] = $existingFilterSchema[$colName] ?? 'float';
+                $sortTypes[$colName] = $existingSortSchema[$colName] ?? 'float';
+
+                continue;
+            }
+            if (is_string($val)) {
+                $fields[$colName] = $val;
+                $inferred = preg_match('/^-?\d+\.\d+$/', $val) === 1 ? 'float' : 'string';
+                $filters[$colName] = $inferred === 'float' ? (float) $val : $val;
+                $filterTypes[$colName] = $existingFilterSchema[$colName] ?? $inferred;
+                if ($inferred === 'float') {
+                    $sorts[$colName] = (float) $val;
+                    $sortTypes[$colName] = $existingSortSchema[$colName] ?? 'float';
+                }
+
+                continue;
+            }
+            if (is_array($val)) {
+                $fields[$colName] = implode(' ', array_map(static fn (mixed $v): string => is_scalar($v) ? (string) $v : '', $val));
+            }
+        }
+
+        $canonical = [
+            'id' => $id,
+            'fields' => $fields,
+            'stored' => $doc,
+        ];
+        if ($filters !== []) {
+            $canonical['filters'] = $filters;
+        }
+        if ($sorts !== []) {
+            $canonical['sorts'] = $sorts;
+        }
+
+        return [$canonical, $filterTypes, $sortTypes];
     }
 
     /**

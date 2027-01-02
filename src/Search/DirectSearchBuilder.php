@@ -35,6 +35,8 @@ final class DirectSearchBuilder
 
     private bool $rank = false;
 
+    private int $fuzzyDistance = 1;
+
     private string $countMode = 'exact';
 
     private int $countLimit = 1000;
@@ -79,7 +81,7 @@ final class DirectSearchBuilder
      */
     public function search(string $query, ?array $fields = null, string $mode = 'contains'): self
     {
-        if (! in_array($mode, QueryPlanner::SUPPORTED_MODES, true)) {
+        if ($mode !== 'fuzzy' && ! in_array($mode, QueryPlanner::SUPPORTED_MODES, true)) {
             throw new FastSearchException("Unsupported search mode '{$mode}'.");
         }
 
@@ -88,6 +90,13 @@ final class DirectSearchBuilder
         if ($fields !== null) {
             $this->fields = array_values($fields);
         }
+
+        return $this;
+    }
+
+    public function fuzzyDistance(int $distance): self
+    {
+        $this->fuzzyDistance = max(0, min(2, $distance));
 
         return $this;
     }
@@ -343,6 +352,38 @@ final class DirectSearchBuilder
         $effectiveLimit = ($paginate && $this->maxTotalHits !== null)
             ? min($limit, $this->maxTotalHits - $offset)
             : $limit;
+
+        if ($this->mode === 'fuzzy') {
+            if ($filterAst !== []) {
+                throw new FastSearchException('Direct fuzzy search does not currently support pre-filtered tenant or where constraints.');
+            }
+            $res = $this->engine->fuzzy($this->index, $this->query, $this->fields, $this->fuzzyDistance, min(50000, $offset + $effectiveLimit));
+            $scores = $res['scores'];
+            $slicedIds = array_slice($res['ids'], $offset, $effectiveLimit);
+            $slicedScores = array_slice($scores, $offset, $effectiveLimit);
+            $hits = [];
+            foreach ($slicedIds as $i => $id) {
+                $hits[] = new SearchHit(
+                    $id,
+                    [],
+                    $slicedScores[$i] ?? null,
+                );
+            }
+
+            return new SearchResult(
+                $hits,
+                $res['total_candidates'],
+                $limit,
+                $page,
+                0,
+                null,
+                [],
+                $countMode,
+                true,
+                $res['total_candidates'] > ($offset + count($hits)),
+                $this->maxTotalHits,
+            );
+        }
 
         $res = $this->engine->search(
             $this->index,

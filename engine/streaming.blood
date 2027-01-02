@@ -924,7 +924,7 @@ pub fn flush_run_buffer(path: str, mut buf: RunBuffer, run_seq: u64) -> u64 need
         i += 1
     }
     order_idx.sort_by { a, b =>
-        std.text.cmp(buf.entries[a].external_id, buf.entries[b].external_id)
+        compare_external_ids(buf.entries[a].external_id, buf.entries[b].external_id)
     }
 
     let w = StreamWriter.create(path)?
@@ -1380,7 +1380,7 @@ priv fn scan_run_sections(mut r: StreamReader, h: RunHeader) -> (Vec<str>, Vec<s
         if ext_id.is_empty() {
             fail StreamError.Malformed
         }
-        if has_prev && std.text.cmp(ext_id, prev_ext) != Ordering.Greater {
+        if has_prev && compare_external_ids(ext_id, prev_ext) != Ordering.Greater {
             fail StreamError.Malformed
         }
         prev_ext = ext_id
@@ -1497,7 +1497,7 @@ pub fn RunReader.advance_doc(mut rr: RunReader) needs { std.sys.Fs } fails { Str
     let run_seq = rr.r.read_u64_le()?
     let local_order = rr.r.read_u64_le()?
     let ext_id = rr.r.read_str_u16()?
-    if rr.has_prev_doc && std.text.cmp(ext_id, rr.prev_ext_id) != Ordering.Greater {
+    if rr.has_prev_doc && compare_external_ids(ext_id, rr.prev_ext_id) != Ordering.Greater {
         fail StreamError.Malformed
     }
     rr.prev_ext_id = ext_id.clone()
@@ -2017,7 +2017,7 @@ priv fn merge_run_group(
             let mi: u64 = 0
             while mi < k {
                 if readers[mi].cur_doc is .Some(d) {
-                    if !has_min || std.text.cmp(d.external_id, min_ext) == Ordering.Less {
+                    if !has_min || compare_external_ids(d.external_id, min_ext) == Ordering.Less {
                         min_ext = d.external_id.clone()
                         has_min = true
                     }

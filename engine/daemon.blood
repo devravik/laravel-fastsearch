@@ -2842,6 +2842,7 @@ priv fn handle_index_batch(mut state: DaemonState, name: str, payload: std.json.
                 let _ = _sdecl
             }
         }
+        let has_explicit_filter_schema = filter_schema_opt.is_some() && !sb.buf.filter_types.is_empty()
         let count: u64 = 0
         loop {
             if count >= MAX_BATCH_DOCS {
@@ -2930,6 +2931,9 @@ priv fn handle_index_batch(mut state: DaemonState, name: str, payload: std.json.
                         std.Malformed { .. } => { continue }
                     }
                     let declared_type = sb.buf.filter_types.lookup(fk)
+                    if has_explicit_filter_schema && declared_type.is_none() {
+                        continue
+                    }
                     let fval_opt = parse_json_filter_val(fmember.value, declared_type) catch {
                         std.json.Bad { .. } => {
                             state.builders.insert(name.clone(), move sb)

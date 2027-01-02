@@ -108,8 +108,24 @@ try {
         }
         $engine->indexBatch($indexName, $docs, $filterSchema, $sortSchema);
     }
+    $indexDirSizeBytes = static function (string $dir): int {
+        $bytes = 0;
+        if (! is_dir($dir)) {
+            return 0;
+        }
+        $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($dir, FilesystemIterator::SKIP_DOTS));
+        foreach ($it as $f) {
+            if ($f instanceof SplFileInfo && $f->isFile()) {
+                $bytes += $f->getSize();
+            }
+        }
+
+        return $bytes;
+    };
+
     $commitRes = $engine->commitAndConfirm($indexName);
     $buildSec = (hrtime(true) - $tBuildStart) / 1e9;
+    $bytesAfterBuild = $indexDirSizeBytes($workDir.'/indexes');
 
     // Start concurrent PHP reader workers
     $stopFile = $workDir.'/stop_readers';
@@ -188,18 +204,24 @@ PHP);
     $tWriteStart = hrtime(true);
     $totalUpserted = 0;
     $totalDeleted = 0;
+    $pubLatenciesMs = [];
+    $visibilityLagMs = [];
+    $bytesWrittenTotal = $bytesAfterBuild;
+    $prevBytes = $bytesAfterBuild;
     for ($b = 0; $b < $updateBatches; $b++) {
         $upserts = [];
         $deletes = [];
         $base = $b * $batchSize;
+        $marker = "m21vis{$b}";
         for ($j = 0; $j < $batchSize; $j++) {
             $id = (string) ($base + $j + 1);
             if ($j % 5 === 0) {
                 $deletes[] = $id;
             } else {
+                $desc = ($j === 1) ? "Sustained write batch {$b} {$marker}" : "Sustained write batch {$b}";
                 $upserts[] = [
                     'id' => $id,
-                    'fields' => ['name' => "Aurora Updated {$id}", 'description' => "Sustained write batch {$b}"],
+                    'fields' => ['name' => "Aurora Updated {$id}", 'description' => $desc],
                     'filters' => ['category_id' => 10, 'price' => 15000 + $j, 'status' => 'active'],
                     'sorts' => ['price' => 15000 + $j],
                 ];
@@ -213,7 +235,26 @@ PHP);
             $engine->deleteBatch($indexName, $deletes);
             $totalDeleted += count($deletes);
         }
+        $tPub0 = hrtime(true);
         $engine->commitAndConfirm($indexName);
+        $pubLatenciesMs[] = (hrtime(true) - $tPub0) / 1e6;
+
+        // Measure end-to-end visibility lag until the committed marker is searchable
+        $tVis0 = $tPub0;
+        $visDeadline = $tVis0 + 5_000_000_000;
+        while (hrtime(true) < $visDeadline) {
+            $visCheck = $engine->search($indexName, $marker, 'contains', [], 5);
+            if (($visCheck['total_candidates'] ?? 0) >= 1) {
+                $visibilityLagMs[] = (hrtime(true) - $tVis0) / 1e6;
+                break;
+            }
+            usleep(1000);
+        }
+        $curBytes = $indexDirSizeBytes($workDir.'/indexes');
+        if ($curBytes > $prevBytes) {
+            $bytesWrittenTotal += ($curBytes - $prevBytes);
+        }
+        $prevBytes = $curBytes;
     }
     $writePhaseSec = (hrtime(true) - $tWriteStart) / 1e9;
 
@@ -221,6 +262,7 @@ PHP);
     $tCompactStart = hrtime(true);
     $compactRes = $engine->compactAndConfirm($indexName);
     $compactSec = (hrtime(true) - $tCompactStart) / 1e9;
+    $bytesAfterCompact = $indexDirSizeBytes($workDir.'/indexes');
 
     file_put_contents($stopFile, 'stop');
     foreach ($readerProcs as $rp) {
@@ -267,6 +309,13 @@ PHP);
         'total_upserted' => $totalUpserted,
         'total_deleted' => $totalDeleted,
         'write_phase_sec' => round($writePhaseSec, 3),
+        'per_batch_pub_p50_ms' => percentileMs($pubLatenciesMs, 50.0),
+        'per_batch_pub_max_ms' => percentileMs($pubLatenciesMs, 100.0),
+        'visibility_lag_p50_ms' => percentileMs($visibilityLagMs, 50.0),
+        'visibility_lag_max_ms' => percentileMs($visibilityLagMs, 100.0),
+        'index_bytes_after_build' => $bytesAfterBuild,
+        'index_bytes_after_compact' => $bytesAfterCompact,
+        'index_bytes_written_delta' => $bytesWrittenTotal,
         'compact_sec' => round($compactSec, 3),
         'compacted_active_docs' => $compactRes['active_docs'] ?? 0,
         'compacted_generation' => $compactRes['generation'] ?? 0,

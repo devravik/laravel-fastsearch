@@ -351,12 +351,34 @@ final readonly class SocketEngine implements EngineInterface
             }
             if (is_string($val)) {
                 $fields[$colName] = $val;
-                $inferred = preg_match('/^-?\d+\.\d+$/', $val) === 1 ? 'float' : 'string';
-                $filters[$colName] = $inferred === 'float' ? (float) $val : $val;
-                $filterTypes[$colName] = $existingFilterSchema[$colName] ?? $inferred;
-                if ($inferred === 'float') {
-                    $sorts[$colName] = (float) $val;
-                    $sortTypes[$colName] = $existingSortSchema[$colName] ?? 'float';
+                if (isset($existingFilterSchema[$colName])) {
+                    $ftype = $existingFilterSchema[$colName];
+                    if ($ftype === 'float' && is_numeric($val)) {
+                        $filters[$colName] = (float) $val;
+                    } elseif ($ftype === 'integer' && preg_match('/^-?\d+$/', $val) === 1) {
+                        $filters[$colName] = (int) $val;
+                    } else {
+                        $filters[$colName] = $val;
+                    }
+                    $filterTypes[$colName] = $ftype;
+                } elseif (strlen($val) <= 64 && preg_match('/\s/', $val) !== 1) {
+                    $inferred = preg_match('/^-?\d+\.\d+$/', $val) === 1 ? 'float' : 'string';
+                    $filters[$colName] = $inferred === 'float' ? (float) $val : $val;
+                    $filterTypes[$colName] = $inferred;
+                    if ($inferred === 'float') {
+                        $sorts[$colName] = (float) $val;
+                        $sortTypes[$colName] = $existingSortSchema[$colName] ?? 'float';
+                    }
+                }
+                if (isset($existingSortSchema[$colName]) && ! array_key_exists($colName, $sorts)) {
+                    $stype = $existingSortSchema[$colName];
+                    if ($stype === 'float' && is_numeric($val)) {
+                        $sorts[$colName] = (float) $val;
+                        $sortTypes[$colName] = 'float';
+                    } elseif ($stype === 'integer' && preg_match('/^-?\d+$/', $val) === 1) {
+                        $sorts[$colName] = (int) $val;
+                        $sortTypes[$colName] = 'integer';
+                    }
                 }
 
                 continue;

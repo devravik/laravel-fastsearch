@@ -478,17 +478,18 @@ test "fuzzy search differential audit covers utf8 boundaries transpositions and 
         }
         let ok = try {
             save_segment_atomic_fs(path, idx)?
-            let seg = MappedSegment.open_path("fuzzy_audit", path, 1)?
+            let mf = MappedFile.open_path("fuzzy_audit", path, 1)?
+            let data = mf.map.view_of()
 
-            let r0 = seg.search_fuzzy("café", [], 0, 10)
-            let r_utf8 = seg.search_fuzzy("resumé", [], 2, 10)
-            let r_t5 = seg.search_fuzzy("acbde", [], 2, 10)
-            let r_p6 = seg.search_fuzzy("alhpa6", [], 2, 10)
-            let r_rep = seg.search_fuzzy("bokkeeper", [], 1, 10)
-            let r_long = seg.search_fuzzy("microarchtiecture", [], 2, 10)
-            let r_short = seg.search_fuzzy("ct", [], 1, 10)
+            let r0 = mf.seg.search_fuzzy(data, "café", [], 0, 10)
+            let r_utf8 = mf.seg.search_fuzzy(data, "resumé", [], 2, 10)
+            let r_t5 = mf.seg.search_fuzzy(data, "acbde", [], 2, 10)
+            let r_p6 = mf.seg.search_fuzzy(data, "alhpa6", [], 2, 10)
+            let r_rep = mf.seg.search_fuzzy(data, "bokkeeper", [], 1, 10)
+            let r_long = mf.seg.search_fuzzy(data, "microarchtiecture", [], 2, 10)
+            let r_short = mf.seg.search_fuzzy(data, "ct", [], 1, 10)
 
-            let _ = MappedSegment.close(move seg)
+            let _ = MappedFile.close(move mf)
             assert r0.ids.len() == 1 && r0.ids[0] == "1"
             assert r_utf8.ids.len() == 1 && r_utf8.ids[0] == "1"
             assert r_t5.ids.len() == 1 && r_t5.ids[0] == "2"

@@ -230,10 +230,10 @@ final class MultiSegmentCorrectnessTest extends TestCase
         $range = $engine->search('m24_filters', '', 'contains', [], 10, ['field' => 'price', 'op' => 'range', 'min' => 150.0, 'max' => 220.0], false, [['field' => 'price', 'direction' => 'asc']], 0, true, false);
         $this->assertSame(['1', '3'], $range['ids']);
 
-        // Multi-segment fuzzy search: top-1 returns without CandidateLimitExceededException
+        // Multi-segment fuzzy search: top-1 returns full cross-segment total_candidates (3), not capped at per-segment limit (2)
         $fuzzy = $engine->fuzzy('m24_filters', 'Electronics', ['title'], 1, 1);
         $this->assertCount(1, $fuzzy['ids']);
-        $this->assertGreaterThanOrEqual(2, $fuzzy['total_candidates']);
+        $this->assertSame(3, $fuzzy['total_candidates']);
         $this->assertFalse($fuzzy['truncated']);
     }
 
@@ -365,6 +365,20 @@ final class MultiSegmentCorrectnessTest extends TestCase
         $this->assertSame('101', $filtered->hits()[0]->id());
         $this->assertSame('WH-101', $filtered->hits()[0]->document()['sku'] ?? null);
 
+        // Short identifier tokens without whitespace remain filterable; prose fields with spaces are not auto-bitmap-indexed
+        $skuFiltered = (new DirectSearchBuilder($engine, 'flat_direct'))
+            ->search('', null, 'contains')
+            ->where('sku', '=', 'WH-101')
+            ->paginate(10, 1);
+        $this->assertSame(1, $skuFiltered->total());
+        $this->assertSame('101', $skuFiltered->hits()[0]->id());
+
+        $nameFiltered = (new DirectSearchBuilder($engine, 'flat_direct'))
+            ->search('', null, 'contains')
+            ->where('name', '=', 'Wireless Headphones Pro')
+            ->paginate(10, 1);
+        $this->assertSame(0, $nameFiltered->total());
+
         // DirectSearchBuilder::search(..., 'fuzzy') must execute native fuzzy search cleanly
         $fuzzyRes = (new DirectSearchBuilder($engine, 'flat_direct'))
             ->search('Wireles', ['name'], 'fuzzy')
@@ -379,6 +393,107 @@ final class MultiSegmentCorrectnessTest extends TestCase
             ->search('Wireles', ['name'], 'fuzzy')
             ->forTenant(1)
             ->paginate(10, 1);
+    }
+
+    public function test_flat_numeric_strings_preserve_filters_and_sorts_across_batch(): void
+    {
+        $engine = new SocketEngine(new SocketConnection($this->socketPath, 5000));
+
+        // Simulate MySQL DECIMAL/numeric-string payloads where doc 1 establishes inferred float/int schema
+        $engine->indexBatch('flat_numstr', [
+            ['id' => 1, 'name' => 'Alpha Widget', 'price' => '19.99', 'stock' => 10],
+            ['id' => 2, 'name' => 'Beta Widget', 'price' => '9.50', 'stock' => '2'],
+            ['id' => 3, 'name' => 'Gamma Widget', 'price' => '29.99', 'stock' => '5'],
+        ]);
+        $engine->commit('flat_numstr');
+
+        $sorted = $engine->search('flat_numstr', 'Widget', 'contains', [], 10, [], false, [['field' => 'price', 'direction' => 'asc']], 0, true, false);
+        $this->assertSame(['2', '1', '3'], $sorted['ids']);
+
+        $stockSorted = $engine->search('flat_numstr', 'Widget', 'contains', [], 10, [], false, [['field' => 'stock', 'direction' => 'asc']], 0, true, false);
+        $this->assertSame(['2', '3', '1'], $stockSorted['ids']);
+
+        $ranged = $engine->search('flat_numstr', 'Widget', 'contains', [], 10, ['field' => 'price', 'op' => 'range', 'min' => 15.0, 'max' => 35.0], false, [['field' => 'price', 'direction' => 'desc']], 0, true, false);
+        $this->assertSame(['3', '1'], $ranged['ids']);
+    }
+
+    public function test_drop_index_removes_all_segments_and_invalidates_reader_cache_on_recreate(): void
+    {
+        $engine = new SocketEngine(new SocketConnection($this->socketPath, 5000));
+
+        $engine->indexBatch('drop_recreate', [
+            ['id' => 1, 'fields' => ['title' => 'legacy alpha record'], 'filters' => ['tenant_id' => 1]],
+        ], ['tenant_id' => 'integer']);
+        $engine->commit('drop_recreate');
+
+        $engine->indexBatch('drop_recreate', [
+            ['id' => 2, 'fields' => ['title' => 'legacy beta record'], 'filters' => ['tenant_id' => 1]],
+        ], ['tenant_id' => 'integer']);
+        $engine->commit('drop_recreate');
+
+        // Warm reader worker CachedMap across both segments
+        $before = $engine->search('drop_recreate', 'legacy', 'contains', [], 10);
+        $this->assertEqualsCanonicalizing(['1', '2'], $before['ids']);
+
+        $engine->dropIndex('drop_recreate');
+        $leftover = glob($this->indexPath.'/drop_recreate.gen-*.fss') ?: [];
+        $this->assertSame([], $leftover);
+
+        // Recreate immediately with same name (starts again at gen-1.fss with new inode)
+        $engine->indexBatch('drop_recreate', [
+            ['id' => 99, 'fields' => ['title' => 'fresh recreated record'], 'filters' => ['tenant_id' => 2]],
+        ], ['tenant_id' => 'integer']);
+        $engine->commit('drop_recreate');
+
+        // Must never serve stale cached inode data from dropped index
+        for ($i = 0; $i < 16; $i++) {
+            $oldHit = $engine->search('drop_recreate', 'legacy', 'contains', [], 10);
+            $this->assertSame([], $oldHit['ids']);
+
+            $newHit = $engine->search('drop_recreate', 'fresh', 'contains', [], 10);
+            $this->assertSame(['99'], $newHit['ids']);
+        }
+    }
+
+    public function test_multisegment_invalid_filter_on_older_segment_fails_closed(): void
+    {
+        $engine = new SocketEngine(new SocketConnection($this->socketPath, 5000));
+
+        // Segment 0 has float-typed price filter
+        $engine->indexBatch('seg_filter_fail', [
+            ['id' => 1, 'fields' => ['title' => 'sensor'], 'filters' => ['price' => 12.50]],
+        ], ['price' => 'float']);
+        $engine->commit('seg_filter_fail');
+
+        // Segment 1 has no price filter schema, so validating only against newest segment would allow string value
+        $engine->indexBatch('seg_filter_fail', [
+            ['id' => 2, 'fields' => ['title' => 'sensor'], 'filters' => ['category' => 'hw']],
+        ], ['category' => 'string']);
+        $engine->commit('seg_filter_fail');
+
+        // Invalid scalar string for float field must never bypass the filter on older segment
+        $unmatched = $engine->search('seg_filter_fail', 'sensor', 'contains', [], 10, ['field' => 'price', 'op' => 'eq', 'value' => 'not-a-float']);
+        $this->assertSame([], $unmatched['ids']);
+
+        // Invalid range bound must fail closed with FastSearchException
+        $this->expectException(FastSearchException::class);
+        $engine->search('seg_filter_fail', 'sensor', 'contains', [], 10, ['field' => 'price', 'op' => 'range', 'min' => 'not-a-float']);
+    }
+
+    public function test_fuzzy_pigeonhole_ranks_exact_match_above_typo(): void
+    {
+        $engine = new SocketEngine(new SocketConnection($this->socketPath, 5000));
+
+        $engine->indexBatch('fuzzy_rank', [
+            ['id' => 1, 'fields' => ['title' => 'microarchtiecture overview']],
+            ['id' => 2, 'fields' => ['title' => 'microarchitecture overview']],
+        ]);
+        $engine->commit('fuzzy_rank');
+
+        // Query len >= 9 with distance 2 hits the pigeonhole trigram path
+        $res = $engine->fuzzy('fuzzy_rank', 'microarchitecture', ['title'], 2, 10);
+        $this->assertSame(['2', '1'], $res['ids']);
+        $this->assertGreaterThan($res['scores'][1], $res['scores'][0]);
     }
 
     private function startDaemon(string $binary): void

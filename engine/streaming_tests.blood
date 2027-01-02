@@ -566,11 +566,13 @@ test "streaming FSS2 persistent filters round-trip across multi-run merge and re
         let stats = sb.finalize(seg_path)?
         assert stats.final_active_docs == 2
 
-        let seg = MappedSegment.open_path("products", seg_path, 1)?
-        assert seg.format_version == SEGMENT_FORMAT_VERSION_V2
+        let mf = MappedFile.open_path("products", seg_path, 1)?
+        let data = mf.map.view_of()
+        assert mf.seg.format_version == SEGMENT_FORMAT_VERSION_V2
 
         // 1. Equality + Boolean
-        let r_eq = seg.search_filtered(
+        let r_eq = mf.seg.search_filtered(
+            data,
             SearchRequest { query: "iphone", mode: .Contains, fields: ["name"], limit: 10 },
             .Some(.Eq { field: "category_id", value: "10" }),
         )
@@ -578,7 +580,8 @@ test "streaming FSS2 persistent filters round-trip across multi-run merge and re
         assert r_eq.ids[0] == "101"
 
         // 2. IN filter
-        let r_in = seg.search_filtered(
+        let r_in = mf.seg.search_filtered(
+            data,
             SearchRequest { query: "iphone", mode: .Contains, fields: ["name"], limit: 10 },
             .Some(.In { field: "category_id", values: ["10", "30"] }),
         )
@@ -587,7 +590,8 @@ test "streaming FSS2 persistent filters round-trip across multi-run merge and re
         // 3. Float numeric range
         let min_f = encode_f64_order_key(400.0) ?? 0
         let max_f = encode_f64_order_key(500.0) ?? 0
-        let r_rng = seg.search_filtered(
+        let r_rng = mf.seg.search_filtered(
+            data,
             SearchRequest { query: "iphone", mode: .Contains, fields: ["name"], limit: 10 },
             .Some(.Range { field: "price", min_val: .Some(min_f), max_val: .Some(max_f) }),
         )
@@ -595,14 +599,16 @@ test "streaming FSS2 persistent filters round-trip across multi-run merge and re
         assert r_rng.ids[0] == "102"
 
         // 4. Null & NotNull checks
-        let r_null = seg.search_filtered(
+        let r_null = mf.seg.search_filtered(
+            data,
             SearchRequest { query: "", mode: .Contains, fields: ["name"], limit: 10 },
             .Some(.IsNull { field: "created_at" }),
         )
         assert r_null.ids.len() == 1
         assert r_null.ids[0] == "102"
 
-        let r_not_null = seg.search_filtered(
+        let r_not_null = mf.seg.search_filtered(
+            data,
             SearchRequest { query: "", mode: .Contains, fields: ["name"], limit: 10 },
             .Some(.IsNotNull { field: "created_at" }),
         )
@@ -610,7 +616,8 @@ test "streaming FSS2 persistent filters round-trip across multi-run merge and re
         assert r_not_null.ids[0] == "101"
 
         // 5. AND / OR combination
-        let r_and = seg.search_filtered(
+        let r_and = mf.seg.search_filtered(
+            data,
             SearchRequest { query: "iphone", mode: .Contains, fields: ["name"], limit: 10 },
             .Some(.And { clauses: [
                 .Eq { field: "is_active", value: "true" },
@@ -623,7 +630,7 @@ test "streaming FSS2 persistent filters round-trip across multi-run merge and re
         assert r_and.ids.len() == 1
         assert r_and.ids[0] == "102"
 
-        let _ = MappedSegment.close(move seg)
+        let _ = MappedFile.close(move mf)
         let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
     }
 }
@@ -652,11 +659,12 @@ test "mapped segment export_live_ext_ids deduplicates via skip_external without 
 
         let seg_path = "${dir}/extids.gen-1.fss"
         let _st = sb.finalize(seg_path)?
-        let seg = MappedSegment.open_path("extids", seg_path, 1)?
+        let mf = MappedFile.open_path("extids", seg_path, 1)?
+        let data = mf.map.view_of()
 
         let skip: Map<str, bool> = Map.new()
         skip.insert("20", true)
-        let ids = seg.export_live_ext_ids(skip) catch {
+        let ids = mf.seg.export_live_ext_ids(data, skip) catch {
             StorageError.Truncated => []
             StorageError.BadMagic => []
             StorageError.UnsupportedVersion => []
@@ -665,7 +673,7 @@ test "mapped segment export_live_ext_ids deduplicates via skip_external without 
             StorageError.Malformed => []
             StorageError.LimitExceeded => []
         }
-        let _ = MappedSegment.close(move seg)
+        let _ = MappedFile.close(move mf)
         assert ids.len() == 2
         assert ids[0] == "10"
         assert ids[1] == "30"

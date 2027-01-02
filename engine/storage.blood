@@ -157,10 +157,7 @@ pub fn verify_segment_bundle_any(data: [u8]) -> (u64, u64, u16) fails { StorageE
         fail StorageError.LimitExceeded
     }
     let expected_min = SEGMENT_HEADER_BYTES + SEGMENT_TRAILER_BYTES
-    if payload_len > data.len() - expected_min {
-        fail StorageError.LengthMismatch
-    }
-    if payload_len != data.len() - expected_min {
+    if payload_len > data.len() - expected_min || payload_len != data.len() - expected_min {
         fail StorageError.LengthMismatch
     }
     let body_end = SEGMENT_HEADER_BYTES + payload_len

@@ -184,6 +184,15 @@ final class FastSearchScoutEngine extends Engine
         $filters = $this->enforceTenantFilter($builder->model, $indexName, $params['filters']);
         $pagination = $this->resolvePagination($builder, $indexName);
 
+        if ($params['mode'] === 'fuzzy') {
+            if ($filters !== []) {
+                throw new FastSearchException('Scout fuzzy search does not currently support pre-filtered tenant or where constraints.');
+            }
+            $distance = $this->resolveFuzzyDistance($builder);
+
+            return $this->engine->fuzzy($indexName, $params['query'], $params['fields'], $distance, $params['limit']);
+        }
+
         return $this->engine->search(
             $indexName,
             $params['query'],
@@ -231,6 +240,30 @@ final class FastSearchScoutEngine extends Engine
         }
 
         $effectiveLimit = $maxHits !== null ? min($perPage, $maxHits - $offset) : $perPage;
+
+        if ($params['mode'] === 'fuzzy') {
+            if ($filters !== []) {
+                throw new FastSearchException('Scout fuzzy search does not currently support pre-filtered tenant or where constraints.');
+            }
+            $distance = $this->resolveFuzzyDistance($builder);
+            $fuzzyRes = $this->engine->fuzzy($indexName, $params['query'], $params['fields'], $distance, min(50000, $offset + $effectiveLimit));
+            $ids = array_slice($fuzzyRes['ids'], $offset, $effectiveLimit);
+            $scores = array_slice($fuzzyRes['scores'], $offset, $effectiveLimit);
+            $hasMore = $fuzzyRes['total_candidates'] > ($offset + count($ids));
+            if ($maxHits !== null && $offset + count($ids) >= $maxHits) {
+                $hasMore = false;
+            }
+
+            return [
+                'ids' => $ids,
+                'scores' => $scores,
+                'total_candidates' => $fuzzyRes['total_candidates'],
+                'count_mode' => $pagination['count_mode'],
+                'total_is_exact' => true,
+                'has_more' => $hasMore,
+                'truncated' => $fuzzyRes['truncated'],
+            ];
+        }
 
         $res = $this->engine->search(
             $indexName,
@@ -439,5 +472,15 @@ final class FastSearchScoutEngine extends Engine
             'count_mode' => $countMode,
             'count_limit' => $countLimit,
         ];
+    }
+
+    /**
+     * @param  Builder<Model>  $builder
+     */
+    private function resolveFuzzyDistance(Builder $builder): int
+    {
+        $raw = $builder->options['fuzzy_distance'] ?? $builder->options['max_distance'] ?? 1;
+
+        return is_numeric($raw) ? max(0, min(2, (int) $raw)) : 1;
     }
 }

@@ -6,6 +6,8 @@ namespace DevRavik\FastSearch\Tests\Integration;
 
 use DevRavik\FastSearch\Connections\SocketConnection;
 use DevRavik\FastSearch\Engines\SocketEngine;
+use DevRavik\FastSearch\Exceptions\FastSearchException;
+use DevRavik\FastSearch\Search\DirectSearchBuilder;
 use PHPUnit\Framework\TestCase;
 
 final class MultiSegmentCorrectnessTest extends TestCase
@@ -325,6 +327,58 @@ final class MultiSegmentCorrectnessTest extends TestCase
         $this->assertEqualsCanonicalizing(['1', '2', '3'], $afterRestore['ids']);
         $this->assertSame(3, $afterRestore['total_candidates']);
         $this->assertEquals(['a' => 1, 'b' => 1, 'c' => 1], $afterRestore['facets']['category'] ?? []);
+    }
+
+    public function test_flat_document_normalization_and_direct_fuzzy_mode(): void
+    {
+        $engine = new SocketEngine(new SocketConnection($this->socketPath, 5000));
+
+        // Passing flat Eloquent toSearchableArray()-style documents must index fields, filters, sorts, and stored data
+        $engine->indexBatch('flat_direct', [
+            [
+                'id' => 101,
+                'name' => 'Wireless Headphones Pro',
+                'sku' => 'WH-101',
+                'tenant_id' => 1,
+                'price' => 149.99,
+                'status' => 'active',
+            ],
+            [
+                'id' => 102,
+                'name' => 'Bluetooth Speaker Mini',
+                'sku' => 'BS-102',
+                'tenant_id' => 2,
+                'price' => 49.50,
+                'status' => 'active',
+            ],
+        ]);
+        $engine->commit('flat_direct');
+
+        $direct = new DirectSearchBuilder($engine, 'flat_direct');
+        $filtered = $direct
+            ->search('Wireless', null, 'contains')
+            ->forTenant(1)
+            ->where('price', '>=', 100.0)
+            ->paginate(10, 1);
+
+        $this->assertSame(1, $filtered->total());
+        $this->assertSame('101', $filtered->hits()[0]->id());
+        $this->assertSame('WH-101', $filtered->hits()[0]->document()['sku'] ?? null);
+
+        // DirectSearchBuilder::search(..., 'fuzzy') must execute native fuzzy search cleanly
+        $fuzzyRes = (new DirectSearchBuilder($engine, 'flat_direct'))
+            ->search('Wireles', ['name'], 'fuzzy')
+            ->fuzzyDistance(1)
+            ->paginate(10, 1);
+        $this->assertSame(1, $fuzzyRes->total());
+        $this->assertSame('101', $fuzzyRes->hits()[0]->id());
+
+        // Fuzzy search must refuse to silently bypass tenant/filter constraints
+        $this->expectException(FastSearchException::class);
+        (new DirectSearchBuilder($engine, 'flat_direct'))
+            ->search('Wireles', ['name'], 'fuzzy')
+            ->forTenant(1)
+            ->paginate(10, 1);
     }
 
     private function startDaemon(string $binary): void

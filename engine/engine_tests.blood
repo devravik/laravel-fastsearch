@@ -745,3 +745,79 @@ test "fuzzy field restriction matches only requested fields across fast and curs
         assert ok == true
     }
 }
+
+@tag("native")
+test "fuzzy pigeonhole pruning never drops boundary-crossing adjacent transpositions" {
+    provide { std.sys.Host, std.os.Libc } {
+        let idx = SearchIndex.new("fuzzy_pigeon_trans", ["name"])
+        let d1 = Map.new()
+        d1.insert("name", "abcdef")
+        let _ = idx.upsert("1", d1)
+        let d5 = Map.new()
+        d5.insert("name", "abdcef")
+        let _ = idx.upsert("5", d5)
+        let d2 = Map.new()
+        d2.insert("name", "abcedfg")
+        let _ = idx.upsert("2", d2)
+        // Len-11 word with pair of adjacent transpositions across both gap boundaries
+        // abcdefghijk -> swap(2,3) and swap(7,8) -> abdcefgihjk
+        let d3 = Map.new()
+        d3.insert("name", "abdcefgihjk")
+        let _ = idx.upsert("3", d3)
+        // Unicode transposition test
+        let d4 = Map.new()
+        d4.insert("name", "cafélat")
+        let _ = idx.upsert("4", d4)
+
+        let dir = std.r#test.TempDir.with_prefix("fs-fuzzy-trans")?
+        let path_opt: Option<str> = try {
+            Option.Some(dir.join("fuzzy_trans.seg")?)
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        let path = match path_opt {
+            .Some(p) => p,
+            .None => {
+                std.r#test.TempDir.close(move dir)?
+                assert false
+                ""
+            }
+        }
+        let ok = try {
+            save_segment_atomic_fs(path, idx)?
+            let mf = MappedFile.open_path("fuzzy_pigeon_trans", path, 1)?
+            let data = mf.map.view_of()
+
+            // Review repro: "abcdef" vs "abdcef" (distance 1 transposition crossing old split)
+            let r6 = mf.seg.search_fuzzy(data, "abcdef", ["name"], 1, 10)
+            // Every boundary swap of "abcdefg" (len 7, distance 1)
+            let r7 = mf.seg.search_fuzzy(data, "abcdefg", ["name"], 1, 10)
+            // Len-11 double transposition crossing both gaps (distance 2)
+            let r11 = mf.seg.search_fuzzy(data, "abcdefghijk", ["name"], 2, 10)
+            // Unicode tests (std.text.damerau_levenshtein compares UTF-8 bytes):
+            // swapping 1-byte 'a'/'t' beside 2-byte 'é' is distance 1; swapping 'f' and 2-byte 'é' is distance 2.
+            let ru1 = mf.seg.search_fuzzy(data, "cafélta", ["name"], 1, 10)
+            let ru2 = mf.seg.search_fuzzy(data, "caéflat", ["name"], 2, 10)
+
+            let _ = MappedFile.close(move mf)
+            assert r6.total_candidates == 2
+            assert r7.total_candidates == 2
+            assert r11.total_candidates == 1 && r11.ids[0] == "3"
+            assert ru1.total_candidates == 1 && ru1.ids[0] == "4"
+            assert ru2.total_candidates == 1 && ru2.ids[0] == "4"
+            true
+        } catch {
+            StorageError.Truncated => false
+            StorageError.BadMagic => false
+            StorageError.UnsupportedVersion => false
+            StorageError.LengthMismatch => false
+            StorageError.ChecksumMismatch => false
+            StorageError.Malformed => false
+            StorageError.LimitExceeded => false
+            std.sys.IoError { .. } => false
+            std.os.Errno { .. } => false
+        }
+        std.r#test.TempDir.close(move dir)?
+        assert ok == true
+    }
+}

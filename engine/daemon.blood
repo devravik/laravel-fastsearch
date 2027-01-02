@@ -5384,9 +5384,10 @@ priv fn handle_fuzzy_snapshot_once(
         }
     })
     let capped_limit = if raw_limit == 0 { 1 } else { raw_limit }
+    let seg_count = segs.len()
     let t0 = std.perf.now_ns()
-    let no_del_single = segs.len() == 1 && std.sync.Shared.with(meta, |m| m.deleted_ids.is_empty())
-    let result: RankedSearchResult = if no_del_single {
+    let no_del_single = seg_count == 1 && std.sync.Shared.with(meta, |m| m.deleted_ids.is_empty())
+    let (result, diag): (RankedSearchResult, FuzzyDiagnostics) = if no_del_single {
         let map_idx0 = match if seg_paths.len() > 0 { ensure_cached_map(mut maps, seg_paths[0]) } else { Option<u64>.None } {
             .Some(mi) => mi,
             .None => {
@@ -5395,14 +5396,21 @@ priv fn handle_fuzzy_snapshot_once(
             }
         }
         let sd0 = maps[map_idx0].map.view_of()
-        let r = std.sync.Shared.with(segs[0], |seg| seg.search_fuzzy(sd0, query, fields, max_distance, capped_limit))
+        let out = std.sync.Shared.with(segs[0], |seg| seg.search_fuzzy_with_hidden_diag(sd0, query, fields.clone(), max_distance, capped_limit, []))
         release_snapshot_bundle(move segs, move meta)
-        r
+        (out.result, out.diag)
     } else {
         let merged_fuzzy: Vec<(str, u64, u64)> = []
         let total_fuzzy: u64 = 0
         let any_truncated = false
-        let rev = segs.len()
+        let sum_cand: u64 = 0
+        let sum_ver: u64 = 0
+        let sum_dict_us: u64 = 0
+        let sum_ver_us: u64 = 0
+        let sum_rank_us: u64 = 0
+        let q_tok_cnt: u64 = 0
+        let last_path = "multi_segment"
+        let rev = seg_count
         while rev > 0 {
             rev -= 1
             let map_idx = match if rev < seg_paths.len() { ensure_cached_map(mut maps, seg_paths[rev]) } else { Option<u64>.None } {
@@ -5413,10 +5421,18 @@ priv fn handle_fuzzy_snapshot_once(
                 }
             }
             let sd = maps[map_idx].map.view_of()
-            let sr = std.sync.Shared.with(meta, |m| {
+            let sout = std.sync.Shared.with(meta, |m| {
                 let seg_hidden = if rev < m.hidden_docs.len() { m.hidden_docs[rev].view_of() } else { [] }
-                std.sync.Shared.with(segs[rev], |seg| seg.search_fuzzy_with_hidden(sd, query.clone(), fields.clone(), max_distance, capped_limit, seg_hidden))
+                std.sync.Shared.with(segs[rev], |seg| seg.search_fuzzy_with_hidden_diag(sd, query.clone(), fields.clone(), max_distance, capped_limit, seg_hidden))
             })
+            let sr = sout.result
+            q_tok_cnt = sout.diag.query_token_count
+            sum_cand += sout.diag.candidate_count
+            sum_ver += sout.diag.verified_count
+            sum_dict_us += sout.diag.dictionary_scan_us
+            sum_ver_us += sout.diag.candidate_verification_us
+            sum_rank_us += sout.diag.ranking_us
+            last_path = sout.diag.execution_path
             total_fuzzy += sr.total_candidates
             if sr.truncated {
                 any_truncated = true
@@ -5430,6 +5446,7 @@ priv fn handle_fuzzy_snapshot_once(
             }
         }
         release_snapshot_bundle(move segs, move meta)
+        let mr0 = std.perf.now_ns()
         merged_fuzzy.sort_by { a, b =>
             let (_, sa, _) = a
             let (_, sb, _) = b
@@ -5449,12 +5466,24 @@ priv fn handle_fuzzy_snapshot_once(
             out_scores.push(merged_fuzzy[fi].1)
             fi += 1
         }
-        RankedSearchResult {
-            ids: out_ids,
-            scores: out_scores,
-            total_candidates: total_fuzzy,
-            truncated: any_truncated,
-        }
+        sum_rank_us += (std.perf.now_ns() - mr0) / 1000
+        (
+            RankedSearchResult {
+                ids: out_ids,
+                scores: out_scores,
+                total_candidates: total_fuzzy,
+                truncated: any_truncated,
+            },
+            FuzzyDiagnostics {
+                execution_path: last_path,
+                query_token_count: q_tok_cnt,
+                candidate_count: sum_cand,
+                verified_count: sum_ver,
+                dictionary_scan_us: sum_dict_us,
+                candidate_verification_us: sum_ver_us,
+                ranking_us: sum_rank_us,
+            },
+        )
     }
     let elapsed_us = (std.perf.now_ns() - t0) / 1000
 
@@ -5485,7 +5514,34 @@ priv fn handle_fuzzy_snapshot_once(
     d.push_u64(gen)
     d.push_str(",\"latency_us\":")
     d.push_u64(elapsed_us)
-    d.push_byte('}')
+    d.push_str(",\"diagnostics\":{\"execution_path\":")
+    std.json.push_str(mut d, diag.execution_path)
+    d.push_str(",\"query_token_count\":")
+    d.push_u64(diag.query_token_count)
+    d.push_str(",\"requested_fields\":[")
+    let rfi: u64 = 0
+    while rfi < fields.len() {
+        if rfi > 0 {
+            d.push_byte(',')
+        }
+        std.json.push_str(mut d, fields[rfi])
+        rfi += 1
+    }
+    d.push_str("],\"max_distance\":")
+    d.push_u64(max_distance)
+    d.push_str(",\"segment_count\":")
+    d.push_u64(seg_count)
+    d.push_str(",\"candidate_count\":")
+    d.push_u64(diag.candidate_count)
+    d.push_str(",\"verified_count\":")
+    d.push_u64(diag.verified_count)
+    d.push_str(",\"dictionary_scan_us\":")
+    d.push_u64(diag.dictionary_scan_us)
+    d.push_str(",\"candidate_verification_us\":")
+    d.push_u64(diag.candidate_verification_us)
+    d.push_str(",\"ranking_us\":")
+    d.push_u64(diag.ranking_us)
+    d.push_str("}}")
     .Some(json_ok_raw(d.view_of()))
 }
 

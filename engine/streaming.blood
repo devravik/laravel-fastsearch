@@ -2385,7 +2385,25 @@ priv fn merge_run_group(
 
             let sec12_offset = w.written
             let stored_cnt: u32 = if has_stored_docs { emitted_docs.to_u32() } else { 0 }
-            let stored_block_size: u64 = 64
+            let max_blob_len: u64 = 0
+            if has_stored_docs {
+                let mbi: u64 = 0
+                while mbi < stored_blobs.len() {
+                    let blen = stored_blobs[mbi].len()
+                    if blen > max_blob_len {
+                        max_blob_len = blen
+                    }
+                    mbi += 1
+                }
+            }
+            let entry_bound = max_blob_len + 4
+            let target_block_bytes: u64 = 8388608
+            let stored_block_size: u64 = if entry_bound * 64 <= target_block_bytes {
+                64
+            } else {
+                let fit = target_block_bytes / entry_bound
+                if fit == 0 { 1 } else { fit }
+            }
             let stored_flags: u16 = if has_stored_docs { 1 } else { 0 }
             w.write_u32_le(stored_cnt)?
             if has_stored_docs {

@@ -37,9 +37,12 @@ final readonly class ScoutModelMapper
         $sorts = [];
 
         $hasExplicitFilterSchema = $schema['filter_schema'] !== [];
+        $searchableLookup = $schema['searchable'] !== [] ? array_flip($schema['searchable']) : null;
         foreach ($array as $col => $val) {
             $colName = (string) $col;
-            $fields[$colName] = $this->toSearchableString($val);
+            if ($searchableLookup === null || isset($searchableLookup[$colName])) {
+                $fields[$colName] = $this->toSearchableString($val);
+            }
 
             $filterType = $schema['filter_schema'][$colName] ?? $this->inferType($val);
             if (isset($schema['filter_schema'][$colName]) || (! $hasExplicitFilterSchema && $this->isScalarFilterable($val))) {

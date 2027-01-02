@@ -92,4 +92,22 @@ final class DirectSearchTest extends TestCase
             $this->assertStringContainsString('authorization denied', $e->getMessage());
         }
     }
+
+    public function test_direct_search_normalizes_iso_date_strings_in_range_filters(): void
+    {
+        $this->fakeEngine->forcedSearchIds = ['5'];
+
+        $res = FastSearch::index('products')
+            ->search('')
+            ->whereBetween('created_at', ['2026-01-01T00:00:00Z', '2026-01-31T23:59:59Z'])
+            ->where('updated_at', '>=', '2026-01-15T00:00:00Z')
+            ->get(10);
+
+        $this->assertSame(['5'], $res->ids());
+        $filters = $this->fakeEngine->lastSearchFilters;
+        $this->assertSame('and', $filters['op'] ?? null);
+        $this->assertSame(1767225600, $filters['clauses'][0]['min'] ?? null);
+        $this->assertSame(1769903999, $filters['clauses'][0]['max'] ?? null);
+        $this->assertSame(1768435200, $filters['clauses'][1]['min'] ?? null);
+    }
 }

@@ -379,6 +379,9 @@ pub fn MappedSegment.read_stored_json_cached(
     } else {
         Option<str>.None
     }
+    if cache.blocks.len() >= 16 {
+        cache.blocks = Map.new()
+    }
     cache.blocks.insert(bidx, move entries)
     res
 }
@@ -1646,6 +1649,7 @@ pub fn MappedSegment.search_fuzzy_with_hidden_diag(
             let qt_ascii = is_ascii_str(qt)
             let qt_bytes = if qt_ascii && q_blen >= 3 { std.bytes.of_str(qt) } else { [] }
             let qt_mid: [u8] = if qt_ascii && cap == 2 && q_blen >= 10 { qt_bytes[4..6] } else { [] }
+            let qt_mask: u64 = if qt_ascii && q_blen >= 3 { ascii_char_mask(qt_bytes.view_of()) } else { 0 }
             let match_count: u64 = 0
             let single_d: u64 = 0
             let single_bonus: u64 = 0
@@ -1670,7 +1674,7 @@ pub fn MappedSegment.search_fuzzy_with_hidden_diag(
                         ei += 1
                         continue
                     }
-                    if qt_ascii && q_blen >= 3 && !ascii_fuzzy_bytes_may_match(traw, qt_bytes.view_of(), qt_mid, cap) {
+                    if qt_ascii && q_blen >= 3 && !ascii_fuzzy_bytes_may_match(traw, qt_bytes.view_of(), qt_mid, qt_mask, cap) {
                         ei += 1
                         continue
                     }
@@ -1992,6 +1996,7 @@ pub fn MappedSegment.search_fuzzy_with_hidden_diag(
             let qt_ascii = is_ascii_str(qt)
             let qt_bytes = if qt_ascii && q_blen >= 3 { std.bytes.of_str(qt) } else { [] }
             let qt_mid: [u8] = if qt_ascii && cap == 2 && q_blen >= 10 { qt_bytes[4..6] } else { [] }
+            let qt_mask: u64 = if qt_ascii && q_blen >= 3 { ascii_char_mask(qt_bytes.view_of()) } else { 0 }
             let bi: u64 = 0
             while bi < seg.term_blocks.len() {
                 let blk = seg.term_blocks[bi]
@@ -2007,7 +2012,7 @@ pub fn MappedSegment.search_fuzzy_with_hidden_diag(
                         ei += 1
                         continue
                     }
-                    if qt_ascii && q_blen >= 3 && !ascii_fuzzy_bytes_may_match(traw, qt_bytes.view_of(), qt_mid, cap) {
+                    if qt_ascii && q_blen >= 3 && !ascii_fuzzy_bytes_may_match(traw, qt_bytes.view_of(), qt_mid, qt_mask, cap) {
                         ei += 1
                         continue
                     }
@@ -4086,17 +4091,71 @@ priv fn mmap_union_prefix(seg: MappedSegment, data: [u8], prefix: str) -> Vec<u6
     acc
 }
 
-priv fn ascii_fuzzy_bytes_may_match(traw: [u8], qt_bytes: [u8], qt_mid: [u8], cap: u64) -> bool {
+@inline(always)
+priv fn ascii_byte_bit(b: u8) -> u64 {
+    if b >= 97 && b <= 122 {
+        return 1 << (b - 97).to_u64()
+    }
+    if b >= 48 && b <= 57 {
+        return 1 << (26 + (b - 48).to_u64())
+    }
+    1 << (36 + (b & 15).to_u64())
+}
+
+priv fn ascii_char_mask(bytes: [u8]) -> u64 {
+    let m: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        m = m | ascii_byte_bit(bytes[i])
+        i += 1
+    }
+    m
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn popcount_u64(v: u64) -> u64 {
+    let x = v - ((v >> 1) & 0x5555555555555555)
+    let y = (x & 0x3333333333333333) + ((x >> 2) & 0x3333333333333333)
+    let z = (y + (y >> 4)) & 0x0f0f0f0f0f0f0f0f
+    ((z.wrapping_mul(0x0101010101010101)) >> 56) & 0xff
+}
+
+priv fn ascii_fuzzy_bytes_may_match(traw: [u8], qt_bytes: [u8], qt_mid: [u8], qt_mask: u64, cap: u64) -> bool {
     let tlen = traw.len()
     let qlen = qt_bytes.len()
     if tlen < 2 || qlen < 3 {
         return true
     }
-    if qlen < 5 {
-        if cap == 1 {
+    // Check ASCII & compute char-presence bitmask in one pass.
+    // Non-ASCII terms fall back safely to full UTF-8 Damerau-Levenshtein.
+    let tmask: u64 = 0
+    let ti: u64 = 0
+    while ti < tlen {
+        let b = traw[ti]
+        if b >= 128 {
+            return true
+        }
+        tmask = tmask | ascii_byte_bit(b)
+        ti += 1
+    }
+    if tlen + cap < qlen || qlen + cap < tlen {
+        return false
+    }
+    let diff = qt_mask ^ tmask
+    let missing = popcount_u64(qt_mask & diff)
+    let extra = popcount_u64(tmask & diff)
+    if missing > cap || extra > cap {
+        return false
+    }
+    if cap == 1 {
+        if qlen < 5 {
             return traw[0] == qt_bytes[0] || traw[tlen - 1] == qt_bytes[qlen - 1]
         }
-        return true
+        if traw[0] == qt_bytes[0] && traw[1] == qt_bytes[1] {
+            return true
+        }
+        return traw[tlen - 2] == qt_bytes[qlen - 2] && traw[tlen - 1] == qt_bytes[qlen - 1]
     }
     if traw[0] == qt_bytes[0] && traw[1] == qt_bytes[1] {
         return true
@@ -4104,13 +4163,10 @@ priv fn ascii_fuzzy_bytes_may_match(traw: [u8], qt_bytes: [u8], qt_mid: [u8], ca
     if traw[tlen - 2] == qt_bytes[qlen - 2] && traw[tlen - 1] == qt_bytes[qlen - 1] {
         return true
     }
-    if cap == 2 && !qt_mid.is_empty() {
+    if !qt_mid.is_empty() {
         return std.bytes.find(traw, 0, tlen, qt_mid) < tlen
     }
-    if cap == 2 && qlen < 10 {
-        return true
-    }
-    false
+    true
 }
 
 priv fn mmap_term_dict_substring_docs(
@@ -5042,6 +5098,7 @@ pub fn MappedSegment.export_live_docs_range(
     let out: Vec<ExportedDoc> = []
     let r = std.bytes.Reader.new(data[start_off..seg.docs_end])
     let skeys = seg.sort_columns.keys_view()
+    let stored_cache = StoredBlockCache.new()
     while r.remaining() > 0 {
         let internal_id = r.u64_le() ?? fail StorageError.Malformed
         if internal_id > max_internal_id {
@@ -5112,7 +5169,7 @@ pub fn MappedSegment.export_live_docs_range(
                 }
                 ski += 1
             }
-            let stored = seg.read_stored_json(data, internal_id) ?? ""
+            let stored = seg.read_stored_json_cached(data, internal_id, mut stored_cache) ?? ""
             out.push(ExportedDoc {
                 external_id: ext_id,
                 fields: fields,

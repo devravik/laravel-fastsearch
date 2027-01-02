@@ -790,6 +790,8 @@ test "fuzzy pigeonhole pruning never drops boundary-crossing adjacent transposit
 
             // Review repro: "abcdef" vs "abdcef" (distance 1 transposition crossing old split)
             let r6 = mf.seg.search_fuzzy(data, "abcdef", ["name"], 1, 10)
+            // Genuine d=2 with edits at BOTH ends ("xbcdey" vs "abcdef")
+            let r6_ends = mf.seg.search_fuzzy(data, "xbcdey", ["name"], 2, 10)
             // Every boundary swap of "abcdefg" (len 7, distance 1)
             let r7 = mf.seg.search_fuzzy(data, "abcdefg", ["name"], 1, 10)
             // Len-11 double transposition crossing both gaps (distance 2)
@@ -801,6 +803,7 @@ test "fuzzy pigeonhole pruning never drops boundary-crossing adjacent transposit
 
             let _ = MappedFile.close(move mf)
             assert r6.total_candidates == 2
+            assert r6_ends.total_candidates == 1 && r6_ends.ids[0] == "1"
             assert r7.total_candidates == 2
             assert r11.total_candidates == 1 && r11.ids[0] == "3"
             assert ru1.total_candidates == 1 && ru1.ids[0] == "4"
@@ -866,7 +869,24 @@ test "zstd stored blocks support cached reads adaptive sizing and corrupt payloa
             assert s1.starts_with("{\"id\":1,\"pad\":\"")
             assert s2.starts_with("{\"id\":2,\"pad\":\"")
             assert s70.starts_with("{\"id\":70,\"pad\":\"")
+            assert cache.blocks.len() <= 16
+            let empty_skip: Map<str, bool> = Map.new()
+            let exported_opt: Option<Vec<ExportedDoc>> = try {
+                Option.Some(mf.seg.export_live_docs(data, empty_skip)?)
+            } catch {
+                StorageError.Truncated => Option<Vec<ExportedDoc>>.None
+                StorageError.BadMagic => Option<Vec<ExportedDoc>>.None
+                StorageError.UnsupportedVersion => Option<Vec<ExportedDoc>>.None
+                StorageError.LengthMismatch => Option<Vec<ExportedDoc>>.None
+                StorageError.ChecksumMismatch => Option<Vec<ExportedDoc>>.None
+                StorageError.Malformed => Option<Vec<ExportedDoc>>.None
+                StorageError.LimitExceeded => Option<Vec<ExportedDoc>>.None
+            }
             let _ = MappedFile.close(move mf)
+            let exported = exported_opt ?? []
+            assert exported.len() == 70
+            assert exported[0].stored_json.starts_with("{\"id\":1,\"pad\":\"")
+            assert exported[69].stored_json.starts_with("{\"id\":70,\"pad\":\"")
 
             // 2. Corrupt compressed block bytes must be caught by CRC32C at open time AND fail safely in read_stored_json_cached
             let raw_bytes = std.sys.Fs.read(fss_path)?

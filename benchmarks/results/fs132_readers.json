@@ -1,15 +1,15 @@
 {
-    "timestamp_utc": "2027-01-01T09:56:17Z",
+    "timestamp_utc": "2027-01-02T08:42:46Z",
     "dataset_docs": 100000,
     "queries_per_worker": 250,
     "runs": {
         "1": {
             "concurrency": 1,
             "total_queries": 250,
-            "wall_ms": 38.46,
-            "qps": 6500.4,
-            "p50_ms": 0.031,
-            "p95_ms": 0.05,
+            "wall_ms": 40.86,
+            "qps": 6119.1,
+            "p50_ms": 0.034,
+            "p95_ms": 0.052,
             "p99_ms": 0.083,
             "all_ok": true
         },
@@ -17,30 +17,30 @@
             "concurrency": 2,
             "total_queries": 500,
             "wall_ms": 39.08,
-            "qps": 12793.9,
-            "p50_ms": 0.032,
-            "p95_ms": 0.049,
-            "p99_ms": 0.066,
+            "qps": 12793.8,
+            "p50_ms": 0.033,
+            "p95_ms": 0.045,
+            "p99_ms": 0.079,
             "all_ok": true
         },
         "4": {
             "concurrency": 4,
             "total_queries": 1000,
-            "wall_ms": 46.8,
-            "qps": 21369,
+            "wall_ms": 49.67,
+            "qps": 20132.5,
             "p50_ms": 0.058,
-            "p95_ms": 0.084,
-            "p99_ms": 0.121,
+            "p95_ms": 0.088,
+            "p99_ms": 0.105,
             "all_ok": true
         },
         "8": {
             "concurrency": 8,
             "total_queries": 2000,
-            "wall_ms": 62.24,
-            "qps": 32134.6,
-            "p50_ms": 0.081,
-            "p95_ms": 0.178,
-            "p99_ms": 0.239,
+            "wall_ms": 68.02,
+            "qps": 29404.7,
+            "p50_ms": 0.105,
+            "p95_ms": 0.189,
+            "p99_ms": 0.312,
             "all_ok": true
         }
     }

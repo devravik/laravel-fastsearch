@@ -102,11 +102,11 @@ final class ScoutQueryMapper
         if ($operator === '<=' && (is_int($value) || is_float($value))) {
             return ['field' => $field, 'op' => 'range', 'min' => null, 'max' => $value];
         }
-        if ($operator === '>' && is_int($value)) {
-            return ['field' => $field, 'op' => 'range', 'min' => $value + 1, 'max' => null];
+        if ($operator === '>' && (is_int($value) || is_float($value))) {
+            return ['field' => $field, 'op' => 'range', 'min' => is_int($value) ? $value + 1 : $value + 1e-9, 'max' => null];
         }
-        if ($operator === '<' && is_int($value)) {
-            return ['field' => $field, 'op' => 'range', 'min' => null, 'max' => $value - 1];
+        if ($operator === '<' && (is_int($value) || is_float($value))) {
+            return ['field' => $field, 'op' => 'range', 'min' => null, 'max' => is_int($value) ? $value - 1 : $value - 1e-9];
         }
 
         return null;

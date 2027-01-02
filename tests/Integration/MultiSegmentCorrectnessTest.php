@@ -201,6 +201,40 @@ final class MultiSegmentCorrectnessTest extends TestCase
         $this->assertSame(9, $res['total_candidates']);
     }
 
+    public function test_cross_segment_float_range_tenant_filter_and_global_fuzzy_ranking(): void
+    {
+        $engine = new SocketEngine(new SocketConnection($this->socketPath, 5000));
+
+        // Segment 0: float prices + tenant_id
+        $engine->indexBatch('m24_filters', [
+            ['id' => 1, 'fields' => ['title' => 'Electronics Laptop'], 'filters' => ['tenant_id' => 1, 'price' => 199.99], 'sorts' => ['price' => 199.99]],
+            ['id' => 2, 'fields' => ['title' => 'Elecronics Tablet'], 'filters' => ['tenant_id' => 2, 'price' => 249.50], 'sorts' => ['price' => 249.50]],
+        ], ['tenant_id' => 'integer', 'price' => 'float'], ['price' => 'float']);
+        $engine->commit('m24_filters');
+
+        // Segment 1: integer price + missing price on id=4 + exact fuzzy match
+        $engine->indexBatch('m24_filters', [
+            ['id' => 3, 'fields' => ['title' => 'Electronics Phone'], 'filters' => ['tenant_id' => 1, 'price' => 200], 'sorts' => ['price' => 200]],
+            ['id' => 4, 'fields' => ['title' => 'Cable'], 'filters' => ['tenant_id' => 1]],
+        ], ['tenant_id' => 'integer', 'price' => 'integer'], ['price' => 'integer']);
+        $engine->commit('m24_filters');
+
+        // Tenant filter across both segments
+        $t1 = $engine->search('m24_filters', '', 'contains', [], 10, ['field' => 'tenant_id', 'op' => 'eq', 'value' => 1], false, [], 0, true, false);
+        $this->assertSame(3, $t1['total_candidates']);
+        $this->assertEqualsCanonicalizing(['1', '3', '4'], $t1['ids']);
+
+        // Cross-segment float/integer range filter
+        $range = $engine->search('m24_filters', '', 'contains', [], 10, ['field' => 'price', 'op' => 'range', 'min' => 150.0, 'max' => 220.0], false, [['field' => 'price', 'direction' => 'asc']], 0, true, false);
+        $this->assertSame(['1', '3'], $range['ids']);
+
+        // Multi-segment fuzzy search: top-1 returns without CandidateLimitExceededException
+        $fuzzy = $engine->fuzzy('m24_filters', 'Electronics', ['title'], 1, 1);
+        $this->assertCount(1, $fuzzy['ids']);
+        $this->assertGreaterThanOrEqual(2, $fuzzy['total_candidates']);
+        $this->assertFalse($fuzzy['truncated']);
+    }
+
     private function startDaemon(string $binary): void
     {
         $cmd = escapeshellarg($binary).' --socket '.escapeshellarg($this->socketPath).' --index-path '.escapeshellarg($this->indexPath);

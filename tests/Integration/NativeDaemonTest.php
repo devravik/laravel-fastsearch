@@ -495,10 +495,15 @@ final class NativeDaemonTest extends TestCase
         $this->assertSame(['1', '2', '4'], $ranked['ids']);
         $this->assertGreaterThan($ranked['scores'][1], $ranked['scores'][0]);
 
-        // Limit enforcement throws CandidateLimitExceededException when truncated
+        // Top-K result limit returns top 1 without throwing; exceeding MAX_CANDIDATE_LIMIT throws
+        $topOne = $engine->fuzzy('fuzzy_products', 'iphone', ['name'], 1, 1);
+        $this->assertSame(['1'], $topOne['ids']);
+        $this->assertGreaterThanOrEqual(3, $topOne['total_candidates']);
+        $this->assertFalse($topOne['truncated']);
+
         try {
-            $engine->fuzzy('fuzzy_products', 'iphone', ['name'], 1, 1);
-            $this->fail('Expected CandidateLimitExceededException when limit < matches');
+            $engine->fuzzy('fuzzy_products', 'iphone', ['name'], 1, 50001);
+            $this->fail('Expected CandidateLimitExceededException when limit exceeds MAX_CANDIDATE_LIMIT');
         } catch (CandidateLimitExceededException $e) {
             $this->assertStringContainsString('exceeded', $e->getMessage());
         }

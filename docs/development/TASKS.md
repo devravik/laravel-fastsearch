@@ -304,3 +304,13 @@
 - `FS-218` - Add multi-segment correctness regression tests (`MultiSegmentCorrectnessTest.php`, `DocumentIdNormalizationTest.php`) (DONE)
 - `FS-219` - Add multi-segment performance regression tests (`benchmarks/scenarios/m23_multisegment_perf.php`) (DONE)
 - `FS-220` - Verify 100K, 260K, 1M and 10M scalability (`m23_multisegment_perf.php` 268K multi-segment verified; 1M/10M single-segment baselines preserved) (DONE)
+
+## M24 - Production Performance & Reliability Hardening (`P0`)
+
+- `FS-221`–`FS-223` - Fix numeric range, tenant, and combined filter correctness across segments (`parse_filter_expr` per-segment, `filter_bound_to_i64` string/float/int handling, `ScoutModelMapper` `tenant_column` + decimal float inference, `>`/`<` float bounds) (DONE)
+- `FS-224`, `FS-226` - Fix `SyncWorker` filter/sort schema forwarding and verify sorting/ranking (DONE)
+- `FS-225` - Fix fuzzy search top-K without false truncation and global multi-segment fuzzy ranking (`DirectSearchBuilder::fuzzy()`, `SocketEngine::fuzzy()`, `handle_fuzzy_snapshot`) (DONE)
+- `FS-227`–`FS-232` - Separate independent `compaction_worker_loop` (`compact_ch`), deduplicate pending jobs (`pending_compacts`), tiered delta-segment compaction, atomic `publish_compacted` splicing (DONE: 35 incremental commits at `0.269 ms` p50, `0.466 ms` max)
+- `FS-233`, `FS-234` - Verify native concurrent reader scaling (`fs132_concurrent_readers.php`: `6,119` -> `29,405 QPS` across 1..8 readers, `all_ok: true`) (DONE)
+- `FS-235` - Implement bounded top-K sorting (`mmap_select_top_k_sorted_indices`, `price_sort_ms: 2.273 ms` over 52K matches) (DONE)
+- `FS-240`–`FS-245` - Chunked 4,096-doc streaming compaction (`export_live_docs_range`), `smaps_rollup` memory profiling (`332.43 MB` -> `332.91 MB` across 35 commits + compaction), and regression tests (DONE)

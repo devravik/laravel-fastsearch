@@ -99,8 +99,15 @@ final readonly class SyncWorker
                     }
                 }
 
+                $config = $this->registry->configurationFor($model);
+
                 if ($documents !== []) {
-                    $this->engine->indexBatch($indexName, $documents);
+                    $this->engine->indexBatch(
+                        $indexName,
+                        $documents,
+                        $config['filterable_types'],
+                        $config['sortable_types'],
+                    );
                 }
 
                 if ($deleteIds !== []) {

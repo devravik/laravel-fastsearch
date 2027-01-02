@@ -55,6 +55,17 @@ final readonly class ScoutModelMapper
             $filters['__soft_deleted'] = (int) $array['__soft_deleted'];
         }
 
+        // Ensure tenant_column is indexed if present on the model
+        $tenantCfg = $this->settings->tenantConfigFor($model, $indexName);
+        $tenantCol = $tenantCfg['tenant_column'];
+        if (! array_key_exists($tenantCol, $filters)) {
+            $tenantAttr = $model->getAttribute($tenantCol);
+            if (is_int($tenantAttr) || is_string($tenantAttr)) {
+                $tenantType = $schema['filter_schema'][$tenantCol] ?? $this->inferType($tenantAttr);
+                $filters[$tenantCol] = $this->coerceTyped($tenantAttr, $tenantType);
+            }
+        }
+
         $doc = [
             'id' => is_scalar($key) ? (string) $key : '',
             'fields' => $fields,
@@ -135,6 +146,9 @@ final readonly class ScoutModelMapper
             return 'integer';
         }
         if (is_float($val)) {
+            return 'float';
+        }
+        if (is_string($val) && preg_match('/^-?\d+\.\d+$/', $val) === 1) {
             return 'float';
         }
 

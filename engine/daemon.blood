@@ -64,9 +64,89 @@ pub struct SnapshotMeta {
     pub total_hidden_count: u64,
 }
 
+pub linear struct CachedMap {
+    pub path: str,
+    pub map: std.ReadMap,
+}
+
+priv fn close_cached_maps(mut maps: Vec<CachedMap>) {
+    let drained = std.mem.replace(mut maps, Vec.new_linear<CachedMap>())
+    let _ = drained.drain_with { move cm =>
+        let CachedMap { map, .. } = cm
+        let _ = close_map_quiet(move map)
+    }
+}
+
+priv fn find_cached_map_pos(maps: [CachedMap], path: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < maps.len() {
+        if maps[i].path == path {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn ensure_cached_map(mut maps: Vec<CachedMap>, path: str) -> Option<u64> needs { std.os.Libc } {
+    if find_cached_map_pos(maps.view_of(), path) is .Some(pos) {
+        return .Some(pos)
+    }
+    let m_opt: Option<std.ReadMap> = try {
+        Option.Some(std.os.mmap_ro(path)?)
+    } catch {
+        std.os.Errno { .. } => Option<std.ReadMap>.None
+    }
+    let rm = match m_opt {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if maps.len() >= 64 {
+        let prev = std.mem.replace(mut maps, Vec.new_linear<CachedMap>())
+        let next = Vec.new_linear<CachedMap>()
+        let dropped_one = false
+        let _ = prev.drain_with { move cm =>
+            if !dropped_one {
+                dropped_one = true
+                let CachedMap { map, .. } = cm
+                let _ = close_map_quiet(move map)
+            } else {
+                next.push_linear(move cm)
+            }
+        }
+        let empty = std.mem.replace(mut maps, move next)
+        let _ = empty.drain_with { move cm =>
+            let CachedMap { map, .. } = cm
+            let _ = close_map_quiet(move map)
+        }
+    }
+    let idx = maps.len()
+    maps.push_linear(CachedMap { path: path.clone(), map: move rm })
+    .Some(idx)
+}
+
+priv fn prune_stale_cached_maps(mut maps: Vec<CachedMap>) needs { std.sys.Fs } {
+    let prev = std.mem.replace(mut maps, Vec.new_linear<CachedMap>())
+    let next = Vec.new_linear<CachedMap>()
+    let _ = prev.drain_with { move cm =>
+        let alive = std.sys.Fs.exists(cm.path) ?? false
+        if alive {
+            next.push_linear(move cm)
+        } else {
+            let CachedMap { map, .. } = cm
+            let _ = close_map_quiet(move map)
+        }
+    }
+    let empty = std.mem.replace(mut maps, move next)
+    let _ = empty.drain_with { move cm =>
+        let CachedMap { map, .. } = cm
+        let _ = close_map_quiet(move map)
+    }
+}
+
 pub linear struct SnapshotEntry {
     pub name: str,
-    pub segs: Vec<std.sync.Shared<std.sync.Mutex<MappedSegment>>>,
+    pub segs: Vec<std.sync.Shared<MappedSegment>>,
     pub meta: std.sync.Shared<SnapshotMeta>,
     pub generation: u64,
 }
@@ -76,6 +156,8 @@ pub linear struct SnapshotRegistry {
     pub jobs: Vec<JobRecord>,
     pub next_job_id: u64,
     pub timings: MaintenanceTimings,
+    pub map_epoch: u64,
+    pub drop_epoch: u64,
 }
 
 pub fn SnapshotRegistry.new() -> SnapshotRegistry {
@@ -84,6 +166,8 @@ pub fn SnapshotRegistry.new() -> SnapshotRegistry {
         jobs: [],
         next_job_id: 1,
         timings: MaintenanceTimings.zero(),
+        map_epoch: 0,
+        drop_epoch: 0,
     }
 }
 
@@ -107,7 +191,7 @@ pub linear struct DaemonState {
     pub index_path: str,
     pub indexes: Map<str, SearchIndex>,
     pub builders: Map<str, StreamingBuilder>,
-    pub mapped: Vec<MappedSegment>,
+    pub mapped: Vec<MappedFile>,
     pub streaming_config: StreamingConfig,
     pub next_build_id: u64,
     pub should_stop: bool,
@@ -122,7 +206,7 @@ pub fn DaemonState.with_config(index_path: str, cfg: StreamingConfig) -> DaemonS
         index_path: index_path.clone(),
         indexes: Map.new(),
         builders: Map.new(),
-        mapped: Vec.new_linear<MappedSegment>(),
+        mapped: Vec.new_linear<MappedFile>(),
         streaming_config: cfg.normalized(),
         next_build_id: 1,
         should_stop: false,
@@ -148,16 +232,16 @@ priv fn abort_all_builders(mut state: DaemonState) needs { std.sys.Fs } {
 }
 
 priv fn close_all_mapped(mut state: DaemonState) {
-    let drained = std.mem.replace(mut state.mapped, Vec.new_linear<MappedSegment>())
-    let _ = drained.drain_with { move seg =>
-        let _ = MappedSegment.close(move seg)
+    let drained = std.mem.replace(mut state.mapped, Vec.new_linear<MappedFile>())
+    let _ = drained.drain_with { move mf =>
+        let _ = MappedFile.close(move mf)
     }
 }
 
-priv fn find_mapped_pos(mapped: [MappedSegment], name: str) -> Option<u64> {
+priv fn find_mapped_pos(mapped: [MappedFile], name: str) -> Option<u64> {
     let i: u64 = 0
     while i < mapped.len() {
-        if mapped[i].name == name {
+        if mapped[i].seg.name == name {
             return .Some(i)
         }
         i += 1
@@ -166,25 +250,25 @@ priv fn find_mapped_pos(mapped: [MappedSegment], name: str) -> Option<u64> {
 }
 
 priv fn remove_mapped(mut state: DaemonState, name: str) {
-    let prev = std.mem.replace(mut state.mapped, Vec.new_linear<MappedSegment>())
-    let next = Vec.new_linear<MappedSegment>()
-    let _ = prev.drain_with { move seg =>
-        if seg.name == name {
-            let _ = MappedSegment.close(move seg)
+    let prev = std.mem.replace(mut state.mapped, Vec.new_linear<MappedFile>())
+    let next = Vec.new_linear<MappedFile>()
+    let _ = prev.drain_with { move mf =>
+        if mf.seg.name == name {
+            let _ = MappedFile.close(move mf)
         } else {
-            next.push_linear(move seg)
+            next.push_linear(move mf)
         }
     }
     let empty = std.mem.replace(mut state.mapped, move next)
-    let _ = empty.drain_with { move seg =>
-        let _ = MappedSegment.close(move seg)
+    let _ = empty.drain_with { move mf =>
+        let _ = MappedFile.close(move mf)
     }
 }
 
-priv fn install_mapped(mut state: DaemonState, move seg: MappedSegment) {
-    let target = seg.name.clone()
+priv fn install_mapped(mut state: DaemonState, move mf: MappedFile) {
+    let target = mf.seg.name.clone()
     remove_mapped(mut state, target)
-    state.mapped.push_linear(move seg)
+    state.mapped.push_linear(move mf)
 }
 
 priv fn total_loaded_indexes(state: DaemonState) -> u64 {
@@ -397,22 +481,20 @@ priv fn lookup_job_status_json(
     }
 }
 
-priv fn release_snapshot(move snap: std.sync.Shared<std.sync.Mutex<MappedSegment>>) {
-    std.sync.Shared.release_mutex_with(move snap, |move seg| {
-        let _ = MappedSegment.close(move seg)
-    })
+priv fn release_snapshot(move snap: std.sync.Shared<MappedSegment>) {
+    std.sync.Shared.release(move snap)
 }
 
-priv fn release_snapshot_list(move segs: Vec<std.sync.Shared<std.sync.Mutex<MappedSegment>>>) {
+priv fn release_snapshot_list(move segs: Vec<std.sync.Shared<MappedSegment>>) {
     let _ = segs.drain_with { move seg =>
         release_snapshot(move seg)
     }
 }
 
 priv fn share_snapshot_list(
-    segs: [std.sync.Shared<std.sync.Mutex<MappedSegment>>],
-) -> Vec<std.sync.Shared<std.sync.Mutex<MappedSegment>>> {
-    let out: Vec<std.sync.Shared<std.sync.Mutex<MappedSegment>>> = Vec.new_linear<std.sync.Shared<std.sync.Mutex<MappedSegment>>>()
+    segs: [std.sync.Shared<MappedSegment>],
+) -> Vec<std.sync.Shared<MappedSegment>> {
+    let out: Vec<std.sync.Shared<MappedSegment>> = Vec.new_linear<std.sync.Shared<MappedSegment>>()
     let i: u64 = 0
     while i < segs.len() {
         out.push_linear(std.sync.Shared.share(segs[i]))
@@ -433,9 +515,11 @@ priv fn find_snapshot_pos(entries: [SnapshotEntry], name: str) -> Option<u64> {
 }
 
 priv fn compute_hidden_docs(
-    segs: [std.sync.Shared<std.sync.Mutex<MappedSegment>>],
+    index_path: str,
+    segs: [std.sync.Shared<MappedSegment>],
+    seg_names: [str],
     deleted_ids: [str],
-) -> Vec<Vec<u64>> {
+) -> Vec<Vec<u64>> needs { std.os.Libc } {
     let n = segs.len()
     if n == 0 {
         return []
@@ -453,10 +537,25 @@ priv fn compute_hidden_docs(
     let rev = n
     while rev > 0 {
         rev -= 1
-        let h_ids = std.sync.Shared.with_mutex(segs[rev], |mut seg| seg.collect_hidden_for_set(seen))
-        rev_hidden.push(move h_ids)
-        if rev > 0 {
-            std.sync.Shared.with_mutex(segs[rev], |mut seg| seg.collect_active_ext_ids_into(mut seen))
+        let sp = std.path.join(index_path, seg_names[rev])
+        let rm_opt: Option<std.ReadMap> = try {
+            Option.Some(std.os.mmap_ro(sp)?)
+        } catch {
+            std.os.Errno { .. } => Option<std.ReadMap>.None
+        }
+        match rm_opt {
+            .Some(rm) => {
+                let data = rm.view_of()
+                let h_ids = std.sync.Shared.with(segs[rev], |seg| seg.collect_hidden_for_set(data, seen))
+                rev_hidden.push(move h_ids)
+                if rev > 0 {
+                    std.sync.Shared.with(segs[rev], |seg| seg.collect_active_ext_ids_into(data, mut seen))
+                }
+                let _ = close_map_quiet(move rm)
+            }
+            .None => {
+                rev_hidden.push([])
+            }
         }
     }
     let out: Vec<Vec<u64>> = Vec.with_capacity(n)
@@ -479,7 +578,7 @@ priv fn clone_hidden_docs(hidden: [Vec<u64>]) -> Vec<Vec<u64>> {
 }
 
 priv fn release_snapshot_bundle(
-    move segs: Vec<std.sync.Shared<std.sync.Mutex<MappedSegment>>>,
+    move segs: Vec<std.sync.Shared<MappedSegment>>,
     move meta: std.sync.Shared<SnapshotMeta>,
 ) {
     std.sync.Shared.release(move meta)
@@ -520,31 +619,46 @@ priv fn insert_sorted_unique_u64(mut xs: Vec<u64>, val: u64) {
 }
 
 priv fn compute_hidden_with_new_deletes(
-    segs: [std.sync.Shared<std.sync.Mutex<MappedSegment>>],
+    index_path: str,
+    segs: [std.sync.Shared<MappedSegment>],
+    seg_names: [str],
     prev_hidden: [Vec<u64>],
     new_deleted_ids: [str],
-) -> Vec<Vec<u64>> {
+) -> Vec<Vec<u64>> needs { std.os.Libc } {
     let out = clone_hidden_docs(prev_hidden)
     while out.len() < segs.len() {
         out.push([])
     }
     let si: u64 = 0
     while si < segs.len() {
-        let found: Vec<u64> = std.sync.Shared.with_mutex(segs[si], |mut seg| {
-            let ids: Vec<u64> = []
-            let di: u64 = 0
-            while di < new_deleted_ids.len() {
-                if seg.lookup_internal_id_by_ext_id(new_deleted_ids[di]) is .Some(iid) {
-                    ids.push(iid)
+        let sp = std.path.join(index_path, seg_names[si])
+        let rm_opt: Option<std.ReadMap> = try {
+            Option.Some(std.os.mmap_ro(sp)?)
+        } catch {
+            std.os.Errno { .. } => Option<std.ReadMap>.None
+        }
+        match rm_opt {
+            .Some(rm) => {
+                let data = rm.view_of()
+                let found: Vec<u64> = std.sync.Shared.with(segs[si], |seg| {
+                    let ids: Vec<u64> = []
+                    let di: u64 = 0
+                    while di < new_deleted_ids.len() {
+                        if seg.lookup_internal_id_by_ext_id(data, new_deleted_ids[di]) is .Some(iid) {
+                            ids.push(iid)
+                        }
+                        di += 1
+                    }
+                    ids
+                })
+                let _ = close_map_quiet(move rm)
+                let fi: u64 = 0
+                while fi < found.len() {
+                    insert_sorted_unique_u64(mut out[si], found[fi])
+                    fi += 1
                 }
-                di += 1
             }
-            ids
-        })
-        let fi: u64 = 0
-        while fi < found.len() {
-            insert_sorted_unique_u64(mut out[si], found[fi])
-            fi += 1
+            .None => {}
         }
         si += 1
     }
@@ -552,48 +666,77 @@ priv fn compute_hidden_with_new_deletes(
 }
 
 priv fn compute_hidden_with_appended_segment(
-    segs: [std.sync.Shared<std.sync.Mutex<MappedSegment>>],
+    index_path: str,
+    segs: [std.sync.Shared<MappedSegment>],
+    seg_names: [str],
     prev_hidden: [Vec<u64>],
     new_seg_ext_ids: [str],
     deleted_ids: [str],
-) -> Vec<Vec<u64>> {
+) -> Vec<Vec<u64>> needs { std.os.Libc } {
     let out = clone_hidden_docs(prev_hidden)
     let last_idx = segs.len() - 1
     let si: u64 = 0
     while si < last_idx {
-        let found: Vec<u64> = std.sync.Shared.with_mutex(segs[si], |mut seg| {
-            let ids: Vec<u64> = []
-            let ei: u64 = 0
-            while ei < new_seg_ext_ids.len() {
-                if seg.lookup_internal_id_by_ext_id(new_seg_ext_ids[ei]) is .Some(iid) {
-                    ids.push(iid)
+        let sp = std.path.join(index_path, seg_names[si])
+        let rm_opt: Option<std.ReadMap> = try {
+            Option.Some(std.os.mmap_ro(sp)?)
+        } catch {
+            std.os.Errno { .. } => Option<std.ReadMap>.None
+        }
+        match rm_opt {
+            .Some(rm) => {
+                let data = rm.view_of()
+                let found: Vec<u64> = std.sync.Shared.with(segs[si], |seg| {
+                    let ids: Vec<u64> = []
+                    let ei: u64 = 0
+                    while ei < new_seg_ext_ids.len() {
+                        if seg.lookup_internal_id_by_ext_id(data, new_seg_ext_ids[ei]) is .Some(iid) {
+                            ids.push(iid)
+                        }
+                        ei += 1
+                    }
+                    ids
+                })
+                let _ = close_map_quiet(move rm)
+                let fi: u64 = 0
+                while fi < found.len() {
+                    insert_sorted_unique_u64(mut out[si], found[fi])
+                    fi += 1
                 }
-                ei += 1
             }
-            ids
-        })
-        let fi: u64 = 0
-        while fi < found.len() {
-            insert_sorted_unique_u64(mut out[si], found[fi])
-            fi += 1
+            .None => {}
         }
         si += 1
     }
     let new_hidden: Vec<u64> = if deleted_ids.is_empty() {
         []
     } else {
-        std.sync.Shared.with_mutex(segs[last_idx], |mut seg| {
-            let ids: Vec<u64> = []
-            let di: u64 = 0
-            while di < deleted_ids.len() {
-                if seg.lookup_internal_id_by_ext_id(deleted_ids[di]) is .Some(iid) {
-                    ids.push(iid)
-                }
-                di += 1
+        let sp = std.path.join(index_path, seg_names[last_idx])
+        let rm_opt: Option<std.ReadMap> = try {
+            Option.Some(std.os.mmap_ro(sp)?)
+        } catch {
+            std.os.Errno { .. } => Option<std.ReadMap>.None
+        }
+        match rm_opt {
+            .Some(rm) => {
+                let data = rm.view_of()
+                let res = std.sync.Shared.with(segs[last_idx], |seg| {
+                    let ids: Vec<u64> = []
+                    let di: u64 = 0
+                    while di < deleted_ids.len() {
+                        if seg.lookup_internal_id_by_ext_id(data, deleted_ids[di]) is .Some(iid) {
+                            ids.push(iid)
+                        }
+                        di += 1
+                    }
+                    ids.sort()
+                    ids
+                })
+                let _ = close_map_quiet(move rm)
+                res
             }
-            ids.sort()
-            ids
-        })
+            .None => [],
+        }
     }
     out.push(move new_hidden)
     out
@@ -603,7 +746,7 @@ priv fn acquire_snapshot_bundle(
     reg_lock: view std.sync.Shared<std.sync.Mutex<SnapshotRegistry>>,
     index_path: str,
     name: str,
-) -> Option<(Vec<std.sync.Shared<std.sync.Mutex<MappedSegment>>>, std.sync.Shared<SnapshotMeta>, u64)> needs { std.sys.Fs, std.os.Libc } {
+) -> Option<(Vec<std.sync.Shared<MappedSegment>>, std.sync.Shared<SnapshotMeta>, u64)> needs { std.sys.Fs, std.os.Libc } {
     let existing = std.sync.Shared.with_mutex(reg_lock, |mut reg| {
         if find_snapshot_pos(reg.snapshots.view_of(), name) is .Some(pos) {
             let shared_list = share_snapshot_list(reg.snapshots[pos].segs.view_of())
@@ -633,7 +776,7 @@ priv fn acquire_snapshot_bundle(
         std.sys.IoError { .. } => Option.None
     }
 
-    let segs = Vec.new_linear<std.sync.Shared<std.sync.Mutex<MappedSegment>>>()
+    let segs = Vec.new_linear<std.sync.Shared<MappedSegment>>()
     let seg_names: Vec<str> = []
     let deleted_ids: Vec<str> = []
     let gen: u64 = 1
@@ -646,8 +789,8 @@ priv fn acquire_snapshot_bundle(
             while si < m.segments.len() {
                 let sname = m.segments[si].clone()
                 let spath = std.path.join(index_path, sname)
-                let seg_opt: Option<MappedSegment> = try {
-                    Option.Some(MappedSegment.open_path(name, spath, gen)?)
+                let seg_opt: Option<MappedFile> = try {
+                    Option.Some(MappedFile.open_path(name, spath, gen)?)
                 } catch {
                     StorageError.Truncated => Option.None
                     StorageError.BadMagic => Option.None
@@ -659,9 +802,11 @@ priv fn acquire_snapshot_bundle(
                     std.os.Errno { .. } => Option.None
                 }
                 match seg_opt {
-                    .Some(s) => {
+                    .Some(mf) => {
+                        let MappedFile { seg: s, map: m_rm } = mf
+                        let _ = close_map_quiet(move m_rm)
                         seg_names.push(move sname)
-                        segs.push_linear(std.sync.Shared.new_mutex(move s))
+                        segs.push_linear(std.sync.Shared.new(move s))
                     }
                     .None => {
                         release_snapshot_list(move segs)
@@ -680,8 +825,8 @@ priv fn acquire_snapshot_bundle(
                 release_snapshot_list(move segs)
                 return .None
             }
-            let seg_opt: Option<MappedSegment> = try {
-                Option.Some(MappedSegment.open_path(name, legacy, 1)?)
+            let seg_opt: Option<MappedFile> = try {
+                Option.Some(MappedFile.open_path(name, legacy, 1)?)
             } catch {
                 StorageError.Truncated => Option.None
                 StorageError.BadMagic => Option.None
@@ -693,9 +838,11 @@ priv fn acquire_snapshot_bundle(
                 std.os.Errno { .. } => Option.None
             }
             match seg_opt {
-                .Some(s) => {
+                .Some(mf) => {
+                    let MappedFile { seg: s, map: m_rm } = mf
+                    let _ = close_map_quiet(move m_rm)
                     seg_names.push("${name}.fss")
-                    segs.push_linear(std.sync.Shared.new_mutex(move s))
+                    segs.push_linear(std.sync.Shared.new(move s))
                 }
                 .None => {
                     release_snapshot_list(move segs)
@@ -710,7 +857,7 @@ priv fn acquire_snapshot_bundle(
         return .None
     }
 
-    let computed_hidden = compute_hidden_docs(segs.view_of(), deleted_ids.view_of())
+    let computed_hidden = compute_hidden_docs(index_path, segs.view_of(), seg_names.view_of(), deleted_ids.view_of())
     let total_hidden = count_hidden_total(computed_hidden.view_of())
     let new_meta = std.sync.Shared.new(SnapshotMeta {
         seg_names: seg_names,
@@ -735,7 +882,7 @@ priv fn acquire_snapshot_bundle(
             })
             (
                 (shared_ret, move meta_ret, gen),
-                Option<Vec<std.sync.Shared<std.sync.Mutex<MappedSegment>>>>.None,
+                Option<Vec<std.sync.Shared<MappedSegment>>>.None,
                 Option<std.sync.Shared<SnapshotMeta>>.None,
             )
         }
@@ -754,7 +901,7 @@ priv fn acquire_snapshot_bundle(
 priv fn publish_snapshot_bundle_with_meta(
     reg_lock: view std.sync.Shared<std.sync.Mutex<SnapshotRegistry>>,
     name: str,
-    move segs: Vec<std.sync.Shared<std.sync.Mutex<MappedSegment>>>,
+    move segs: Vec<std.sync.Shared<MappedSegment>>,
     move seg_names: Vec<str>,
     move deleted_ids: Vec<str>,
     move computed_hidden: Vec<Vec<u64>>,
@@ -808,30 +955,32 @@ priv fn publish_snapshot_bundle_with_meta(
 
 priv fn publish_snapshot_bundle(
     reg_lock: view std.sync.Shared<std.sync.Mutex<SnapshotRegistry>>,
+    index_path: str,
     name: str,
-    move segs: Vec<std.sync.Shared<std.sync.Mutex<MappedSegment>>>,
+    move segs: Vec<std.sync.Shared<MappedSegment>>,
     move seg_names: Vec<str>,
     move deleted_ids: Vec<str>,
     generation: u64,
-) {
+) needs { std.os.Libc } {
     let t_vis0 = std.perf.now_ns()
-    let computed_hidden = compute_hidden_docs(segs.view_of(), deleted_ids.view_of())
+    let computed_hidden = compute_hidden_docs(index_path, segs.view_of(), seg_names.view_of(), deleted_ids.view_of())
     let vis_ms = (std.perf.now_ns() - t_vis0) / 1000000
     publish_snapshot_bundle_with_meta(reg_lock, name, move segs, move seg_names, move deleted_ids, move computed_hidden, generation, vis_ms)
 }
 
 priv fn publish_snapshot(
     reg_lock: view std.sync.Shared<std.sync.Mutex<SnapshotRegistry>>,
+    index_path: str,
     move seg: MappedSegment,
     seg_name: str,
-) {
+) needs { std.os.Libc } {
     let name = seg.name.clone()
     let gen = seg.generation
-    let segs = Vec.new_linear<std.sync.Shared<std.sync.Mutex<MappedSegment>>>()
-    segs.push_linear(std.sync.Shared.new_mutex(move seg))
+    let segs = Vec.new_linear<std.sync.Shared<MappedSegment>>()
+    segs.push_linear(std.sync.Shared.new(move seg))
     let names: Vec<str> = []
     names.push(seg_name.clone())
-    publish_snapshot_bundle(reg_lock, name, move segs, move names, [], gen)
+    publish_snapshot_bundle(reg_lock, index_path, name, move segs, move names, [], gen)
 }
 
 priv fn remove_snapshot(
@@ -1040,8 +1189,8 @@ priv fn writer_worker_loop(
     abort_all_builders(mut state)
     close_all_mapped(mut state)
     let DaemonState { mapped, .. } = state
-    let _ = mapped.drain_with { move seg =>
-        let _ = MappedSegment.close(move seg)
+    let _ = mapped.drain_with { move mf =>
+        let _ = MappedFile.close(move mf)
     }
     std.sync.Shared.release_mutex_with(move pending_compacts, |move _s| {})
     std.sync.Shared.release_mutex_with(move reg_lock, |move reg| { SnapshotRegistry.close(move reg) })
@@ -1141,8 +1290,8 @@ priv fn run_tiered_background_compaction(
     let start_idx: u64 = 0
     if m.segments.len() >= 3 && (m.deleted_ids.len() * 100 < m.document_count * COMPACTION_TOMBSTONE_PCT) {
         let seg0_path = std.path.join(index_path, m.segments[0])
-        let s0_opt: Option<MappedSegment> = try {
-            Option.Some(MappedSegment.open_path(name, seg0_path, m.generation)?)
+        let s0_opt: Option<MappedFile> = try {
+            Option.Some(MappedFile.open_path(name, seg0_path, m.generation)?)
         } catch {
             StorageError.Truncated => Option.None
             StorageError.BadMagic => Option.None
@@ -1155,8 +1304,8 @@ priv fn run_tiered_background_compaction(
         }
         match s0_opt {
             .Some(s0) => {
-                let base_docs = s0.doc_count
-                let _ = MappedSegment.close(move s0)
+                let base_docs = s0.seg.doc_count
+                let _ = MappedFile.close(move s0)
                 let delta_docs = if m.document_count > base_docs { m.document_count - base_docs } else { 0 }
                 if base_docs > 10000 && delta_docs * 4 < base_docs {
                     start_idx = 1
@@ -1194,8 +1343,8 @@ priv fn run_tiered_background_compaction(
         let seg_file = m.segments[idx_rev].clone()
         replaced.push(seg_file.clone())
         let spath = std.path.join(index_path, seg_file)
-        let seg_opt: Option<MappedSegment> = try {
-            Option.Some(MappedSegment.open_path(name, spath, m.generation)?)
+        let seg_opt: Option<MappedFile> = try {
+            Option.Some(MappedFile.open_path(name, spath, m.generation)?)
         } catch {
             StorageError.Truncated => Option.None
             StorageError.BadMagic => Option.None
@@ -1312,6 +1461,9 @@ priv fn request_worker_loop(
     index_path: str,
     socket_path: str,
 ) needs { std.sys.Fs, std.os.Libc } {
+    let w_maps = Vec.new_linear<CachedMap>()
+    let last_map_epoch: u64 = 0
+    let last_drop_epoch: u64 = 0
     loop {
         let client = accept_ch.recv() catch {
             std.sync.ChannelClosed => { break }
@@ -1486,9 +1638,22 @@ priv fn request_worker_loop(
             continue
         }
 
-        let resp_json = dispatch_read_request(reg_lock, active_readers, index_path, body.view_of())
+        let (cur_epoch, cur_drop_epoch) = std.sync.Shared.with_mutex(reg_lock, |mut reg| (reg.map_epoch, reg.drop_epoch))
+        if cur_drop_epoch != last_drop_epoch {
+            close_cached_maps(mut w_maps)
+            last_drop_epoch = cur_drop_epoch
+            last_map_epoch = cur_epoch
+        } else if cur_epoch != last_map_epoch {
+            prune_stale_cached_maps(mut w_maps)
+            last_map_epoch = cur_epoch
+        }
+        let resp_json = dispatch_read_request(reg_lock, active_readers, index_path, mut w_maps, body.view_of())
         send_response_frame(client, hdr.request_id, resp_json.view_of())
         std.os.close_quiet(move client)
+    }
+    let _ = w_maps.drain_with { move cm =>
+        let CachedMap { map, .. } = cm
+        let _ = close_map_quiet(move map)
     }
     std.sync.Shared.release_mutex_with(move reg_lock, |move reg| { SnapshotRegistry.close(move reg) })
 }
@@ -1665,8 +1830,8 @@ priv fn ensure_readable(mut state: DaemonState, index_name: str) -> bool needs {
         .None => { return false }
     }
     let gen = read_manifest_generation(state.index_path, index_name)
-    let seg_opt: Option<MappedSegment> = try {
-        Option.Some(MappedSegment.open_path(index_name, path, gen)?)
+    let seg_opt: Option<MappedFile> = try {
+        Option.Some(MappedFile.open_path(index_name, path, gen)?)
     } catch {
         StorageError.Truncated => Option.None
         StorageError.BadMagic => Option.None
@@ -1678,8 +1843,8 @@ priv fn ensure_readable(mut state: DaemonState, index_name: str) -> bool needs {
         std.os.Errno { .. } => Option.None
     }
     match seg_opt {
-        .Some(seg) => {
-            install_mapped(mut state, move seg)
+        .Some(mf) => {
+            install_mapped(mut state, move mf)
             true
         }
         .None => false,
@@ -1726,6 +1891,7 @@ priv fn dispatch_read_request(
     reg_lock: view std.sync.Shared<std.sync.Mutex<SnapshotRegistry>>,
     active_readers: std.sync.Atomic<u64>,
     index_path: str,
+    mut maps: Vec<CachedMap>,
     body: [u8],
 ) -> std.bytes.Bytes needs { std.sys.Fs, std.os.Libc } {
     let root = std.json.Cursor.new(body)
@@ -1803,7 +1969,7 @@ priv fn dispatch_read_request(
                     tombstones = m.deleted_ids.len()
                     let si_idx: u64 = 0
                     while si_idx < seg_count {
-                        let (st, mbytes) = std.sync.Shared.with_mutex(segs[si_idx], |mut seg| (seg.stats(), seg.mapped_bytes()))
+                        let (st, mbytes) = std.sync.Shared.with(segs[si_idx], |seg| (seg.stats(), seg.mapped_bytes()))
                         total_docs += st.total_docs
                         mapped_bytes += mbytes
                         let hid_cnt = if si_idx < m.hidden_docs.len() { m.hidden_docs[si_idx].len() } else { 0 }
@@ -1909,60 +2075,85 @@ priv fn dispatch_read_request(
         let limit = p.u64_or("limit", 1000) catch {
             std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Invalid limit.") }
         }
-        let bundle = match acquire_snapshot_bundle(reg_lock, index_path, name) {
-            .Some(b) => b,
-            .None => { return json_error("INDEX_NOT_FOUND", "Index not found.") }
-        }
-        let (segs, meta, _gen) = bundle
-        let skip_ext: Map<str, bool> = Map.new()
-        std.sync.Shared.with(meta, |m| {
-            let di: u64 = 0
-            while di < m.deleted_ids.len() {
-                skip_ext.insert(m.deleted_ids[di].clone(), true)
-                di += 1
+        let attempt: u64 = 0
+        while attempt < 3 {
+            let bundle = match acquire_snapshot_bundle(reg_lock, index_path, name) {
+                .Some(b) => b,
+                .None => { return json_error("INDEX_NOT_FOUND", "Index not found.") }
             }
-        })
-        let all_ids: Vec<str> = []
-        let rev = segs.len()
-        while rev > 0 {
-            rev -= 1
-            let ext_ids = std.sync.Shared.with_mutex(segs[rev], |mut seg| {
-                seg.export_live_ext_ids(skip_ext) catch {
-                    StorageError.Truncated => []
-                    StorageError.BadMagic => []
-                    StorageError.UnsupportedVersion => []
-                    StorageError.LengthMismatch => []
-                    StorageError.ChecksumMismatch => []
-                    StorageError.Malformed => []
-                    StorageError.LimitExceeded => []
+            let (segs, meta, _gen) = bundle
+            let skip_ext: Map<str, bool> = Map.new()
+            let seg_names_list: Vec<str> = []
+            std.sync.Shared.with(meta, |m| {
+                let di: u64 = 0
+                while di < m.deleted_ids.len() {
+                    skip_ext.insert(m.deleted_ids[di].clone(), true)
+                    di += 1
+                }
+                let sni: u64 = 0
+                while sni < m.seg_names.len() {
+                    seg_names_list.push(m.seg_names[sni].clone())
+                    sni += 1
                 }
             })
-            let li: u64 = 0
-            while li < ext_ids.len() {
-                let eid = ext_ids[li]
-                skip_ext.insert(eid.clone(), true)
-                all_ids.push(eid.clone())
-                li += 1
+            let all_ids: Vec<str> = []
+            let map_failed = false
+            let rev = segs.len()
+            while rev > 0 {
+                rev -= 1
+                let spath = if rev < seg_names_list.len() { std.path.join(index_path, seg_names_list[rev]) } else { "" }
+                let ext_ids = match ensure_cached_map(mut maps, spath) {
+                    .Some(midx) => {
+                        let data = maps[midx].map.view_of()
+                        std.sync.Shared.with(segs[rev], |seg| {
+                            seg.export_live_ext_ids(data, skip_ext) catch {
+                                StorageError.Truncated => []
+                                StorageError.BadMagic => []
+                                StorageError.UnsupportedVersion => []
+                                StorageError.LengthMismatch => []
+                                StorageError.ChecksumMismatch => []
+                                StorageError.Malformed => []
+                                StorageError.LimitExceeded => []
+                            }
+                        })
+                    }
+                    .None => {
+                        map_failed = true
+                        break
+                    }
+                }
+                let li: u64 = 0
+                while li < ext_ids.len() {
+                    let eid = ext_ids[li]
+                    skip_ext.insert(eid.clone(), true)
+                    all_ids.push(eid.clone())
+                    li += 1
+                }
             }
-        }
-        release_snapshot_bundle(move segs, move meta)
+            release_snapshot_bundle(move segs, move meta)
+            if map_failed {
+                attempt += 1
+                continue
+            }
 
-        let total = all_ids.len()
-        let end = if offset + limit < total { offset + limit } else { total }
-        let d = std.bytes.Bytes.new()
-        d.push_str("{\"ids\":[")
-        let idx = offset
-        while idx < end {
-            if idx > offset {
-                d.push_byte(',')
+            let total = all_ids.len()
+            let end = if offset + limit < total { offset + limit } else { total }
+            let d = std.bytes.Bytes.new()
+            d.push_str("{\"ids\":[")
+            let idx = offset
+            while idx < end {
+                if idx > offset {
+                    d.push_byte(',')
+                }
+                std.json.push_str(mut d, all_ids[idx])
+                idx += 1
             }
-            std.json.push_str(mut d, all_ids[idx])
-            idx += 1
+            d.push_str("],\"total\":")
+            d.push_u64(total)
+            d.push_byte('}')
+            return json_ok_raw(d.view_of())
         }
-        d.push_str("],\"total\":")
-        d.push_u64(total)
-        d.push_byte('}')
-        return json_ok_raw(d.view_of())
+        return json_error("INTERNAL_ERROR", "Failed to map segment file.")
     }
 
     if op == "search" {
@@ -1971,7 +2162,7 @@ priv fn dispatch_read_request(
             .None => { return json_error("BAD_REQUEST", "Missing payload.") }
         }
         let _ = active_readers.fetch_add(1, .Relaxed)
-        let resp = handle_search_snapshot(reg_lock, index_path, name, p)
+        let resp = handle_search_snapshot(reg_lock, index_path, mut maps, name, p)
         let _ = active_readers.fetch_sub(1, .Relaxed)
         return resp
     }
@@ -1982,7 +2173,7 @@ priv fn dispatch_read_request(
             .None => { return json_error("BAD_REQUEST", "Missing payload.") }
         }
         let _ = active_readers.fetch_add(1, .Relaxed)
-        let resp = handle_suggest_snapshot(reg_lock, index_path, name, p)
+        let resp = handle_suggest_snapshot(reg_lock, index_path, mut maps, name, p)
         let _ = active_readers.fetch_sub(1, .Relaxed)
         return resp
     }
@@ -1993,7 +2184,7 @@ priv fn dispatch_read_request(
             .None => { return json_error("BAD_REQUEST", "Missing payload.") }
         }
         let _ = active_readers.fetch_add(1, .Relaxed)
-        let resp = handle_fuzzy_snapshot(reg_lock, index_path, name, p)
+        let resp = handle_fuzzy_snapshot(reg_lock, index_path, mut maps, name, p)
         let _ = active_readers.fetch_sub(1, .Relaxed)
         return resp
     }
@@ -2030,15 +2221,48 @@ priv fn dispatch_write_request(
         if state.builders.remove(name) is .Some(sb) {
             sb.abort()
         }
+        let mpath = manifest_file_path(state.index_path, name)
+        let segs_to_remove: Vec<str> = []
+        let m_opt: Option<Manifest> = try {
+            Option.Some(load_manifest_fs(mpath)?)
+        } catch {
+            StorageError.Truncated => Option.None
+            StorageError.BadMagic => Option.None
+            StorageError.UnsupportedVersion => Option.None
+            StorageError.LengthMismatch => Option.None
+            StorageError.ChecksumMismatch => Option.None
+            StorageError.Malformed => Option.None
+            StorageError.LimitExceeded => Option.None
+            std.sys.IoError { .. } => Option.None
+        }
+        if m_opt is .Some(m) {
+            let mi: u64 = 0
+            while mi < m.segments.len() {
+                segs_to_remove.push(std.path.join(state.index_path, m.segments[mi]))
+                mi += 1
+            }
+            if !m.segment_file.is_empty() {
+                segs_to_remove.push(std.path.join(state.index_path, m.segment_file))
+            }
+        }
         let seg_opt = active_segment_path(state.index_path, name)
         let _ = state.indexes.remove(name)
         remove_mapped(mut state, name)
         remove_snapshot(reg_lock, name)
-        std.os.unlink_quiet(manifest_file_path(state.index_path, name))
+        std.os.unlink_quiet(mpath)
         std.os.unlink_quiet(legacy_segment_path(state.index_path, name))
         if seg_opt is .Some(seg_path) {
             std.os.unlink_quiet(seg_path)
         }
+        let sri: u64 = 0
+        while sri < segs_to_remove.len() {
+            std.os.unlink_quiet(segs_to_remove[sri])
+            sri += 1
+        }
+        std.sync.Shared.with_mutex(reg_lock, |mut reg| {
+            reg.drop_epoch += 1
+            reg.map_epoch += 1
+        })
         return json_ok_raw(b"{\"dropped\":true}")
     }
 
@@ -2140,7 +2364,7 @@ priv fn dispatch_request(mut state: DaemonState, body: [u8]) -> std.bytes.Bytes 
                 let st_opt: Option<IndexStats> = if state.indexes.get_view(name) is .Some(idx) {
                     .Some(idx.stats())
                 } else if find_mapped_pos(state.mapped.view_of(), name) is .Some(pos) {
-                    .Some(state.mapped[pos].stats())
+                    .Some(state.mapped[pos].seg.stats())
                 } else {
                     .None
                 }
@@ -2308,8 +2532,8 @@ priv fn dispatch_request(mut state: DaemonState, body: [u8]) -> std.bytes.Bytes 
                     remove_file_quiet(old_path)
                 }
             }
-            let seg_opt: Option<MappedSegment> = try {
-                Option.Some(MappedSegment.open_path(name, seg_path, gen)?)
+            let seg_opt: Option<MappedFile> = try {
+                Option.Some(MappedFile.open_path(name, seg_path, gen)?)
             } catch {
                 StorageError.Truncated => Option.None
                 StorageError.BadMagic => Option.None
@@ -2321,8 +2545,8 @@ priv fn dispatch_request(mut state: DaemonState, body: [u8]) -> std.bytes.Bytes 
                 std.os.Errno { .. } => Option.None
             }
             match seg_opt {
-                .Some(seg) => {
-                    install_mapped(mut state, move seg)
+                .Some(mf) => {
+                    install_mapped(mut state, move mf)
                 }
                 .None => {}
             }
@@ -2366,9 +2590,9 @@ priv fn dispatch_request(mut state: DaemonState, body: [u8]) -> std.bytes.Bytes 
                 return json_error("INTERNAL_ERROR", "Failed to persist index generation.")
             }
         }
-        // Evict uncompressed SearchIndex from heap and swap to read-only MappedSegment!
-        let seg_opt: Option<MappedSegment> = try {
-            Option.Some(MappedSegment.open_path(name, seg_path, gen)?)
+        // Evict uncompressed SearchIndex from heap and swap to read-only MappedFile!
+        let seg_opt: Option<MappedFile> = try {
+            Option.Some(MappedFile.open_path(name, seg_path, gen)?)
         } catch {
             StorageError.Truncated => Option.None
             StorageError.BadMagic => Option.None
@@ -2380,8 +2604,8 @@ priv fn dispatch_request(mut state: DaemonState, body: [u8]) -> std.bytes.Bytes 
             std.os.Errno { .. } => Option.None
         }
         match seg_opt {
-            .Some(seg) => {
-                install_mapped(mut state, move seg)
+            .Some(mf) => {
+                install_mapped(mut state, move mf)
             }
             .None => {
                 state.indexes.insert(name.clone(), move idx)
@@ -2414,8 +2638,8 @@ priv fn dispatch_request(mut state: DaemonState, body: [u8]) -> std.bytes.Bytes 
                 return json_error("INTERNAL_ERROR", "Failed to persist compacted generation.")
             }
         }
-        let seg_opt: Option<MappedSegment> = try {
-            Option.Some(MappedSegment.open_path(name, seg_path, st.generation)?)
+        let seg_opt: Option<MappedFile> = try {
+            Option.Some(MappedFile.open_path(name, seg_path, st.generation)?)
         } catch {
             StorageError.Truncated => Option.None
             StorageError.BadMagic => Option.None
@@ -2427,8 +2651,8 @@ priv fn dispatch_request(mut state: DaemonState, body: [u8]) -> std.bytes.Bytes 
             std.os.Errno { .. } => Option.None
         }
         match seg_opt {
-            .Some(seg) => {
-                install_mapped(mut state, move seg)
+            .Some(mf) => {
+                install_mapped(mut state, move mf)
             }
             .None => {
                 state.indexes.insert(name.clone(), move idx)
@@ -3078,7 +3302,7 @@ priv fn handle_delete_batch_snapshot(
     }
 
     // Reuse already-open snapshot segment handles AND existing visibility (avoids full-file CRC32C re-open and full-index visibility rebuild)
-    let reused_opt: Option<(Vec<std.sync.Shared<std.sync.Mutex<MappedSegment>>>, std.sync.Shared<SnapshotMeta>)> = std.sync.Shared.with_mutex(reg_lock, |mut reg| {
+    let reused_opt: Option<(Vec<std.sync.Shared<MappedSegment>>, std.sync.Shared<SnapshotMeta>)> = std.sync.Shared.with_mutex(reg_lock, |mut reg| {
         reg.timings.manifest_publish_ms = man_ms
         if find_snapshot_pos(reg.snapshots.view_of(), name) is .Some(pos) {
             if reg.snapshots[pos].segs.len() == seg_names_copy.len() {
@@ -3094,20 +3318,20 @@ priv fn handle_delete_batch_snapshot(
         .Some((existing, prev_meta)) => {
             let t_vis0 = std.perf.now_ns()
             let updated_hidden = std.sync.Shared.with(prev_meta, |pm| {
-                compute_hidden_with_new_deletes(existing.view_of(), pm.hidden_docs.view_of(), newly_deleted.view_of())
+                compute_hidden_with_new_deletes(state.index_path, existing.view_of(), pm.seg_names.view_of(), pm.hidden_docs.view_of(), newly_deleted.view_of())
             })
             let vis_ms = (std.perf.now_ns() - t_vis0) / 1000000
             std.sync.Shared.release(move prev_meta)
             publish_snapshot_bundle_with_meta(reg_lock, name, move existing, move seg_names_copy, move del_copy, move updated_hidden, new_gen, vis_ms)
         }
         .None => {
-            let opened = Vec.new_linear<std.sync.Shared<std.sync.Mutex<MappedSegment>>>()
+            let opened = Vec.new_linear<std.sync.Shared<MappedSegment>>()
             let t_ver0 = std.perf.now_ns()
             let si: u64 = 0
             while si < seg_names_copy.len() {
                 let spath = std.path.join(state.index_path, seg_names_copy[si])
-                let seg_opt: Option<MappedSegment> = try {
-                    Option.Some(MappedSegment.open_path(name, spath, new_gen)?)
+                let seg_opt: Option<MappedFile> = try {
+                    Option.Some(MappedFile.open_path(name, spath, new_gen)?)
                 } catch {
                     StorageError.Truncated => Option.None
                     StorageError.BadMagic => Option.None
@@ -3119,7 +3343,11 @@ priv fn handle_delete_batch_snapshot(
                     std.os.Errno { .. } => Option.None
                 }
                 match seg_opt {
-                    .Some(s) => { opened.push_linear(std.sync.Shared.new_mutex(move s)) }
+                    .Some(mf) => {
+                        let MappedFile { seg: s, map: m_rm } = mf
+                        let _ = close_map_quiet(move m_rm)
+                        opened.push_linear(std.sync.Shared.new(move s))
+                    }
                     .None => {
                         release_snapshot_list(move opened)
                         return json_error("INTERNAL_ERROR", "Failed to open segment after deletion.")
@@ -3129,7 +3357,7 @@ priv fn handle_delete_batch_snapshot(
             }
             let ver_ms = (std.perf.now_ns() - t_ver0) / 1000000
             std.sync.Shared.with_mutex(reg_lock, |mut reg| { reg.timings.segment_verify_ms = ver_ms })
-            publish_snapshot_bundle(reg_lock, name, move opened, move seg_names_copy, move del_copy, new_gen)
+            publish_snapshot_bundle(reg_lock, state.index_path, name, move opened, move seg_names_copy, move del_copy, new_gen)
         }
     }
 
@@ -3321,7 +3549,7 @@ priv fn handle_search(mut state: DaemonState, name: str, payload: std.json.Curso
     let (result, gen) = if state.indexes.get_view(name) is .Some(idx) {
         (idx.search(req), idx.generation)
     } else if find_mapped_pos(state.mapped.view_of(), name) is .Some(pos) {
-        (state.mapped[pos].search(req), state.mapped[pos].generation)
+        (state.mapped[pos].seg.search(state.mapped[pos].map.view_of(), req), state.mapped[pos].seg.generation)
     } else {
         return json_error("INDEX_NOT_FOUND", "Index not found.")
     }
@@ -3366,7 +3594,7 @@ priv fn handle_suggest(mut state: DaemonState, name: str, payload: std.json.Curs
     let (terms, gen) = if state.indexes.get_view(name) is .Some(idx) {
         (idx.suggest(prefix, limit), idx.generation)
     } else if find_mapped_pos(state.mapped.view_of(), name) is .Some(pos) {
-        (state.mapped[pos].suggest(prefix, limit), state.mapped[pos].generation)
+        (state.mapped[pos].seg.suggest(state.mapped[pos].map.view_of(), prefix, limit), state.mapped[pos].seg.generation)
     } else {
         return json_error("INDEX_NOT_FOUND", "Index not found.")
     }
@@ -3436,7 +3664,7 @@ priv fn handle_fuzzy(mut state: DaemonState, name: str, payload: std.json.Cursor
     let (result, gen) = if state.indexes.get_view(name) is .Some(idx) {
         (idx.search_fuzzy(query, fields, max_distance, capped_limit), idx.generation)
     } else if find_mapped_pos(state.mapped.view_of(), name) is .Some(pos) {
-        (state.mapped[pos].search_fuzzy(query, fields, max_distance, capped_limit), state.mapped[pos].generation)
+        (state.mapped[pos].seg.search_fuzzy(state.mapped[pos].map.view_of(), query, fields, max_distance, capped_limit), state.mapped[pos].seg.generation)
     } else {
         return json_error("INDEX_NOT_FOUND", "Index not found.")
     }
@@ -3538,8 +3766,8 @@ priv fn handle_commit_op(
         }
 
         let t_ver0 = std.perf.now_ns()
-        let new_seg_opt: Option<MappedSegment> = try {
-            Option.Some(MappedSegment.open_path(name, seg_path, gen)?)
+        let new_seg_opt: Option<MappedFile> = try {
+            Option.Some(MappedFile.open_path(name, seg_path, gen)?)
         } catch {
             StorageError.Truncated => Option.None
             StorageError.BadMagic => Option.None
@@ -3551,7 +3779,7 @@ priv fn handle_commit_op(
             std.os.Errno { .. } => Option.None
         }
         let ver_ms = (std.perf.now_ns() - t_ver0) / 1000000
-        let new_seg = match new_seg_opt {
+        let new_mf = match new_seg_opt {
             .Some(s) => s,
             .None => {
                 remove_file_quiet(seg_path)
@@ -3579,7 +3807,7 @@ priv fn handle_commit_op(
             // Export new segment ext IDs once when either old tombstones exist or incremental commit is small
             if !om.deleted_ids.is_empty() || st.final_active_docs <= 4096 {
                 let empty_skip: Map<str, bool> = Map.new()
-                new_ext_ids_cached = new_seg.export_live_ext_ids(empty_skip) catch {
+                new_ext_ids_cached = new_mf.seg.export_live_ext_ids(new_mf.map.view_of(), empty_skip) catch {
                     StorageError.Truncated => []
                     StorageError.BadMagic => []
                     StorageError.UnsupportedVersion => []
@@ -3635,14 +3863,17 @@ priv fn handle_commit_op(
         }
         let man_ms = (std.perf.now_ns() - t_man0) / 1000000
         if !wrote_manifest {
-            let _ = MappedSegment.close(move new_seg)
+            let _ = MappedFile.close(move new_mf)
             remove_file_quiet(seg_path)
             return json_error("INTERNAL_ERROR", "Failed to publish index manifest.")
         }
 
+        let MappedFile { seg: new_seg, map: new_map } = new_mf
+        let _ = close_map_quiet(move new_map)
+
         // Reuse already-open snapshot segment handles and previous visibility metadata when possible
         let last_idx = seg_names_copy.len() - 1
-        let reused_opt: Option<(Vec<std.sync.Shared<std.sync.Mutex<MappedSegment>>>, std.sync.Shared<SnapshotMeta>)> = if last_idx > 0 {
+        let reused_opt: Option<(Vec<std.sync.Shared<MappedSegment>>, std.sync.Shared<SnapshotMeta>)> = if last_idx > 0 {
             std.sync.Shared.with_mutex(reg_lock, |mut reg| {
                 reg.timings.segment_verify_ms = ver_ms
                 reg.timings.manifest_publish_ms = man_ms
@@ -3667,27 +3898,27 @@ priv fn handle_commit_op(
         let del_count_pub = del_copy.len()
         match reused_opt {
             .Some((existing, prev_meta)) => {
-                existing.push_linear(std.sync.Shared.new_mutex(move new_seg))
+                existing.push_linear(std.sync.Shared.new(move new_seg))
                 if !del_shrunk && st.final_active_docs <= 4096 {
                     let t_vis0 = std.perf.now_ns()
                     let updated_hidden = std.sync.Shared.with(prev_meta, |pm| {
-                        compute_hidden_with_appended_segment(existing.view_of(), pm.hidden_docs.view_of(), new_ext_ids_cached.view_of(), del_copy.view_of())
+                        compute_hidden_with_appended_segment(state.index_path, existing.view_of(), seg_names_copy.view_of(), pm.hidden_docs.view_of(), new_ext_ids_cached.view_of(), del_copy.view_of())
                     })
                     let vis_ms = (std.perf.now_ns() - t_vis0) / 1000000
                     std.sync.Shared.release(move prev_meta)
                     publish_snapshot_bundle_with_meta(reg_lock, name, move existing, move seg_names_copy, move del_copy, move updated_hidden, gen, vis_ms)
                 } else {
                     std.sync.Shared.release(move prev_meta)
-                    publish_snapshot_bundle(reg_lock, name, move existing, move seg_names_copy, move del_copy, gen)
+                    publish_snapshot_bundle(reg_lock, state.index_path, name, move existing, move seg_names_copy, move del_copy, gen)
                 }
             }
             .None => {
-                let opened = Vec.new_linear<std.sync.Shared<std.sync.Mutex<MappedSegment>>>()
+                let opened = Vec.new_linear<std.sync.Shared<MappedSegment>>()
                 let si: u64 = 0
                 while si < last_idx {
                     let spath = std.path.join(state.index_path, seg_names_copy[si])
-                    let s_opt: Option<MappedSegment> = try {
-                        Option.Some(MappedSegment.open_path(name, spath, gen)?)
+                    let s_opt: Option<MappedFile> = try {
+                        Option.Some(MappedFile.open_path(name, spath, gen)?)
                     } catch {
                         StorageError.Truncated => Option.None
                         StorageError.BadMagic => Option.None
@@ -3699,17 +3930,20 @@ priv fn handle_commit_op(
                         std.os.Errno { .. } => Option.None
                     }
                     match s_opt {
-                        .Some(s) => { opened.push_linear(std.sync.Shared.new_mutex(move s)) }
+                        .Some(smf) => {
+                            let MappedFile { seg: s, map: sm } = smf
+                            let _ = close_map_quiet(move sm)
+                            opened.push_linear(std.sync.Shared.new(move s))
+                        }
                         .None => {
                             release_snapshot_list(move opened)
-                            let _ = MappedSegment.close(move new_seg)
                             return json_error("INTERNAL_ERROR", "Failed to open existing segment.")
                         }
                     }
                     si += 1
                 }
-                opened.push_linear(std.sync.Shared.new_mutex(move new_seg))
-                publish_snapshot_bundle(reg_lock, name, move opened, move seg_names_copy, move del_copy, gen)
+                opened.push_linear(std.sync.Shared.new(move new_seg))
+                publish_snapshot_bundle(reg_lock, state.index_path, name, move opened, move seg_names_copy, move del_copy, gen)
             }
         }
         let t_trim0 = std.perf.now_ns()
@@ -3764,8 +3998,8 @@ priv fn handle_commit_op(
             return json_error("INTERNAL_ERROR", "Failed to persist index generation.")
         }
     }
-    let seg_opt: Option<MappedSegment> = try {
-        Option.Some(MappedSegment.open_path(name, seg_path, gen)?)
+    let seg_opt: Option<MappedFile> = try {
+        Option.Some(MappedFile.open_path(name, seg_path, gen)?)
     } catch {
         StorageError.Truncated => Option.None
         StorageError.BadMagic => Option.None
@@ -3777,8 +4011,10 @@ priv fn handle_commit_op(
         std.os.Errno { .. } => Option.None
     }
     match seg_opt {
-        .Some(seg) => {
-            publish_snapshot(reg_lock, move seg, generation_segment_filename(name, gen))
+        .Some(mf) => {
+            let MappedFile { seg, map } = mf
+            let _ = close_map_quiet(move map)
+            publish_snapshot(reg_lock, state.index_path, move seg, generation_segment_filename(name, gen))
         }
         .None => {
             state.indexes.insert(name.clone(), move idx)
@@ -3792,11 +4028,11 @@ priv fn handle_commit_op(
 }
 
 priv fn stream_segment_into_builder(
-    move seg: MappedSegment,
+    move mf: MappedFile,
     mut skip_external: Map<str, bool>,
     mut sb: StreamingBuilder,
 ) -> bool needs { std.sys.Fs } {
-    let fspecs = seg.export_filter_specs()
+    let fspecs = mf.seg.export_filter_specs()
     let fi: u64 = 0
     while fi < fspecs.len() {
         let f_ok = try {
@@ -3815,12 +4051,12 @@ priv fn stream_segment_into_builder(
             StreamError.Io => false
         }
         if !f_ok {
-            let _ = MappedSegment.close(move seg)
+            let _ = MappedFile.close(move mf)
             return false
         }
         fi += 1
     }
-    let sspecs = seg.export_sort_specs()
+    let sspecs = mf.seg.export_sort_specs()
     let si: u64 = 0
     while si < sspecs.len() {
         let s_ok = try {
@@ -3839,7 +4075,7 @@ priv fn stream_segment_into_builder(
             StreamError.Io => false
         }
         if !s_ok {
-            let _ = MappedSegment.close(move seg)
+            let _ = MappedFile.close(move mf)
             return false
         }
         si += 1
@@ -3847,11 +4083,12 @@ priv fn stream_segment_into_builder(
 
     let chunk_size: u64 = 4096
     let chunk_start: u64 = 1
-    let total_docs = seg.doc_count
+    let total_docs = mf.seg.doc_count
     while chunk_start <= total_docs {
         let chunk_end = chunk_start + chunk_size - 1
+        let data = mf.map.view_of()
         let docs_opt: Option<Vec<ExportedDoc>> = try {
-            Option.Some(seg.export_live_docs_range(skip_external, chunk_start, chunk_end)?)
+            Option.Some(mf.seg.export_live_docs_range(data, skip_external, chunk_start, chunk_end)?)
         } catch {
             StorageError.Truncated => Option.None
             StorageError.BadMagic => Option.None
@@ -3864,7 +4101,7 @@ priv fn stream_segment_into_builder(
         let docs = match docs_opt {
             .Some(d) => d,
             .None => {
-                let _ = MappedSegment.close(move seg)
+                let _ = MappedFile.close(move mf)
                 return false
             }
         }
@@ -3886,13 +4123,13 @@ priv fn stream_segment_into_builder(
                 StreamError.Io => false
             }
             if !ok {
-                let _ = MappedSegment.close(move seg)
+                let _ = MappedFile.close(move mf)
                 return false
             }
         }
         chunk_start += chunk_size
     }
-    let _ = MappedSegment.close(move seg)
+    let _ = MappedFile.close(move mf)
     true
 }
 
@@ -3960,8 +4197,8 @@ priv fn handle_publish_compacted_op(
 
     let new_gen = m.generation + 1
     let t_ver0 = std.perf.now_ns()
-    let new_seg_opt: Option<MappedSegment> = try {
-        Option.Some(MappedSegment.open_path(name, new_seg_path, new_gen)?)
+    let new_seg_opt: Option<MappedFile> = try {
+        Option.Some(MappedFile.open_path(name, new_seg_path, new_gen)?)
     } catch {
         StorageError.Truncated => Option.None
         StorageError.BadMagic => Option.None
@@ -3973,7 +4210,7 @@ priv fn handle_publish_compacted_op(
         std.os.Errno { .. } => Option.None
     }
     let ver_ms = (std.perf.now_ns() - t_ver0) / 1000000
-    let new_seg = match new_seg_opt {
+    let new_mf = match new_seg_opt {
         .Some(s) => s,
         .None => {
             remove_file_quiet(new_seg_path)
@@ -3981,6 +4218,8 @@ priv fn handle_publish_compacted_op(
             return json_error("INTERNAL_ERROR", "Failed to open compacted segment.")
         }
     }
+    let MappedFile { seg: new_seg, map: new_map } = new_mf
+    let _ = close_map_quiet(move new_map)
 
     let drop_empty_compacted = active_docs_in_compacted == 0 && (start_idx > 0 || start_idx + replaced_count < m.segments.len())
     let inserted_idx: u64 = if drop_empty_compacted { std.u64.MAX } else { start_idx }
@@ -4016,14 +4255,14 @@ priv fn handle_publish_compacted_op(
     }
 
     // Reuse already-open sibling segment handles from SnapshotRegistry by filename (avoids full-file CRC32C re-open on base segment!)
-    let prev_snap_opt: Option<(Vec<std.sync.Shared<std.sync.Mutex<MappedSegment>>>, std.sync.Shared<SnapshotMeta>)> = std.sync.Shared.with_mutex(reg_lock, |mut reg| {
+    let prev_snap_opt: Option<(Vec<std.sync.Shared<MappedSegment>>, std.sync.Shared<SnapshotMeta>)> = std.sync.Shared.with_mutex(reg_lock, |mut reg| {
         if find_snapshot_pos(reg.snapshots.view_of(), name) is .Some(pos) {
             Option.Some((share_snapshot_list(reg.snapshots[pos].segs.view_of()), std.sync.Shared.share(reg.snapshots[pos].meta)))
         } else {
             Option.None
         }
     })
-    let prev_segs = Vec.new_linear<std.sync.Shared<std.sync.Mutex<MappedSegment>>>()
+    let prev_segs = Vec.new_linear<std.sync.Shared<MappedSegment>>()
     let prev_names: Vec<str> = []
     match prev_snap_opt {
         .Some((ps, pm)) => {
@@ -4044,7 +4283,7 @@ priv fn handle_publish_compacted_op(
     let total_docs_sum: u64 = 0
     let new_seg_box = Vec.new_linear<MappedSegment>()
     new_seg_box.push_linear(move new_seg)
-    let bundle_segs = Vec.new_linear<std.sync.Shared<std.sync.Mutex<MappedSegment>>>()
+    let bundle_segs = Vec.new_linear<std.sync.Shared<MappedSegment>>()
     let bsi: u64 = 0
     while bsi < next_segments.len() {
         if bsi == inserted_idx {
@@ -4056,12 +4295,12 @@ priv fn handle_publish_compacted_op(
             match ns_opt {
                 .Some(ns) => {
                     total_docs_sum += ns.doc_count
-                    bundle_segs.push_linear(std.sync.Shared.new_mutex(move ns))
+                    bundle_segs.push_linear(std.sync.Shared.new(move ns))
                 }
                 .None => {
                     release_snapshot_list(move prev_segs)
                     release_snapshot_list(move bundle_segs)
-                    let _ = new_seg_box.drain_with { move rem => let _ = MappedSegment.close(move rem) }
+                    let _ = new_seg_box.drain_with { move _rem => {} }
                     remove_file_quiet(new_seg_path)
                     clear_pending_compact(pending_compacts, name)
                     return json_error("INTERNAL_ERROR", "Missing compacted segment.")
@@ -4079,13 +4318,13 @@ priv fn handle_publish_compacted_op(
                 pi += 1
             }
             if found_prev_idx is .Some(pi_hit) {
-                let dcnt = std.sync.Shared.with_mutex(prev_segs[pi_hit], |mut s| s.doc_count)
+                let dcnt = std.sync.Shared.with(prev_segs[pi_hit], |s| s.doc_count)
                 total_docs_sum += dcnt
                 bundle_segs.push_linear(std.sync.Shared.share(prev_segs[pi_hit]))
             } else {
                 let sp = std.path.join(state.index_path, target_seg_name)
-                let s_opt: Option<MappedSegment> = try {
-                    Option.Some(MappedSegment.open_path(name, sp, new_gen)?)
+                let s_opt: Option<MappedFile> = try {
+                    Option.Some(MappedFile.open_path(name, sp, new_gen)?)
                 } catch {
                     StorageError.Truncated => Option.None
                     StorageError.BadMagic => Option.None
@@ -4097,14 +4336,16 @@ priv fn handle_publish_compacted_op(
                     std.os.Errno { .. } => Option.None
                 }
                 match s_opt {
-                    .Some(os) => {
+                    .Some(omf) => {
+                        let MappedFile { seg: os, map: om } = omf
+                        let _ = close_map_quiet(move om)
                         total_docs_sum += os.doc_count
-                        bundle_segs.push_linear(std.sync.Shared.new_mutex(move os))
+                        bundle_segs.push_linear(std.sync.Shared.new(move os))
                     }
                     .None => {
                         release_snapshot_list(move prev_segs)
                         release_snapshot_list(move bundle_segs)
-                        let _ = new_seg_box.drain_with { move rem => let _ = MappedSegment.close(move rem) }
+                        let _ = new_seg_box.drain_with { move _rem => {} }
                         remove_file_quiet(new_seg_path)
                         clear_pending_compact(pending_compacts, name)
                         return json_error("INTERNAL_ERROR", "Failed to open sibling segment.")
@@ -4148,13 +4389,13 @@ priv fn handle_publish_compacted_op(
     let man_ms = (std.perf.now_ns() - t_man0) / 1000000
     if !wrote {
         release_snapshot_list(move bundle_segs)
-        let _ = new_seg_box.drain_with { move rem => let _ = MappedSegment.close(move rem) }
+        let _ = new_seg_box.drain_with { move _rem => {} }
         remove_file_quiet(new_seg_path)
         clear_pending_compact(pending_compacts, name)
         return json_error("INTERNAL_ERROR", "Failed to save compacted manifest.")
     }
 
-    let _ = new_seg_box.drain_with { move rem => let _ = MappedSegment.close(move rem) }
+    let _ = new_seg_box.drain_with { move _rem => {} }
     if drop_empty_compacted {
         remove_file_quiet(new_seg_path)
     }
@@ -4165,11 +4406,14 @@ priv fn handle_publish_compacted_op(
         reg.timings.segment_verify_ms = ver_ms
         reg.timings.manifest_publish_ms = man_ms
     })
-    publish_snapshot_bundle(reg_lock, name, move bundle_segs, move next_seg_names_copy, move next_del_copy, new_gen)
+    publish_snapshot_bundle(reg_lock, state.index_path, name, move bundle_segs, move next_seg_names_copy, move next_del_copy, new_gen)
     let ri: u64 = 0
     while ri < old_segments_to_delete.len() {
         remove_file_quiet(std.path.join(state.index_path, old_segments_to_delete[ri]))
         ri += 1
+    }
+    if !old_segments_to_delete.is_empty() {
+        std.sync.Shared.with_mutex(reg_lock, |mut reg| { reg.map_epoch += 1 })
     }
     let t_trim0 = std.perf.now_ns()
     let _ = std.mem.trim_heap()
@@ -4236,8 +4480,8 @@ priv fn compact_manifest_v2(
     while idx_rev > 0 {
         idx_rev -= 1
         let spath = std.path.join(state.index_path, m.segments[idx_rev])
-        let seg_opt: Option<MappedSegment> = try {
-            Option.Some(MappedSegment.open_path(name, spath, m.generation)?)
+        let seg_opt: Option<MappedFile> = try {
+            Option.Some(MappedFile.open_path(name, spath, m.generation)?)
         } catch {
             StorageError.Truncated => Option.None
             StorageError.BadMagic => Option.None
@@ -4255,8 +4499,8 @@ priv fn compact_manifest_v2(
                 return .None
             }
         }
-        if seg.format_version != SEGMENT_FORMAT_VERSION_V2 && m.segments.len() == 1 && m.deleted_ids.is_empty() {
-            let _ = MappedSegment.close(move seg)
+        if seg.seg.format_version != SEGMENT_FORMAT_VERSION_V2 && m.segments.len() == 1 && m.deleted_ids.is_empty() {
+            let _ = MappedFile.close(move seg)
             sb.abort()
             return .None
         }
@@ -4290,6 +4534,26 @@ priv fn compact_manifest_v2(
         .None => { return .None }
     }
 
+    let seg_opt: Option<MappedFile> = try {
+        Option.Some(MappedFile.open_path(name, new_seg_path, new_gen)?)
+    } catch {
+        StorageError.Truncated => Option.None
+        StorageError.BadMagic => Option.None
+        StorageError.UnsupportedVersion => Option.None
+        StorageError.LengthMismatch => Option.None
+        StorageError.ChecksumMismatch => Option.None
+        StorageError.Malformed => Option.None
+        StorageError.LimitExceeded => Option.None
+        std.os.Errno { .. } => Option.None
+    }
+    let mf = match seg_opt {
+        .Some(v) => v,
+        .None => {
+            remove_file_quiet(new_seg_path)
+            return .None
+        }
+    }
+
     let new_seg_list: Vec<str> = []
     new_seg_list.push(new_seg_name.clone())
     let new_manifest = Manifest {
@@ -4312,37 +4576,28 @@ priv fn compact_manifest_v2(
         std.sys.IoError { .. } => false
     }
     if !wrote {
+        let _ = MappedFile.close(move mf)
         remove_file_quiet(new_seg_path)
         return .None
     }
 
-    // Remove superseded segment files
+    let MappedFile { seg: new_seg, map: new_map } = mf
+    let _ = close_map_quiet(move new_map)
+    publish_snapshot(reg_lock, state.index_path, move new_seg, new_seg_name)
+
+    // Remove superseded segment files only after publishing the new snapshot
+    let removed_any = false
     let rmi: u64 = 0
     while rmi < m.segments.len() {
         let old_p = std.path.join(state.index_path, m.segments[rmi])
         if old_p != new_seg_path {
             remove_file_quiet(old_p)
+            removed_any = true
         }
         rmi += 1
     }
-
-    let seg_opt: Option<MappedSegment> = try {
-        Option.Some(MappedSegment.open_path(name, new_seg_path, new_gen)?)
-    } catch {
-        StorageError.Truncated => Option.None
-        StorageError.BadMagic => Option.None
-        StorageError.UnsupportedVersion => Option.None
-        StorageError.LengthMismatch => Option.None
-        StorageError.ChecksumMismatch => Option.None
-        StorageError.Malformed => Option.None
-        StorageError.LimitExceeded => Option.None
-        std.os.Errno { .. } => Option.None
-    }
-    match seg_opt {
-        .Some(new_seg) => {
-            publish_snapshot(reg_lock, move new_seg, new_seg_name)
-        }
-        .None => {}
+    if removed_any {
+        std.sync.Shared.with_mutex(reg_lock, |mut reg| { reg.map_epoch += 1 })
     }
     .Some((st.final_active_docs, new_gen))
 }
@@ -4381,8 +4636,8 @@ priv fn handle_compact_op(
             return json_error("INTERNAL_ERROR", "Failed to persist compacted generation.")
         }
     }
-    let seg_opt: Option<MappedSegment> = try {
-        Option.Some(MappedSegment.open_path(name, seg_path, st.generation)?)
+    let seg_opt: Option<MappedFile> = try {
+        Option.Some(MappedFile.open_path(name, seg_path, st.generation)?)
     } catch {
         StorageError.Truncated => Option.None
         StorageError.BadMagic => Option.None
@@ -4394,8 +4649,10 @@ priv fn handle_compact_op(
         std.os.Errno { .. } => Option.None
     }
     match seg_opt {
-        .Some(seg) => {
-            publish_snapshot(reg_lock, move seg, generation_segment_filename(name, st.generation))
+        .Some(mf) => {
+            let MappedFile { seg, map } = mf
+            let _ = close_map_quiet(move map)
+            publish_snapshot(reg_lock, state.index_path, move seg, generation_segment_filename(name, st.generation))
         }
         .None => {
             state.indexes.insert(name.clone(), move idx)
@@ -4413,38 +4670,64 @@ priv fn handle_compact_op(
 priv fn handle_search_snapshot(
     reg_lock: view std.sync.Shared<std.sync.Mutex<SnapshotRegistry>>,
     index_path: str,
+    mut maps: Vec<CachedMap>,
     name: str,
     payload: std.json.Cursor,
 ) -> std.bytes.Bytes needs { std.sys.Fs, std.os.Libc } {
+    let attempt: u64 = 0
+    while attempt < 3 {
+        if handle_search_snapshot_once(reg_lock, index_path, mut maps, name, payload) is .Some(resp) {
+            return resp
+        }
+        attempt += 1
+    }
+    json_error("INTERNAL_ERROR", "Failed to map segment file.")
+}
+
+priv fn handle_search_snapshot_once(
+    reg_lock: view std.sync.Shared<std.sync.Mutex<SnapshotRegistry>>,
+    index_path: str,
+    mut maps: Vec<CachedMap>,
+    name: str,
+    payload: std.json.Cursor,
+) -> Option<std.bytes.Bytes> needs { std.sys.Fs, std.os.Libc } {
     let bundle = match acquire_snapshot_bundle(reg_lock, index_path, name) {
         .Some(b) => b,
-        .None => { return json_error("INDEX_NOT_FOUND", "Index not found.") }
+        .None => { return .Some(json_error("INDEX_NOT_FOUND", "Index not found.")) }
     }
     let (segs, meta, gen) = bundle
+    let seg_paths: Vec<str> = []
+    std.sync.Shared.with(meta, |m| {
+        let sni: u64 = 0
+        while sni < m.seg_names.len() {
+            seg_paths.push(std.path.join(index_path, m.seg_names[sni]))
+            sni += 1
+        }
+    })
     let query = payload.str_or("query", "") catch {
-        std.json.Bad { .. } => { release_snapshot_bundle(move segs, move meta); return json_error("BAD_REQUEST", "Invalid query string.") }
+        std.json.Bad { .. } => { release_snapshot_bundle(move segs, move meta); return .Some(json_error("BAD_REQUEST", "Invalid query string.")) }
     }
     if query.len() > MAX_QUERY_BYTES {
         release_snapshot_bundle(move segs, move meta)
-        return json_error("PAYLOAD_TOO_LARGE", "Query exceeded maximum length.")
+        return .Some(json_error("PAYLOAD_TOO_LARGE", "Query exceeded maximum length."))
     }
     let mode_str = payload.str_or("mode", "contains") catch {
-        std.json.Bad { .. } => { release_snapshot_bundle(move segs, move meta); return json_error("BAD_REQUEST", "Invalid search mode.") }
+        std.json.Bad { .. } => { release_snapshot_bundle(move segs, move meta); return .Some(json_error("BAD_REQUEST", "Invalid search mode.")) }
     }
     let mode = match parse_mode(mode_str) {
         .Some(m) => m,
-        .None => { release_snapshot_bundle(move segs, move meta); return json_error("BAD_REQUEST", "Unsupported search mode.") }
+        .None => { release_snapshot_bundle(move segs, move meta); return .Some(json_error("BAD_REQUEST", "Unsupported search mode.")) }
     }
     let raw_limit = payload.u64_or("limit", 5000) catch {
-        std.json.Bad { .. } => { release_snapshot_bundle(move segs, move meta); return json_error("BAD_REQUEST", "Invalid limit.") }
+        std.json.Bad { .. } => { release_snapshot_bundle(move segs, move meta); return .Some(json_error("BAD_REQUEST", "Invalid limit.")) }
     }
     if raw_limit > MAX_CANDIDATE_LIMIT {
         release_snapshot_bundle(move segs, move meta)
-        return json_error("CANDIDATE_LIMIT_EXCEEDED", "Requested limit exceeded maximum allowed candidates.")
+        return .Some(json_error("CANDIDATE_LIMIT_EXCEEDED", "Requested limit exceeded maximum allowed candidates."))
     }
     let fields: Vec<str> = []
     let fields_opt = payload.opt_field("fields") catch {
-        std.json.Bad { .. } => { release_snapshot_bundle(move segs, move meta); return json_error("BAD_REQUEST", "Invalid fields array.") }
+        std.json.Bad { .. } => { release_snapshot_bundle(move segs, move meta); return .Some(json_error("BAD_REQUEST", "Invalid fields array.")) }
     }
     if fields_opt is .Some(fc) {
         let cur = fc
@@ -4466,11 +4749,11 @@ priv fn handle_search_snapshot(
         }
     }
     let filter_cur_opt = payload.opt_field("filter") catch {
-        std.json.Bad { .. } => { release_snapshot_bundle(move segs, move meta); return json_error("BAD_REQUEST", "Invalid filter object.") }
+        std.json.Bad { .. } => { release_snapshot_bundle(move segs, move meta); return .Some(json_error("BAD_REQUEST", "Invalid filter object.")) }
     }
     if segs.len() > 1 {
         if filter_cur_opt is .Some(fc_check) {
-            let valid_filter = std.sync.Shared.with_mutex(segs[segs.len() - 1], |mut seg| {
+            let valid_filter = std.sync.Shared.with(segs[segs.len() - 1], |seg| {
                 let res: Option<FilterExpr> = try {
                     parse_filter_expr(fc_check, seg)?
                 } catch {
@@ -4480,25 +4763,25 @@ priv fn handle_search_snapshot(
             })
             if !valid_filter {
                 release_snapshot_bundle(move segs, move meta)
-                return json_error("BAD_REQUEST", "Invalid filter expression.")
+                return .Some(json_error("BAD_REQUEST", "Invalid filter expression."))
             }
         }
     }
     let include_stored = payload.bool_or("include_stored", false) catch {
-        std.json.Bad { .. } => { release_snapshot_bundle(move segs, move meta); return json_error("BAD_REQUEST", "Invalid include_stored flag.") }
+        std.json.Bad { .. } => { release_snapshot_bundle(move segs, move meta); return .Some(json_error("BAD_REQUEST", "Invalid include_stored flag.")) }
     }
     let paginate = payload.bool_or("paginate", false) catch {
-        std.json.Bad { .. } => { release_snapshot_bundle(move segs, move meta); return json_error("BAD_REQUEST", "Invalid paginate flag.") }
+        std.json.Bad { .. } => { release_snapshot_bundle(move segs, move meta); return .Some(json_error("BAD_REQUEST", "Invalid paginate flag.")) }
     }
     let rank = payload.bool_or("rank", false) catch {
-        std.json.Bad { .. } => { release_snapshot_bundle(move segs, move meta); return json_error("BAD_REQUEST", "Invalid rank flag.") }
+        std.json.Bad { .. } => { release_snapshot_bundle(move segs, move meta); return .Some(json_error("BAD_REQUEST", "Invalid rank flag.")) }
     }
     let offset = payload.u64_or("offset", 0) catch {
-        std.json.Bad { .. } => { release_snapshot_bundle(move segs, move meta); return json_error("BAD_REQUEST", "Invalid offset.") }
+        std.json.Bad { .. } => { release_snapshot_bundle(move segs, move meta); return .Some(json_error("BAD_REQUEST", "Invalid offset.")) }
     }
     let sort_specs: Vec<SortSpec> = []
     let sort_opt = payload.opt_field("sort") catch {
-        std.json.Bad { .. } => { release_snapshot_bundle(move segs, move meta); return json_error("BAD_REQUEST", "Invalid sort array.") }
+        std.json.Bad { .. } => { release_snapshot_bundle(move segs, move meta); return .Some(json_error("BAD_REQUEST", "Invalid sort array.")) }
     }
     if sort_opt is .Some(sc) {
         let cur = sc
@@ -4527,7 +4810,7 @@ priv fn handle_search_snapshot(
     }
     let facet_fields: Vec<str> = []
     let facets_opt = payload.opt_field("facets") catch {
-        std.json.Bad { .. } => { release_snapshot_bundle(move segs, move meta); return json_error("BAD_REQUEST", "Invalid facets array.") }
+        std.json.Bad { .. } => { release_snapshot_bundle(move segs, move meta); return .Some(json_error("BAD_REQUEST", "Invalid facets array.")) }
     }
     if facets_opt is .Some(fcur) {
         let cur = fcur
@@ -4549,19 +4832,19 @@ priv fn handle_search_snapshot(
         }
     }
     let count_mode_str = payload.str_or("count_mode", "exact") catch {
-        std.json.Bad { .. } => { release_snapshot_bundle(move segs, move meta); return json_error("BAD_REQUEST", "Invalid count_mode.") }
+        std.json.Bad { .. } => { release_snapshot_bundle(move segs, move meta); return .Some(json_error("BAD_REQUEST", "Invalid count_mode.")) }
     }
     let count_mode: u8 = match count_mode_str {
         "exact" => COUNT_MODE_EXACT,
         "bounded" => COUNT_MODE_BOUNDED,
         "none" => COUNT_MODE_NONE,
-        _ => { release_snapshot_bundle(move segs, move meta); return json_error("BAD_REQUEST", "Unsupported count_mode.") }
+        _ => { release_snapshot_bundle(move segs, move meta); return .Some(json_error("BAD_REQUEST", "Unsupported count_mode.")) }
     }
     let count_limit = payload.u64_or("count_limit", 1000) catch {
-        std.json.Bad { .. } => { release_snapshot_bundle(move segs, move meta); return json_error("BAD_REQUEST", "Invalid count_limit.") }
+        std.json.Bad { .. } => { release_snapshot_bundle(move segs, move meta); return .Some(json_error("BAD_REQUEST", "Invalid count_limit.")) }
     }
     let timeout_ms = payload.u64_or("timeout_ms", 0) catch {
-        std.json.Bad { .. } => { release_snapshot_bundle(move segs, move meta); return json_error("BAD_REQUEST", "Invalid timeout_ms.") }
+        std.json.Bad { .. } => { release_snapshot_bundle(move segs, move meta); return .Some(json_error("BAD_REQUEST", "Invalid timeout_ms.")) }
     }
     let eff_limit = if raw_limit == 0 { 1 } else { raw_limit }
     let t0 = std.perf.now_ns()
@@ -4581,9 +4864,17 @@ priv fn handle_search_snapshot(
             count_mode: count_mode,
             count_limit: count_limit,
         }
+        let map_idx0 = match if seg_paths.len() > 0 { ensure_cached_map(mut maps, seg_paths[0]) } else { Option<u64>.None } {
+            .Some(mi) => mi,
+            .None => {
+                release_snapshot_bundle(move segs, move meta)
+                return .None
+            }
+        }
+        let data0 = maps[map_idx0].map.view_of()
         let (invalid_single_filter, r) = std.sync.Shared.with(meta, |m| {
             let h0 = if m.hidden_docs.len() > 0 { m.hidden_docs[0].view_of() } else { [] }
-            std.sync.Shared.with_mutex(segs[0], |mut seg| {
+            std.sync.Shared.with(segs[0], |seg| {
                 let seg_filter: Option<FilterExpr> = match filter_cur_opt {
                     .None => .None,
                     .Some(fc) => {
@@ -4598,12 +4889,12 @@ priv fn handle_search_snapshot(
                         parsed
                     },
                 }
-                (false, seg.search_native_with_hidden(req, seg_filter, sort_specs.view_of(), offset, opts, facet_fields.view_of(), h0, deadline_ns))
+                (false, seg.search_native_with_hidden(data0, req, seg_filter, sort_specs.view_of(), offset, opts, facet_fields.view_of(), h0, deadline_ns))
             })
         })
         release_snapshot_bundle(move segs, move meta)
         if invalid_single_filter {
-            return json_error("BAD_REQUEST", "Invalid filter expression.")
+            return .Some(json_error("BAD_REQUEST", "Invalid filter expression."))
         }
         r
     } else {
@@ -4639,20 +4930,38 @@ priv fn handle_search_snapshot(
                 fields: fields.clone(),
                 limit: eff_limit,
             }
-            let seg_eval = std.sync.Shared.with(meta, |m| {
+            let map_idx = match if rev < seg_paths.len() { ensure_cached_map(mut maps, seg_paths[rev]) } else { Option<u64>.None } {
+                .Some(mi) => mi,
+                .None => {
+                    release_snapshot_bundle(move segs, move meta)
+                    return .None
+                }
+            }
+            let seg_data = maps[map_idx].map.view_of()
+            let (invalid_seg_filter, seg_eval) = std.sync.Shared.with(meta, |m| {
                 let seg_hidden = if rev < m.hidden_docs.len() { m.hidden_docs[rev].view_of() } else { [] }
-                std.sync.Shared.with_mutex(segs[rev], |mut seg| {
+                std.sync.Shared.with(segs[rev], |seg| {
                     let seg_filter: Option<FilterExpr> = match filter_cur_opt {
                         .None => .None,
-                        .Some(fc) => try {
-                            parse_filter_expr(fc, seg)?
-                        } catch {
-                            std.json.Bad { .. } => Option<FilterExpr>.None
+                        .Some(fc) => {
+                            let parsed: Option<FilterExpr> = try {
+                                parse_filter_expr(fc, seg)?
+                            } catch {
+                                std.json.Bad { .. } => Option<FilterExpr>.None
+                            }
+                            if parsed.is_none() {
+                                return (true, SegmentEvalResult { hits: [], facets: [], total_visible: 0, truncated: false, deadline_exceeded: false })
+                            }
+                            parsed
                         },
                     }
-                    seg.search_segment_eval(rev, seg_req, seg_filter, sort_specs.view_of(), top_k, rank, facet_fields.view_of(), seg_hidden, deadline_ns)
+                    (false, seg.search_segment_eval(seg_data, rev, seg_req, seg_filter, sort_specs.view_of(), top_k, rank, facet_fields.view_of(), seg_hidden, deadline_ns))
                 })
             })
+            if invalid_seg_filter {
+                release_snapshot_bundle(move segs, move meta)
+                return .Some(json_error("BAD_REQUEST", "Invalid filter expression."))
+            }
             if seg_eval.deadline_exceeded {
                 deadline_hit = true
                 break
@@ -4760,7 +5069,16 @@ priv fn handle_search_snapshot(
                     if include_stored {
                         let sidx = merged_hits[oi].seg_idx
                         let iid = merged_hits[oi].internal_id
-                        let sjson = std.sync.Shared.with_mutex(segs[sidx], |mut s| s.read_stored_json(iid) ?? "")
+                        let sjson = match if sidx < seg_paths.len() { ensure_cached_map(mut maps, seg_paths[sidx]) } else { Option<u64>.None } {
+                            .Some(mi) => {
+                                let sd = maps[mi].map.view_of()
+                                std.sync.Shared.with(segs[sidx], |s| s.read_stored_json(sd, iid) ?? "")
+                            }
+                            .None => {
+                                release_snapshot_bundle(move segs, move meta)
+                                return .None
+                            }
+                        }
                         out_stored.push(move sjson)
                     }
                     oi += 1
@@ -4808,7 +5126,7 @@ priv fn handle_search_snapshot(
         }
     }
     if result.deadline_exceeded {
-        return json_error("DEADLINE_EXCEEDED", "Search exceeded execution deadline.")
+        return .Some(json_error("DEADLINE_EXCEEDED", "Search exceeded execution deadline."))
     }
     let elapsed_us = (std.perf.now_ns() - t0) / 1000
     if result.total_candidates >= 50000 || elapsed_us >= 25000 {
@@ -4898,46 +5216,89 @@ priv fn handle_search_snapshot(
     d.push_str(",\"latency_us\":")
     d.push_u64(elapsed_us)
     d.push_byte('}')
-    json_ok_raw(d.view_of())
+    .Some(json_ok_raw(d.view_of()))
 }
 
 priv fn handle_suggest_snapshot(
     reg_lock: view std.sync.Shared<std.sync.Mutex<SnapshotRegistry>>,
     index_path: str,
+    mut maps: Vec<CachedMap>,
     name: str,
     payload: std.json.Cursor,
 ) -> std.bytes.Bytes needs { std.sys.Fs, std.os.Libc } {
+    let attempt: u64 = 0
+    while attempt < 3 {
+        if handle_suggest_snapshot_once(reg_lock, index_path, mut maps, name, payload) is .Some(resp) {
+            return resp
+        }
+        attempt += 1
+    }
+    json_error("INTERNAL_ERROR", "Failed to map segment file.")
+}
+
+priv fn handle_suggest_snapshot_once(
+    reg_lock: view std.sync.Shared<std.sync.Mutex<SnapshotRegistry>>,
+    index_path: str,
+    mut maps: Vec<CachedMap>,
+    name: str,
+    payload: std.json.Cursor,
+) -> Option<std.bytes.Bytes> needs { std.sys.Fs, std.os.Libc } {
     let prefix = payload.str_or("prefix", "") catch {
-        std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Invalid prefix string.") }
+        std.json.Bad { .. } => { return .Some(json_error("BAD_REQUEST", "Invalid prefix string.")) }
     }
     if prefix.len() > MAX_QUERY_BYTES {
-        return json_error("PAYLOAD_TOO_LARGE", "Prefix exceeded maximum length.")
+        return .Some(json_error("PAYLOAD_TOO_LARGE", "Prefix exceeded maximum length."))
     }
     let limit = payload.u64_or("limit", 10) catch {
-        std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Invalid limit.") }
+        std.json.Bad { .. } => { return .Some(json_error("BAD_REQUEST", "Invalid limit.")) }
     }
     let bundle = match acquire_snapshot_bundle(reg_lock, index_path, name) {
         .Some(b) => b,
-        .None => { return json_error("INDEX_NOT_FOUND", "Index not found.") }
+        .None => { return .Some(json_error("INDEX_NOT_FOUND", "Index not found.")) }
     }
     let (segs, meta, gen) = bundle
+    let seg_paths: Vec<str> = []
+    std.sync.Shared.with(meta, |m| {
+        let sni: u64 = 0
+        while sni < m.seg_names.len() {
+            seg_paths.push(std.path.join(index_path, m.seg_names[sni]))
+            sni += 1
+        }
+    })
     let t0 = std.perf.now_ns()
     let terms: Vec<str> = []
     let seen: Map<str, bool> = Map.new()
+    let map_failed = false
+    let sidx_i: u64 = 0
     let _ = segs.drain_with { move snap =>
-        let seg_terms = std.sync.Shared.with_mutex(snap, |mut seg| seg.suggest(prefix.clone(), limit))
-        let si: u64 = 0
-        while si < seg_terms.len() && terms.len() < limit {
-            let t = seg_terms[si]
-            if !seen.contains(t) {
-                seen.insert(t.clone(), true)
-                terms.push(t.clone())
+        if !map_failed {
+            let seg_terms = match if sidx_i < seg_paths.len() { ensure_cached_map(mut maps, seg_paths[sidx_i]) } else { Option<u64>.None } {
+                .Some(mi) => {
+                    let sd = maps[mi].map.view_of()
+                    std.sync.Shared.with(snap, |seg| seg.suggest(sd, prefix.clone(), limit))
+                }
+                .None => {
+                    map_failed = true
+                    []
+                }
             }
-            si += 1
+            sidx_i += 1
+            let si: u64 = 0
+            while si < seg_terms.len() && terms.len() < limit {
+                let t = seg_terms[si]
+                if !seen.contains(t) {
+                    seen.insert(t.clone(), true)
+                    terms.push(t.clone())
+                }
+                si += 1
+            }
         }
         release_snapshot(move snap)
     }
     std.sync.Shared.release(move meta)
+    if map_failed {
+        return .None
+    }
     let elapsed_us = (std.perf.now_ns() - t0) / 1000
 
     let d = std.bytes.Bytes.new()
@@ -4955,33 +5316,51 @@ priv fn handle_suggest_snapshot(
     d.push_str(",\"latency_us\":")
     d.push_u64(elapsed_us)
     d.push_byte('}')
-    json_ok_raw(d.view_of())
+    .Some(json_ok_raw(d.view_of()))
 }
 
 priv fn handle_fuzzy_snapshot(
     reg_lock: view std.sync.Shared<std.sync.Mutex<SnapshotRegistry>>,
     index_path: str,
+    mut maps: Vec<CachedMap>,
     name: str,
     payload: std.json.Cursor,
 ) -> std.bytes.Bytes needs { std.sys.Fs, std.os.Libc } {
+    let attempt: u64 = 0
+    while attempt < 3 {
+        if handle_fuzzy_snapshot_once(reg_lock, index_path, mut maps, name, payload) is .Some(resp) {
+            return resp
+        }
+        attempt += 1
+    }
+    json_error("INTERNAL_ERROR", "Failed to map segment file.")
+}
+
+priv fn handle_fuzzy_snapshot_once(
+    reg_lock: view std.sync.Shared<std.sync.Mutex<SnapshotRegistry>>,
+    index_path: str,
+    mut maps: Vec<CachedMap>,
+    name: str,
+    payload: std.json.Cursor,
+) -> Option<std.bytes.Bytes> needs { std.sys.Fs, std.os.Libc } {
     let query = payload.str_or("query", "") catch {
-        std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Invalid query string.") }
+        std.json.Bad { .. } => { return .Some(json_error("BAD_REQUEST", "Invalid query string.")) }
     }
     if query.len() > MAX_QUERY_BYTES {
-        return json_error("PAYLOAD_TOO_LARGE", "Query exceeded maximum length.")
+        return .Some(json_error("PAYLOAD_TOO_LARGE", "Query exceeded maximum length."))
     }
     let max_distance = payload.u64_or("max_distance", 1) catch {
-        std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Invalid max_distance.") }
+        std.json.Bad { .. } => { return .Some(json_error("BAD_REQUEST", "Invalid max_distance.")) }
     }
     let raw_limit = payload.u64_or("limit", 50) catch {
-        std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Invalid limit.") }
+        std.json.Bad { .. } => { return .Some(json_error("BAD_REQUEST", "Invalid limit.")) }
     }
     if raw_limit > MAX_CANDIDATE_LIMIT {
-        return json_error("CANDIDATE_LIMIT_EXCEEDED", "Requested limit exceeded maximum allowed candidates.")
+        return .Some(json_error("CANDIDATE_LIMIT_EXCEEDED", "Requested limit exceeded maximum allowed candidates."))
     }
     let fields: Vec<str> = []
     let fields_opt = payload.opt_field("fields") catch {
-        std.json.Bad { .. } => { return json_error("BAD_REQUEST", "Invalid fields array.") }
+        std.json.Bad { .. } => { return .Some(json_error("BAD_REQUEST", "Invalid fields array.")) }
     }
     if fields_opt is .Some(fc) {
         let cur = fc
@@ -5004,32 +5383,60 @@ priv fn handle_fuzzy_snapshot(
     }
     let bundle = match acquire_snapshot_bundle(reg_lock, index_path, name) {
         .Some(b) => b,
-        .None => { return json_error("INDEX_NOT_FOUND", "Index not found.") }
+        .None => { return .Some(json_error("INDEX_NOT_FOUND", "Index not found.")) }
     }
     let (segs, meta, gen) = bundle
+    let seg_paths: Vec<str> = []
+    std.sync.Shared.with(meta, |m| {
+        let sni: u64 = 0
+        while sni < m.seg_names.len() {
+            seg_paths.push(std.path.join(index_path, m.seg_names[sni]))
+            sni += 1
+        }
+    })
     let capped_limit = if raw_limit == 0 { 1 } else { raw_limit }
     let t0 = std.perf.now_ns()
     let no_del_single = segs.len() == 1 && std.sync.Shared.with(meta, |m| m.deleted_ids.is_empty())
     let result: RankedSearchResult = if no_del_single {
-        let r = std.sync.Shared.with_mutex(segs[0], |mut seg| seg.search_fuzzy(query, fields, max_distance, capped_limit))
+        let map_idx0 = match if seg_paths.len() > 0 { ensure_cached_map(mut maps, seg_paths[0]) } else { Option<u64>.None } {
+            .Some(mi) => mi,
+            .None => {
+                release_snapshot_bundle(move segs, move meta)
+                return .None
+            }
+        }
+        let sd0 = maps[map_idx0].map.view_of()
+        let r = std.sync.Shared.with(segs[0], |seg| seg.search_fuzzy(sd0, query, fields, max_distance, capped_limit))
         release_snapshot_bundle(move segs, move meta)
         r
     } else {
         let merged_fuzzy: Vec<(str, u64, u64)> = []
         let total_fuzzy: u64 = 0
+        let any_truncated = false
         let rev = segs.len()
         while rev > 0 {
             rev -= 1
+            let map_idx = match if rev < seg_paths.len() { ensure_cached_map(mut maps, seg_paths[rev]) } else { Option<u64>.None } {
+                .Some(mi) => mi,
+                .None => {
+                    release_snapshot_bundle(move segs, move meta)
+                    return .None
+                }
+            }
+            let sd = maps[map_idx].map.view_of()
             let sr = std.sync.Shared.with(meta, |m| {
                 let seg_hidden = if rev < m.hidden_docs.len() { m.hidden_docs[rev].view_of() } else { [] }
-                std.sync.Shared.with_mutex(segs[rev], |mut seg| seg.search_fuzzy_with_hidden(query.clone(), fields.clone(), max_distance, capped_limit, seg_hidden))
+                std.sync.Shared.with(segs[rev], |seg| seg.search_fuzzy_with_hidden(sd, query.clone(), fields.clone(), max_distance, capped_limit, seg_hidden))
             })
+            total_fuzzy += sr.total_candidates
+            if sr.truncated {
+                any_truncated = true
+            }
             let ri: u64 = 0
             while ri < sr.ids.len() {
                 let doc_id = sr.ids[ri]
                 let sc = if ri < sr.scores.len() { sr.scores[ri] } else { 0 }
                 merged_fuzzy.push((doc_id.clone(), sc, rev))
-                total_fuzzy += 1
                 ri += 1
             }
         }
@@ -5061,7 +5468,7 @@ priv fn handle_fuzzy_snapshot(
             ids: out_ids,
             scores: out_scores,
             total_candidates: total_fuzzy,
-            truncated: false,
+            truncated: any_truncated,
         }
     }
     let elapsed_us = (std.perf.now_ns() - t0) / 1000
@@ -5094,7 +5501,7 @@ priv fn handle_fuzzy_snapshot(
     d.push_str(",\"latency_us\":")
     d.push_u64(elapsed_us)
     d.push_byte('}')
-    json_ok_raw(d.view_of())
+    .Some(json_ok_raw(d.view_of()))
 }
 
 priv fn parse_json_filter_val(c: std.json.Cursor, declared: Option<FilterFieldType>) -> Option<FilterVal> fails { std.json.Bad } {
@@ -5356,25 +5763,26 @@ priv fn seed_streaming_builder_from_segment(
     name: str,
     seg_path: str,
 ) needs { std.sys.Fs, std.os.Libc } fails { StreamError } {
-    let seg_opt: Option<MappedSegment> = try {
-        Option.Some(MappedSegment.open_path(name, seg_path, 0)?)
+    let seg_opt: Option<MappedFile> = try {
+        Option.Some(MappedFile.open_path(name, seg_path, 0)?)
     } catch {
-        StorageError.Truncated => Option<MappedSegment>.None
-        StorageError.BadMagic => Option<MappedSegment>.None
-        StorageError.UnsupportedVersion => Option<MappedSegment>.None
-        StorageError.LengthMismatch => Option<MappedSegment>.None
-        StorageError.ChecksumMismatch => Option<MappedSegment>.None
-        StorageError.Malformed => Option<MappedSegment>.None
-        StorageError.LimitExceeded => Option<MappedSegment>.None
-        std.os.Errno { .. } => Option<MappedSegment>.None
+        StorageError.Truncated => Option<MappedFile>.None
+        StorageError.BadMagic => Option<MappedFile>.None
+        StorageError.UnsupportedVersion => Option<MappedFile>.None
+        StorageError.LengthMismatch => Option<MappedFile>.None
+        StorageError.ChecksumMismatch => Option<MappedFile>.None
+        StorageError.Malformed => Option<MappedFile>.None
+        StorageError.LimitExceeded => Option<MappedFile>.None
+        std.os.Errno { .. } => Option<MappedFile>.None
     }
-    let seg = match seg_opt {
+    let mf = match seg_opt {
         .Some(s) => s,
         .None => { return }
     }
 
     let res = try {
-        let data = seg.map.view_of()
+        let seg = mf.seg
+        let data = mf.map.view_of()
 
         // Declare filter & sort schemas and build doc_id -> filters map
         let doc_filters: Map<u64, Map<str, FilterVal>> = Map.new()
@@ -5506,7 +5914,7 @@ priv fn seed_streaming_builder_from_segment(
                     }
                     sci += 1
                 }
-                let stored = seg.read_stored_json(internal_id) ?? ""
+                let stored = seg.read_stored_json(data, internal_id) ?? ""
                 sb.upsert_complete(ext_id, fields_map, flts, srts, stored)?
             }
             di += 1
@@ -5516,7 +5924,7 @@ priv fn seed_streaming_builder_from_segment(
         err => Option.Some(err)
     }
 
-    let _ = MappedSegment.close(move seg)
+    let _ = MappedFile.close(move mf)
     if res is .Some(err) {
         fail err
     }

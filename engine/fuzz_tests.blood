@@ -268,8 +268,8 @@ test "MappedSegment serves exact prefix contains tokens suggest and fuzzy from m
         let ok_suggest = false
         let ok_fuzzy = false
         if saved {
-            let seg_opt: Option<MappedSegment> = try {
-                Option.Some(MappedSegment.open_path("products", path, 3)?)
+            let seg_opt: Option<MappedFile> = try {
+                Option.Some(MappedFile.open_path("products", path, 3)?)
             } catch {
                 StorageError.Truncated => Option.None
                 StorageError.BadMagic => Option.None
@@ -281,22 +281,23 @@ test "MappedSegment serves exact prefix contains tokens suggest and fuzzy from m
                 std.os.Errno { .. } => Option.None
             }
             match seg_opt {
-                .Some(seg) => {
-                    let s1 = seg.search(SearchRequest { query: "iphone", mode: .Contains, fields: [], limit: 10 })
-                    let s2 = seg.search(SearchRequest { query: "sam gal", mode: .Prefix, fields: ["name"], limit: 10 })
-                    let s3 = seg.search(SearchRequest { query: "SAM-S25", mode: .Exact, fields: ["sku"], limit: 10 })
-                    let s4 = seg.search(SearchRequest { query: "pro apple", mode: .Tokens, fields: ["name"], limit: 10 })
-                    let st = seg.stats()
+                .Some(mf) => {
+                    let data = mf.map.view_of()
+                    let s1 = mf.seg.search(data, SearchRequest { query: "iphone", mode: .Contains, fields: [], limit: 10 })
+                    let s2 = mf.seg.search(data, SearchRequest { query: "sam gal", mode: .Prefix, fields: ["name"], limit: 10 })
+                    let s3 = mf.seg.search(data, SearchRequest { query: "SAM-S25", mode: .Exact, fields: ["sku"], limit: 10 })
+                    let s4 = mf.seg.search(data, SearchRequest { query: "pro apple", mode: .Tokens, fields: ["name"], limit: 10 })
+                    let st = mf.seg.stats()
                     ok_search = s1.total_candidates == 1 && s1.ids[0] == "1"
                         && s2.total_candidates == 1 && s2.ids[0] == "2"
                         && s3.total_candidates == 1 && s3.ids[0] == "2"
                         && s4.total_candidates == 1 && s4.ids[0] == "1"
                         && st.active_docs == 3 && st.tombstones == 1 && st.generation == 3
-                    let sug = seg.suggest("ip", 5)
+                    let sug = mf.seg.suggest(data, "ip", 5)
                     ok_suggest = sug.len() == 2 && sug[0] == "ip16" && sug[1] == "iphone"
-                    let fuz = seg.search_fuzzy("iphoen", ["name"], 1, 10)
+                    let fuz = mf.seg.search_fuzzy(data, "iphoen", ["name"], 1, 10)
                     ok_fuzzy = fuz.total_candidates == 1 && fuz.ids[0] == "1"
-                    let _ = MappedSegment.close(move seg)
+                    let _ = MappedFile.close(move mf)
                 }
                 .None => {}
             }

@@ -622,12 +622,12 @@ pub fn StreamWriter.sync_and_close(move w: StreamWriter) needs { std.sys.Fs } fa
 }
 
 priv fn compute_crc32c_fd(fd: std.os.Fd, start: u64, len: u64) -> u32 needs { std.sys.Fs } fails { StreamError } {
-    let chunk = std.bytes.Bytes.with_capacity(STREAM_WRITE_CHUNK_BYTES)
+    let chunk = std.bytes.Bytes.with_capacity(1048576)
     let pos = start
     let remaining = len
     let crc: u32 = 0
     while remaining > 0 {
-        let want = if remaining < STREAM_WRITE_CHUNK_BYTES { remaining } else { STREAM_WRITE_CHUNK_BYTES }
+        let want = if remaining < 1048576 { remaining } else { 1048576 }
         chunk.clear()
         let got = std.sys.Fs.read_at(fd, pos, want, mut chunk) catch {
             std.sys.IoError { kind, .. } => {
@@ -935,11 +935,14 @@ pub fn flush_run_buffer(path: str, mut buf: RunBuffer, run_seq: u64) -> u64 need
 
         // Section 1: Schema fields + filter schema.
         w.write_u32_le(buf.schema_fields.len().to_u32())?
+        let schema_pos: Map<str, u64> = Map.new()
         let si: u64 = 0
         while si < buf.schema_fields.len() {
             w.write_str_u16(buf.schema_fields[si])?
+            schema_pos.insert(buf.schema_fields[si].clone(), si)
             si += 1
         }
+        let filter_pos: Map<str, u64> = Map.new()
         w.write_u16_le(buf.filter_fields.len().to_u16())?
         let fsi: u64 = 0
         while fsi < buf.filter_fields.len() {
@@ -947,8 +950,10 @@ pub fn flush_run_buffer(path: str, mut buf: RunBuffer, run_seq: u64) -> u64 need
             let fft = buf.filter_types.lookup(ffn) ?? FilterFieldType.String
             w.write_str_u16(ffn)?
             w.write_u8(FilterFieldType.to_u8(fft))?
+            filter_pos.insert(ffn.clone(), fsi)
             fsi += 1
         }
+        let sort_pos: Map<str, u64> = Map.new()
         w.write_u16_le(buf.sort_fields.len().to_u16())?
         let ssi: u64 = 0
         while ssi < buf.sort_fields.len() {
@@ -956,6 +961,7 @@ pub fn flush_run_buffer(path: str, mut buf: RunBuffer, run_seq: u64) -> u64 need
             let sft = buf.sort_types.lookup(sfn) ?? FilterFieldType.String
             w.write_str_u16(sfn)?
             w.write_u8(FilterFieldType.to_u8(sft))?
+            sort_pos.insert(sfn.clone(), ssi)
             ssi += 1
         }
 
@@ -991,8 +997,9 @@ pub fn flush_run_buffer(path: str, mut buf: RunBuffer, run_seq: u64) -> u64 need
                 let fi: u64 = 0
                 while fi < fkeys.len() {
                     let fk = fkeys[fi]
-                    let fidx = find_field_index(buf.schema_fields, fk) catch {
-                        std.Malformed { .. } => { fail StreamError.Malformed }
+                    let fidx = match schema_pos.lookup(fk) {
+                        .Some(idx) => idx,
+                        .None => { fail StreamError.Malformed }
                     }
                     w.write_u16_le(fidx.to_u16())?
                     let fv = rec.fields.lookup(fk) ?? ""
@@ -1016,8 +1023,9 @@ pub fn flush_run_buffer(path: str, mut buf: RunBuffer, run_seq: u64) -> u64 need
                 let flti: u64 = 0
                 while flti < flt_keys.len() {
                     let fltk = flt_keys[flti]
-                    let flt_idx = find_field_index(buf.filter_fields, fltk) catch {
-                        std.Malformed { .. } => { fail StreamError.Malformed }
+                    let flt_idx = match filter_pos.lookup(fltk) {
+                        .Some(idx) => idx,
+                        .None => { fail StreamError.Malformed }
                     }
                     w.write_u16_le(flt_idx.to_u16())?
                     if rec.filters.get_view_str(fltk) is .Some(fltv) {
@@ -1032,8 +1040,9 @@ pub fn flush_run_buffer(path: str, mut buf: RunBuffer, run_seq: u64) -> u64 need
                 let srti: u64 = 0
                 while srti < srt_keys.len() {
                     let srtk = srt_keys[srti]
-                    let srt_idx = find_field_index(buf.sort_fields, srtk) catch {
-                        std.Malformed { .. } => { fail StreamError.Malformed }
+                    let srt_idx = match sort_pos.lookup(srtk) {
+                        .Some(idx) => idx,
+                        .None => { fail StreamError.Malformed }
                     }
                     w.write_u16_le(srt_idx.to_u16())?
                     if rec.sorts.get_view_str(srtk) is .Some(srtv) {
@@ -1644,6 +1653,24 @@ pub fn cleanup_build_dir(build_dir: str) needs { std.sys.Fs } {
 }
 
 pub fn cleanup_stale_tmp_dirs(index_path: str) needs { std.sys.Fs } {
+    // Remove orphaned *.fss.tmp compaction/commit files left by interrupted processes
+    let root_entries = std.sys.Fs.list(index_path) catch {
+        std.sys.IoError { .. } => []
+    }
+    let ri: u64 = 0
+    while ri < root_entries.len() {
+        let re = root_entries[ri]
+        if re.name.ends_with(".fss.tmp") {
+            let _ = try {
+                std.sys.Fs.remove(std.path.join(index_path, re.name))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+        ri += 1
+    }
+
     let tmp_root = std.path.join(index_path, ".tmp")
     let exists = std.sys.Fs.exists(tmp_root) catch {
         std.sys.IoError { .. } => false
@@ -1921,10 +1948,24 @@ priv fn merge_run_group(
         // Section 1: Unified schema fields (+ filter schema for FSR1 or v2).
         let sec1_offset = w.written
         w.write_u32_le(unified_schema.len().to_u32())?
+        let unified_schema_pos: Map<str, u64> = Map.new()
         let sci: u64 = 0
         while sci < unified_schema.len() {
             w.write_str_u16(unified_schema[sci])?
+            unified_schema_pos.insert(unified_schema[sci].clone(), sci)
             sci += 1
+        }
+        let unified_filter_pos: Map<str, u64> = Map.new()
+        let unified_sort_pos: Map<str, u64> = Map.new()
+        let upi: u64 = 0
+        while upi < unified_filter_fields.len() {
+            unified_filter_pos.insert(unified_filter_fields[upi].clone(), upi)
+            upi += 1
+        }
+        let uspi: u64 = 0
+        while uspi < unified_sort_fields.len() {
+            unified_sort_pos.insert(unified_sort_fields[uspi].clone(), uspi)
+            uspi += 1
         }
         if !as_final_fss || write_v2 {
             w.write_u16_le(unified_filter_fields.len().to_u16())?
@@ -2044,8 +2085,9 @@ priv fn merge_run_group(
                         let fi: u64 = 0
                         while fi < fkeys.len() {
                             let fk = fkeys[fi]
-                            let fidx = find_field_index(unified_schema.view_of(), fk) catch {
-                                std.Malformed { .. } => { fail StreamError.Malformed }
+                            let fidx = match unified_schema_pos.lookup(fk) {
+                                .Some(idx) => idx,
+                                .None => { fail StreamError.Malformed }
                             }
                             w.write_u16_le(fidx.to_u16())?
                             let fv = win_fields.lookup(fk) ?? ""
@@ -2103,8 +2145,9 @@ priv fn merge_run_group(
                         let fi: u64 = 0
                         while fi < fkeys.len() {
                             let fk = fkeys[fi]
-                            let fidx = find_field_index(unified_schema.view_of(), fk) catch {
-                                std.Malformed { .. } => { fail StreamError.Malformed }
+                            let fidx = match unified_schema_pos.lookup(fk) {
+                                .Some(idx) => idx,
+                                .None => { fail StreamError.Malformed }
                             }
                             w.write_u16_le(fidx.to_u16())?
                             let fv = win_fields.lookup(fk) ?? ""
@@ -2116,8 +2159,9 @@ priv fn merge_run_group(
                         let flti: u64 = 0
                         while flti < flt_keys.len() {
                             let fltk = flt_keys[flti]
-                            let flt_idx = find_field_index(unified_filter_fields.view_of(), fltk) catch {
-                                std.Malformed { .. } => { fail StreamError.Malformed }
+                            let flt_idx = match unified_filter_pos.lookup(fltk) {
+                                .Some(idx) => idx,
+                                .None => { fail StreamError.Malformed }
                             }
                             w.write_u16_le(flt_idx.to_u16())?
                             if win_filters.get_view_str(fltk) is .Some(fltv) {

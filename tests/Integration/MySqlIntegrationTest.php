@@ -7,6 +7,7 @@ namespace DevRavik\FastSearch\Tests\Integration;
 use DevRavik\FastSearch\Connections\SocketConnection;
 use DevRavik\FastSearch\Contracts\EngineInterface;
 use DevRavik\FastSearch\Engines\SocketEngine;
+use DevRavik\FastSearch\Exceptions\FastSearchException;
 use DevRavik\FastSearch\FastSearchManager;
 use DevRavik\FastSearch\Query\QueryPlanner;
 use DevRavik\FastSearch\Synchronization\ChangeRepository;
@@ -209,7 +210,12 @@ final class MySqlIntegrationTest extends TestCase
         $this->assertSame(1, $sync['deleted']);
 
         // 4. Verify non-searchable secret_token cannot be searched directly or found in index.
-        $this->assertSame([], $manager->engine()->search('products', 'never-index-me', 'contains', ['secret_token'], 50)['ids']);
+        try {
+            $manager->engine()->search('products', 'never-index-me', 'contains', ['secret_token'], 50);
+            $this->fail('Expected FIELD_NOT_SEARCHABLE for non-searchable field.');
+        } catch (FastSearchException $e) {
+            $this->assertStringContainsString('FIELD_NOT_SEARCHABLE', $e->getMessage());
+        }
 
         // 5. Differential search tests on live MySQL/MariaDB + live fastsearchd.
         $page = Product::query()

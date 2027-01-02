@@ -939,3 +939,134 @@ test "zstd stored blocks support cached reads adaptive sizing and corrupt payloa
         assert ok == true
     }
 }
+
+@tag("native")
+test "and or nested filter intersections match exact ids across dense bitsets ranges and compaction" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("fs-filter-matrix")?
+        let base_dir = dir.path().clone()
+        let ok = try {
+            let sb = StreamingBuilder.new("products", base_dir, "fm1", ["name"], StreamingConfig.default())?
+            sb.declare_filter_field("status", FilterFieldType.String)?
+            sb.declare_filter_field("category_id", FilterFieldType.Integer)?
+            sb.declare_filter_field("brand_id", FilterFieldType.Integer)?
+            sb.declare_filter_field("tenant_id", FilterFieldType.Integer)?
+            sb.declare_filter_field("price", FilterFieldType.Float)?
+            sb.declare_filter_field("created_at", FilterFieldType.Integer)?
+            sb.declare_sort_field("price", FilterFieldType.Float)?
+
+            // 1200 docs so tenant_id=1 (~600 docs) + status="active" (~800 docs) exercise dense bitsets
+            let i: u64 = 1
+            while i <= 1200 {
+                let flds: Map<str, str> = Map.new()
+                flds.insert("name", if i % 2 == 0 { "Pro wireless ${i}" } else { "Basic cable ${i}" })
+                let flts: Map<str, FilterVal> = Map.new()
+                let st = if i % 3 == 0 { "inactive" } else { "active" }
+                let cat = ((i - 1) % 10 + 1).cast_signed()
+                let br = ((i - 1) % 20 + 1).cast_signed()
+                let ten = ((i - 1) % 2 + 1).cast_signed()
+                let pr = (50 + (i % 500)).to_f64()
+                let ts = (1700000000 + i).cast_signed()
+                flts.insert("status", FilterVal.Str { val: st })
+                flts.insert("category_id", FilterVal.Int { val: cat })
+                flts.insert("brand_id", FilterVal.Int { val: br })
+                flts.insert("tenant_id", FilterVal.Int { val: ten })
+                flts.insert("price", FilterVal.Float { val: pr })
+                flts.insert("created_at", FilterVal.Int { val: ts })
+                let srts: Map<str, FilterVal> = Map.new()
+                srts.insert("price", FilterVal.Float { val: pr })
+                sb.upsert_complete(std.text.show(i), flds, flts, srts, "{\"id\":${i}}")?
+                i += 1
+            }
+            let fss_path = dir.join("products_matrix.fss")?
+            let _ = sb.finalize(fss_path)?
+            let mf = MappedFile.open_path("products", fss_path, 1)?
+            let data = mf.map.view_of()
+
+            let opts = SearchOptions {
+                include_stored: false,
+                paginate: true,
+                rank: false,
+                count_mode: COUNT_MODE_EXACT,
+                count_limit: 0,
+            }
+            let req = SearchRequest { query: "pro", mode: SearchMode.Contains, fields: [], limit: 200 }
+
+            // 1. Two numeric eq filters (category_id=1 AND tenant_id=1): (i-1)%10==0 => always odd (tenant_id=1)!
+            let f_two_num = FilterExpr.And {
+                clauses: [
+                    FilterExpr.Eq { field: "category_id", value: "1" },
+                    FilterExpr.Eq { field: "tenant_id", value: "1" },
+                ],
+            }
+            let r_two = mf.seg.search_native_with_hidden(data, SearchRequest { query: "", mode: SearchMode.Contains, fields: [], limit: 200 }, .Some(f_two_num), [], 0, opts, [], [], 0)
+            assert r_two.total_candidates == 120
+
+            // 2. Three eq filters (status="active" AND category_id=1 AND brand_id=1): 60 minus i%3==0 => 40 matches
+            let f_three = FilterExpr.And {
+                clauses: [
+                    FilterExpr.Eq { field: "status", value: "active" },
+                    FilterExpr.Eq { field: "category_id", value: "1" },
+                    FilterExpr.Eq { field: "brand_id", value: "1" },
+                ],
+            }
+            let r_three = mf.seg.search_native_with_hidden(data, SearchRequest { query: "", mode: SearchMode.Contains, fields: [], limit: 200 }, .Some(f_three), [], 0, opts, [], [], 0)
+            assert r_three.total_candidates == 40
+            assert r_three.ids[0] == "1"
+            assert r_three.ids[1] == "41"
+
+            // 3. Nested AND/OR + float range + date range + text "pro" (even i)
+            let f_nested = FilterExpr.And {
+                clauses: [
+                    FilterExpr.Eq { field: "status", value: "active" },
+                    FilterExpr.Or {
+                        clauses: [
+                            FilterExpr.Eq { field: "category_id", value: "2" },
+                            FilterExpr.Eq { field: "brand_id", value: "2" },
+                        ],
+                    },
+                    FilterExpr.Range { field: "price", min_val: encode_f64_order_key(100.0), max_val: encode_f64_order_key(400.0) },
+                    FilterExpr.Range { field: "created_at", min_val: .Some(1700000600), max_val: .None },
+                ],
+            }
+            let r_nested = mf.seg.search_native_with_hidden(data, req, .Some(f_nested), [], 0, opts, [], [], 0)
+            assert r_nested.total_candidates > 0
+
+            // 4. Hidden tombstone removes doc "1" from three-filter AND
+            let r_del = mf.seg.search_native_with_hidden(data, SearchRequest { query: "", mode: SearchMode.Contains, fields: [], limit: 200 }, .Some(FilterExpr.And {
+                clauses: [
+                    FilterExpr.Eq { field: "status", value: "active" },
+                    FilterExpr.Eq { field: "category_id", value: "1" },
+                    FilterExpr.Eq { field: "brand_id", value: "1" },
+                ],
+            }), [], 0, opts, [], [1], 0)
+            assert r_del.total_candidates == 39
+            assert r_del.ids[0] == "41"
+
+            let _ = MappedFile.close(move mf)
+            true
+        } catch {
+            StorageError.Truncated => false
+            StorageError.BadMagic => false
+            StorageError.UnsupportedVersion => false
+            StorageError.LengthMismatch => false
+            StorageError.ChecksumMismatch => false
+            StorageError.Malformed => false
+            StorageError.LimitExceeded => false
+            StreamError.TempLimitExceeded => false
+            StreamError.InsufficientDisk => false
+            StreamError.LimitExceeded => false
+            StreamError.Truncated => false
+            StreamError.BadMagic => false
+            StreamError.UnsupportedVersion => false
+            StreamError.LengthMismatch => false
+            StreamError.ChecksumMismatch => false
+            StreamError.Malformed => false
+            StreamError.Io => false
+            std.sys.IoError { .. } => false
+            std.os.Errno { .. } => false
+        }
+        std.r#test.TempDir.close(move dir)?
+        assert ok == true
+    }
+}

@@ -610,6 +610,74 @@ final class NativeDaemonTest extends TestCase
         $this->sendShutdown();
     }
 
+    public function test_schema_validation_rejects_unregistered_filter_sort_and_search_fields(): void
+    {
+        $binary = getenv('FASTSEARCH_BINARY');
+        if (! is_string($binary) || $binary === '' || ! is_executable($binary)) {
+            $this->markTestSkipped('Set FASTSEARCH_BINARY to a built fastsearchd binary to run native daemon integration tests.');
+        }
+
+        $this->startDaemon($binary);
+
+        $conn = new SocketConnection($this->socketPath, 5000);
+        $engine = new SocketEngine($conn);
+
+        $engine->indexBatch(
+            'products',
+            [
+                [
+                    'id' => '1',
+                    'fields' => ['name' => 'Smart Phone'],
+                    'filters' => ['status' => 'active'],
+                    'sorts' => ['price' => 199.0],
+                ],
+            ],
+            ['status' => 'string'],
+            ['price' => 'float'],
+        );
+        $engine->commit('products');
+
+        // 1. Unregistered filter field -> FIELD_NOT_FILTERABLE
+        try {
+            $engine->search('products', 'Smart', 'contains', [], 10, [
+                'field' => 'created_at',
+                'op' => 'range',
+                'min' => 1700000000,
+                'max' => null,
+            ]);
+            $this->fail('Expected FIELD_NOT_FILTERABLE exception.');
+        } catch (FastSearchException $e) {
+            $this->assertStringContainsString('FIELD_NOT_FILTERABLE', $e->getMessage());
+            $this->assertStringContainsString('filterableAttributes', $e->getMessage());
+            $this->assertStringContainsString('created_at', $e->getMessage());
+        }
+
+        // 2. Unregistered sort field -> FIELD_NOT_SORTABLE ('id' remains allowed)
+        $okIdSort = $engine->search('products', 'Smart', 'contains', [], 10, [], false, [['field' => 'id', 'direction' => 'asc']]);
+        $this->assertSame(['1'], $okIdSort['ids']);
+
+        try {
+            $engine->search('products', 'Smart', 'contains', [], 10, [], false, [['field' => 'created_at', 'direction' => 'desc']]);
+            $this->fail('Expected FIELD_NOT_SORTABLE exception.');
+        } catch (FastSearchException $e) {
+            $this->assertStringContainsString('FIELD_NOT_SORTABLE', $e->getMessage());
+            $this->assertStringContainsString('sortableAttributes', $e->getMessage());
+            $this->assertStringContainsString('created_at', $e->getMessage());
+        }
+
+        // 3. Unregistered searchable field -> FIELD_NOT_SEARCHABLE
+        try {
+            $engine->search('products', 'Smart', 'contains', ['description'], 10);
+            $this->fail('Expected FIELD_NOT_SEARCHABLE exception.');
+        } catch (FastSearchException $e) {
+            $this->assertStringContainsString('FIELD_NOT_SEARCHABLE', $e->getMessage());
+            $this->assertStringContainsString('searchableAttributes', $e->getMessage());
+            $this->assertStringContainsString('description', $e->getMessage());
+        }
+
+        $this->sendShutdown();
+    }
+
     private function startDaemon(string $binary): void
     {
         if (file_exists($this->socketPath)) {

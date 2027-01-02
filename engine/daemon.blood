@@ -62,6 +62,9 @@ pub struct SnapshotMeta {
     pub deleted_ids: Vec<str>,
     pub hidden_docs: Vec<Vec<u64>>,
     pub total_hidden_count: u64,
+    pub searchable_fields: Vec<str>,
+    pub filterable_fields: Vec<str>,
+    pub sortable_fields: Vec<str>,
 }
 
 pub linear struct CachedMap {
@@ -779,12 +782,18 @@ priv fn acquire_snapshot_bundle(
     let segs = Vec.new_linear<std.sync.Shared<MappedSegment>>()
     let seg_names: Vec<str> = []
     let deleted_ids: Vec<str> = []
+    let searchable_fields: Vec<str> = []
+    let filterable_fields: Vec<str> = []
+    let sortable_fields: Vec<str> = []
     let gen: u64 = 1
 
     match m_opt {
         .Some(m) => {
             gen = m.generation
             deleted_ids = m.deleted_ids
+            searchable_fields = m.searchable_fields
+            filterable_fields = m.filterable_fields
+            sortable_fields = m.sortable_fields
             let si: u64 = 0
             while si < m.segments.len() {
                 let sname = m.segments[si].clone()
@@ -864,6 +873,9 @@ priv fn acquire_snapshot_bundle(
         deleted_ids: deleted_ids,
         hidden_docs: move computed_hidden,
         total_hidden_count: total_hidden,
+        searchable_fields: searchable_fields.clone(),
+        filterable_fields: filterable_fields.clone(),
+        sortable_fields: sortable_fields.clone(),
     })
     let (chosen, extra_segs, extra_meta) = std.sync.Shared.with_mutex(reg_lock, |mut reg| {
         if find_snapshot_pos(reg.snapshots.view_of(), name) is .Some(pos) {
@@ -905,6 +917,9 @@ priv fn publish_snapshot_bundle_with_meta(
     move seg_names: Vec<str>,
     move deleted_ids: Vec<str>,
     move computed_hidden: Vec<Vec<u64>>,
+    searchable_fields: Vec<str>,
+    filterable_fields: Vec<str>,
+    sortable_fields: Vec<str>,
     generation: u64,
     vis_ms: u64,
 ) {
@@ -914,6 +929,9 @@ priv fn publish_snapshot_bundle_with_meta(
         deleted_ids: deleted_ids,
         hidden_docs: move computed_hidden,
         total_hidden_count: total_hidden,
+        searchable_fields: searchable_fields.clone(),
+        filterable_fields: filterable_fields.clone(),
+        sortable_fields: sortable_fields.clone(),
     })
     let old_list: Vec<SnapshotEntry> = Vec.new_linear<SnapshotEntry>()
     let t_lock0 = std.perf.now_ns()
@@ -961,11 +979,27 @@ priv fn publish_snapshot_bundle(
     move seg_names: Vec<str>,
     move deleted_ids: Vec<str>,
     generation: u64,
-) needs { std.os.Libc } {
+) needs { std.os.Libc, std.sys.Fs } {
     let t_vis0 = std.perf.now_ns()
     let computed_hidden = compute_hidden_docs(index_path, segs.view_of(), seg_names.view_of(), deleted_ids.view_of())
     let vis_ms = (std.perf.now_ns() - t_vis0) / 1000000
-    publish_snapshot_bundle_with_meta(reg_lock, name, move segs, move seg_names, move deleted_ids, move computed_hidden, generation, vis_ms)
+    let mpath = manifest_file_path(index_path, name)
+    let (sf_m, ff_m, srt_m): (Vec<str>, Vec<str>, Vec<str>) = match try {
+        Option.Some(load_manifest_fs(mpath)?)
+    } catch {
+        StorageError.Truncated => Option<Manifest>.None
+        StorageError.BadMagic => Option<Manifest>.None
+        StorageError.UnsupportedVersion => Option<Manifest>.None
+        StorageError.LengthMismatch => Option<Manifest>.None
+        StorageError.ChecksumMismatch => Option<Manifest>.None
+        StorageError.Malformed => Option<Manifest>.None
+        StorageError.LimitExceeded => Option<Manifest>.None
+        std.sys.IoError { .. } => Option<Manifest>.None
+    } {
+        .Some(m) => (m.searchable_fields, m.filterable_fields, m.sortable_fields),
+        .None => ([], [], []),
+    }
+    publish_snapshot_bundle_with_meta(reg_lock, name, move segs, move seg_names, move deleted_ids, move computed_hidden, sf_m, ff_m, srt_m, generation, vis_ms)
 }
 
 priv fn publish_snapshot(
@@ -973,7 +1007,7 @@ priv fn publish_snapshot(
     index_path: str,
     move seg: MappedSegment,
     seg_name: str,
-) needs { std.os.Libc } {
+) needs { std.os.Libc, std.sys.Fs } {
     let name = seg.name.clone()
     let gen = seg.generation
     let segs = Vec.new_linear<std.sync.Shared<MappedSegment>>()
@@ -1675,6 +1709,104 @@ priv fn read_exact_fd(fd: std.os.Fd, count: u64) -> Option<Vec<u8>> needs { std.
     .Some(std.bytes.Bytes.into_vec(move out))
 }
 
+priv struct SchemaErrorInfo {
+    code: str,
+    message: str,
+    field: str,
+    operation: str,
+    index_name: str,
+}
+
+priv fn json_schema_error(info: SchemaErrorInfo) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"status\":\"error\",\"code\":")
+    std.json.push_str(mut out, info.code)
+    out.push_str(",\"protocol_version\":")
+    out.push_u64(PROTOCOL_VERSION.to_u64())
+    out.push_str(",\"engine_version\":")
+    std.json.push_str(mut out, ENGINE_VERSION)
+    out.push_str(",\"message\":")
+    std.json.push_str(mut out, info.message)
+    out.push_str(",\"details\":{\"field\":")
+    std.json.push_str(mut out, info.field)
+    out.push_str(",\"operation\":")
+    std.json.push_str(mut out, info.operation)
+    out.push_str(",\"index\":")
+    std.json.push_str(mut out, info.index_name)
+    out.push_str("}}")
+    out
+}
+
+priv fn copy_str_slice(items: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    let i: u64 = 0
+    while i < items.len() {
+        out.push(items[i].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn merge_unique_str_vecs(a: [str], b: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(a.len() + b.len())
+    let seen: Map<str, bool> = Map.new()
+    let i: u64 = 0
+    while i < a.len() {
+        if !seen.contains(a[i]) {
+            seen.insert(a[i].clone(), true)
+            out.push(a[i].clone())
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < b.len() {
+        if !seen.contains(b[j]) {
+            seen.insert(b[j].clone(), true)
+            out.push(b[j].clone())
+        }
+        j += 1
+    }
+    out
+}
+
+priv fn str_slice_contains(items: [str], target: str) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == target {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn validate_filter_cursor_fields(c: std.json.Cursor, allowed: [str]) -> Option<(str, str)> fails { std.json.Bad } {
+    if allowed.is_empty() {
+        return .None
+    }
+    let op = c.str_or("op", "eq")?
+    if op == "and" || op == "or" {
+        let clauses_cur = c.field("clauses")?
+        let cur = clauses_cur
+        loop {
+            let elem_opt = cur.next_elem()?
+            let elem = match elem_opt {
+                .Some(e) => e,
+                .None => { break }
+            }
+            if validate_filter_cursor_fields(elem, allowed)? is .Some(bad) {
+                return .Some(bad)
+            }
+        }
+        return .None
+    }
+    let field = c.str_or("field", "")?
+    if !field.is_empty() && !str_slice_contains(allowed, field) {
+        return .Some((field, op))
+    }
+    .None
+}
+
 priv fn json_error(code: str, message: str) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"status\":\"error\",\"code\":")
@@ -1784,6 +1916,8 @@ priv fn persist_generation(index_path: str, name: str, idx: SearchIndex, gen: u6
         index_name: name.clone(),
         generation: gen,
         searchable_fields: idx.schema_fields.clone(),
+        filterable_fields: [],
+        sortable_fields: [],
         document_count: st.total_docs,
         active_document_count: st.active_docs,
         tombstone_count: st.tombstones,
@@ -2513,6 +2647,8 @@ priv fn dispatch_request(mut state: DaemonState, body: [u8]) -> std.bytes.Bytes 
                 index_name: name.clone(),
                 generation: gen,
                 searchable_fields: schema_copy,
+                filterable_fields: [],
+                sortable_fields: [],
                 document_count: st.final_active_docs,
                 active_document_count: st.final_active_docs,
                 tombstone_count: 0,
@@ -3285,11 +3421,16 @@ priv fn handle_delete_batch_snapshot(
     }
     let seg_names_copy = old_m.segments.clone()
     let del_copy = updated_del.clone()
+    let sf_del = old_m.searchable_fields.clone()
+    let ff_del = old_m.filterable_fields.clone()
+    let srt_del = old_m.sortable_fields.clone()
     let new_manifest = Manifest {
         format_version: MANIFEST_FORMAT_VERSION,
         index_name: name.clone(),
         generation: new_gen,
         searchable_fields: old_m.searchable_fields,
+        filterable_fields: ff_del.clone(),
+        sortable_fields: srt_del.clone(),
         document_count: old_m.document_count,
         active_document_count: adj_active,
         tombstone_count: updated_del.len(),
@@ -3331,7 +3472,7 @@ priv fn handle_delete_batch_snapshot(
             })
             let vis_ms = (std.perf.now_ns() - t_vis0) / 1000000
             std.sync.Shared.release(move prev_meta)
-            publish_snapshot_bundle_with_meta(reg_lock, name, move existing, move seg_names_copy, move del_copy, move updated_hidden, new_gen, vis_ms)
+            publish_snapshot_bundle_with_meta(reg_lock, name, move existing, move seg_names_copy, move del_copy, move updated_hidden, sf_del, ff_del, srt_del, new_gen, vis_ms)
         }
         .None => {
             let opened = Vec.new_linear<std.sync.Shared<MappedSegment>>()
@@ -3726,6 +3867,8 @@ priv fn handle_commit_op(
         let seg_name = generation_segment_filename(name, gen)
         let seg_path = std.path.join(state.index_path, seg_name)
         let schema_copy = sb.buf.schema_fields.clone()
+        let filter_copy = copy_str_slice(sb.buf.filter_types.keys_view())
+        let sort_copy = copy_str_slice(sb.buf.sort_types.keys_view())
         let st = sb.finalize(seg_path) catch {
             StreamError.TempLimitExceeded => {
                 return json_error("TEMP_LIMIT_EXCEEDED", "Streaming build exceeded temporary disk limit.")
@@ -3802,10 +3945,18 @@ priv fn handle_commit_op(
         let new_ext_ids_cached: Vec<str> = []
         let del_shrunk = false
         let final_schema = schema_copy
+        let final_filterable = filter_copy
+        let final_sortable = sort_copy
 
         if old_m_opt is .Some(om) {
             if final_schema.is_empty() && !om.searchable_fields.is_empty() {
                 final_schema = om.searchable_fields.clone()
+            }
+            if !om.filterable_fields.is_empty() {
+                final_filterable = merge_unique_str_vecs(final_filterable.view_of(), om.filterable_fields.view_of())
+            }
+            if !om.sortable_fields.is_empty() {
+                final_sortable = merge_unique_str_vecs(final_sortable.view_of(), om.sortable_fields.view_of())
             }
             let oi: u64 = 0
             while oi < om.segments.len() {
@@ -3850,11 +4001,16 @@ priv fn handle_commit_op(
         let adj_active = if total_docs_sum > del_list.len() { total_docs_sum - del_list.len() } else { 0 }
         let seg_names_copy = seg_list.clone()
         let del_copy = del_list.clone()
+        let sf_pub = final_schema.clone()
+        let ff_pub = final_filterable.clone()
+        let srt_pub = final_sortable.clone()
         let manifest = Manifest {
             format_version: MANIFEST_FORMAT_VERSION,
             index_name: name.clone(),
             generation: gen,
             searchable_fields: final_schema,
+            filterable_fields: final_filterable,
+            sortable_fields: final_sortable,
             document_count: total_docs_sum,
             active_document_count: adj_active,
             tombstone_count: del_list.len(),
@@ -3915,7 +4071,7 @@ priv fn handle_commit_op(
                     })
                     let vis_ms = (std.perf.now_ns() - t_vis0) / 1000000
                     std.sync.Shared.release(move prev_meta)
-                    publish_snapshot_bundle_with_meta(reg_lock, name, move existing, move seg_names_copy, move del_copy, move updated_hidden, gen, vis_ms)
+                    publish_snapshot_bundle_with_meta(reg_lock, name, move existing, move seg_names_copy, move del_copy, move updated_hidden, sf_pub, ff_pub, srt_pub, gen, vis_ms)
                 } else {
                     std.sync.Shared.release(move prev_meta)
                     publish_snapshot_bundle(reg_lock, state.index_path, name, move existing, move seg_names_copy, move del_copy, gen)
@@ -4380,6 +4536,8 @@ priv fn handle_publish_compacted_op(
         index_name: name.clone(),
         generation: new_gen,
         searchable_fields: m.searchable_fields,
+        filterable_fields: m.filterable_fields,
+        sortable_fields: m.sortable_fields,
         document_count: total_docs_sum,
         active_document_count: adj_active,
         tombstone_count: next_deleted.len(),
@@ -4524,6 +4682,8 @@ priv fn compact_manifest_v2(
     let new_seg_name = generation_segment_filename(name, new_gen)
     let new_seg_path = std.path.join(state.index_path, new_seg_name)
     let schema_copy = sb.buf.schema_fields.clone()
+    let filter_copy = merge_unique_str_vecs(copy_str_slice(sb.buf.filter_types.keys_view()).view_of(), m.filterable_fields.view_of())
+    let sort_copy = merge_unique_str_vecs(copy_str_slice(sb.buf.sort_types.keys_view()).view_of(), m.sortable_fields.view_of())
     let st_opt: Option<StreamingStats> = try {
         Option.Some(sb.finalize(new_seg_path)?)
     } catch {
@@ -4570,6 +4730,8 @@ priv fn compact_manifest_v2(
         index_name: name.clone(),
         generation: new_gen,
         searchable_fields: schema_copy,
+        filterable_fields: filter_copy,
+        sortable_fields: sort_copy,
         document_count: st.final_active_docs,
         active_document_count: st.final_active_docs,
         tombstone_count: 0,
@@ -4816,6 +4978,44 @@ priv fn handle_search_snapshot_once(
                 descending: dir == "desc",
             })
         }
+    }
+    let schema_err: Option<(str, str, str, str)> = std.sync.Shared.with(meta, |m| {
+        if !m.searchable_fields.is_empty() && !fields.is_empty() {
+            let fi: u64 = 0
+            while fi < fields.len() {
+                if !str_slice_contains(m.searchable_fields.view_of(), fields[fi]) {
+                    return .Some(("FIELD_NOT_SEARCHABLE", "The field '${fields[fi]}' is not configured as a searchable attribute.", fields[fi].clone(), "search"))
+                }
+                fi += 1
+            }
+        }
+        if !m.filterable_fields.is_empty() {
+            if filter_cur_opt is .Some(fc_val) {
+                let bad_opt: Option<(str, str)> = try {
+                    validate_filter_cursor_fields(fc_val, m.filterable_fields.view_of())?
+                } catch {
+                    std.json.Bad { .. } => Option<(str, str)>.None
+                }
+                if bad_opt is .Some((bf, bop)) {
+                    return .Some(("FIELD_NOT_FILTERABLE", "The field '${bf}' is not configured as a filterable attribute.", bf, bop))
+                }
+            }
+        }
+        if !m.sortable_fields.is_empty() && !sort_specs.is_empty() {
+            let si: u64 = 0
+            while si < sort_specs.len() {
+                let sf_chk = sort_specs[si].field
+                if sf_chk != "id" && !str_slice_contains(m.sortable_fields.view_of(), sf_chk) {
+                    return .Some(("FIELD_NOT_SORTABLE", "The field '${sf_chk}' is not configured as a sortable attribute.", sf_chk.clone(), "sort"))
+                }
+                si += 1
+            }
+        }
+        Option<(str, str, str, str)>.None
+    })
+    if schema_err is .Some((ecode, emsg, efield, eop)) {
+        release_snapshot_bundle(move segs, move meta)
+        return .Some(json_schema_error(SchemaErrorInfo { code: ecode, message: emsg, field: efield, operation: eop, index_name: name.clone() }))
     }
     let facet_fields: Vec<str> = []
     let facets_opt = payload.opt_field("facets") catch {
@@ -5385,6 +5585,22 @@ priv fn handle_fuzzy_snapshot_once(
         .None => { return .Some(json_error("INDEX_NOT_FOUND", "Index not found.")) }
     }
     let (segs, meta, gen) = bundle
+    let fuzzy_schema_err: Option<(str, str, str, str)> = std.sync.Shared.with(meta, |m| {
+        if !m.searchable_fields.is_empty() && !fields.is_empty() {
+            let fi: u64 = 0
+            while fi < fields.len() {
+                if !str_slice_contains(m.searchable_fields.view_of(), fields[fi]) {
+                    return .Some(("FIELD_NOT_SEARCHABLE", "The field '${fields[fi]}' is not configured as a searchable attribute.", fields[fi].clone(), "fuzzy"))
+                }
+                fi += 1
+            }
+        }
+        Option<(str, str, str, str)>.None
+    })
+    if fuzzy_schema_err is .Some((ecode, emsg, efield, eop)) {
+        release_snapshot_bundle(move segs, move meta)
+        return .Some(json_schema_error(SchemaErrorInfo { code: ecode, message: emsg, field: efield, operation: eop, index_name: name.clone() }))
+    }
     let seg_paths: Vec<str> = []
     std.sync.Shared.with(meta, |m| {
         let sni: u64 = 0

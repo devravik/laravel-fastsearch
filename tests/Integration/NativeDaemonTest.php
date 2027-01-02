@@ -768,6 +768,7 @@ final class NativeDaemonTest extends TestCase
         $this->assertSame(['1'], $engine->search('products', 'Baseline', 'contains', [], 10)['ids']);
 
         $this->sendShutdown();
+        $this->stopDaemon();
         $this->startDaemon($binary);
         $restartedEngine = new SocketEngine(new SocketConnection($this->socketPath, 5000));
 

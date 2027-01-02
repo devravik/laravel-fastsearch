@@ -512,6 +512,13 @@ final class DirectSearchBuilder
         if (is_numeric($val)) {
             return str_contains((string) $val, '.') ? (float) $val : (int) $val;
         }
+        if (is_string($val) && trim($val) !== '') {
+            try {
+                return (new \DateTimeImmutable($val))->getTimestamp();
+            } catch (\Throwable) {
+                // Fall through to FastSearchException below.
+            }
+        }
 
         throw new FastSearchException('Invalid numeric range bound in DirectSearchBuilder.');
     }

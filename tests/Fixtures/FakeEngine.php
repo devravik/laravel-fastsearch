@@ -32,6 +32,9 @@ final class FakeEngine implements EngineInterface
     /** @var array<int, string>|null */
     public ?array $forcedSearchIds = null;
 
+    /** @var array<string, mixed> */
+    public array $lastSearchFilters = [];
+
     public function isAvailable(): bool
     {
         return $this->available;
@@ -96,6 +99,7 @@ final class FakeEngine implements EngineInterface
         int $countLimit = 1000
     ): array {
         $this->searchCount++;
+        $this->lastSearchFilters = $filters;
 
         if ($this->throwUnavailable || ! $this->available) {
             throw new EngineUnavailableException('Fake engine unavailable.');

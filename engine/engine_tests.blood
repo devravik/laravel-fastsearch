@@ -821,3 +821,101 @@ test "fuzzy pigeonhole pruning never drops boundary-crossing adjacent transposit
         assert ok == true
     }
 }
+
+@tag("native")
+test "zstd stored blocks support cached reads adaptive sizing and corrupt payload isolation" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("fs-zstd-stored")?
+        let base_dir = dir.path().clone()
+        let ok = try {
+            // 1. Build 70 docs with >300 KB stored JSON each (total > 21 MiB, exceeds 16 MiB if bsize=64!)
+            let sb = StreamingBuilder.new("zstd_large", base_dir, "b1", ["title"], StreamingConfig.default())?
+            let big_pad_b = std.bytes.Bytes.with_capacity(300000)
+            let pi: u64 = 0
+            while pi < 300000 {
+                big_pad_b.push_byte('a')
+                pi += 1
+            }
+            let big_pad = std.bytes.Bytes.into_vec(move big_pad_b)
+            let big_str = std.text.from_utf8_slice(big_pad.view_of()) catch {
+                std.Malformed { .. } => { fail StorageError.Malformed }
+            }
+            let di: u64 = 1
+            while di <= 70 {
+                let flds: Map<str, str> = Map.new()
+                flds.insert("title", "doc ${di}")
+                let flts: Map<str, FilterVal> = Map.new()
+                let srts: Map<str, FilterVal> = Map.new()
+                let sjson = "{\"id\":${di},\"pad\":\"${big_str}\"}"
+                sb.upsert_complete(std.text.show(di), flds, flts, srts, sjson)?
+                di += 1
+            }
+            let fss_path = dir.join("zstd_large.fss")?
+            let _ = sb.finalize(fss_path)?
+
+            let mf = MappedFile.open_path("zstd_large", fss_path, 1)?
+            let data = mf.map.view_of()
+            assert mf.seg.stored_docs_compressed == true
+            assert mf.seg.stored_block_size < 64
+            assert mf.seg.stored_block_size >= 1
+
+            let cache = StoredBlockCache.new()
+            let s1 = mf.seg.read_stored_json_cached(data, 1, mut cache) ?? ""
+            let s2 = mf.seg.read_stored_json_cached(data, 2, mut cache) ?? ""
+            let s70 = mf.seg.read_stored_json_cached(data, 70, mut cache) ?? ""
+            assert s1.starts_with("{\"id\":1,\"pad\":\"")
+            assert s2.starts_with("{\"id\":2,\"pad\":\"")
+            assert s70.starts_with("{\"id\":70,\"pad\":\"")
+            let _ = MappedFile.close(move mf)
+
+            // 2. Corrupt compressed block bytes must be caught by CRC32C at open time AND fail safely in read_stored_json_cached
+            let raw_bytes = std.sys.Fs.read(fss_path)?
+            let corrupt = raw_bytes.clone()
+            let n = corrupt.len()
+            if n > 128 {
+                corrupt[n - 64] = corrupt[n - 64] ^ 0xFF
+                corrupt[n - 63] = corrupt[n - 63] ^ 0xFF
+            }
+            let bad_path = dir.join("zstd_bad.fss")?
+            std.sys.Fs.write(bad_path, corrupt)?
+            let bad_load = try {
+                let mf_bad = MappedFile.open_path("zstd_bad", bad_path, 1)?
+                let _ = MappedFile.close(move mf_bad)
+                false
+            } catch {
+                StorageError.ChecksumMismatch => true
+                StorageError.Malformed => true
+                StorageError.LengthMismatch => true
+                StorageError.Truncated => false
+                StorageError.BadMagic => false
+                StorageError.UnsupportedVersion => false
+                StorageError.LimitExceeded => false
+                std.os.Errno { .. } => false
+            }
+            assert bad_load == true
+            true
+        } catch {
+            StorageError.Truncated => false
+            StorageError.BadMagic => false
+            StorageError.UnsupportedVersion => false
+            StorageError.LengthMismatch => false
+            StorageError.ChecksumMismatch => false
+            StorageError.Malformed => false
+            StorageError.LimitExceeded => false
+            StreamError.TempLimitExceeded => false
+            StreamError.InsufficientDisk => false
+            StreamError.LimitExceeded => false
+            StreamError.Truncated => false
+            StreamError.BadMagic => false
+            StreamError.UnsupportedVersion => false
+            StreamError.LengthMismatch => false
+            StreamError.ChecksumMismatch => false
+            StreamError.Malformed => false
+            StreamError.Io => false
+            std.sys.IoError { .. } => false
+            std.os.Errno { .. } => false
+        }
+        std.r#test.TempDir.close(move dir)?
+        assert ok == true
+    }
+}

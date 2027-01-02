@@ -5053,6 +5053,7 @@ priv fn handle_search_snapshot_once(
                 } else {
                     start + eff_limit
                 }
+                let stored_caches: Map<u64, StoredBlockCache> = Map.new()
                 let oi = start
                 while oi < end {
                     out_ids.push(merged_hits[oi].external_id.clone())
@@ -5062,16 +5063,21 @@ priv fn handle_search_snapshot_once(
                     if include_stored {
                         let sidx = merged_hits[oi].seg_idx
                         let iid = merged_hits[oi].internal_id
+                        let scache = match stored_caches.remove(sidx) {
+                            .Some(c) => c,
+                            .None => StoredBlockCache.new(),
+                        }
                         let sjson = match if sidx < seg_paths.len() { ensure_cached_map(mut maps, seg_paths[sidx]) } else { Option<u64>.None } {
                             .Some(mi) => {
                                 let sd = maps[mi].map.view_of()
-                                std.sync.Shared.with(segs[sidx], |s| s.read_stored_json(sd, iid) ?? "")
+                                std.sync.Shared.with(segs[sidx], |s| s.read_stored_json_cached(sd, iid, mut scache) ?? "")
                             }
                             .None => {
                                 release_snapshot_bundle(move segs, move meta)
                                 return .None
                             }
                         }
+                        stored_caches.insert(sidx, move scache)
                         out_stored.push(move sjson)
                     }
                     oi += 1

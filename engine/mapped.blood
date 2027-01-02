@@ -288,6 +288,101 @@ pub struct StoredSearchResult {
     pub truncated: bool,
 }
 
+pub struct StoredBlockCache {
+    pub blocks: Map<u64, Vec<str>>,
+}
+
+pub fn StoredBlockCache.new() -> StoredBlockCache {
+    StoredBlockCache { blocks: Map.new() }
+}
+
+priv fn mmap_decompress_stored_block(seg: MappedSegment, data: [u8], bidx: u64) -> Option<Vec<str>> {
+    if bidx >= seg.stored_block_count {
+        return .None
+    }
+    let off_pos = seg.stored_docs_offset + bidx * 8
+    if off_pos + 8 > data.len() {
+        return .None
+    }
+    let blk_off = read_u64_le_at(data, off_pos)
+    if blk_off == 0 || blk_off + 4 > data.len() {
+        return .None
+    }
+    let comp_len = read_u32_le_at(data, blk_off)
+    if comp_len == 0 || blk_off + 4 + comp_len > data.len() {
+        return .None
+    }
+    let raw_opt: Option<Vec<u8>> = try {
+        Option.Some(std.compress.zstd.decompress(data[blk_off + 4..blk_off + 4 + comp_len], 16777216)?)
+    } catch {
+        std.compress.zstd.Error.BadMagic
+        | std.compress.zstd.Error.Corrupt
+        | std.compress.zstd.Error.OutputTooLarge
+        | std.compress.zstd.Error.UnsupportedDict
+        | std.compress.zstd.Error.DictMismatch
+        | std.compress.zstd.Error.WindowTooLarge
+        | std.compress.zstd.Error.ChecksumMismatch
+        | std.compress.zstd.Error.Truncated => Option<Vec<u8>>.None
+    }
+    let raw = raw_opt?
+    let r = std.bytes.Reader.new(raw.view_of())
+    let out: Vec<str> = Vec.with_capacity(seg.stored_block_size)
+    let idx: u64 = 0
+    while idx < seg.stored_block_size && r.remaining() > 0 {
+        let blen = (r.u32_le() ?? break).to_u64()
+        let bslice = r.take(blen) ?? break
+        if blen == 0 {
+            out.push("")
+        } else {
+            let s_opt: Option<str> = try {
+                Option.Some(std.text.from_utf8_slice(bslice)?)
+            } catch {
+                std.Malformed { .. } => Option<str>.None
+            }
+            if s_opt is .Some(s) {
+                out.push(move s)
+            } else {
+                out.push("")
+            }
+        }
+        idx += 1
+    }
+    .Some(out)
+}
+
+pub fn MappedSegment.read_stored_json_cached(
+    seg: MappedSegment,
+    data: [u8],
+    internal_id: u64,
+    mut cache: StoredBlockCache,
+) -> Option<str> {
+    if internal_id == 0 || internal_id > seg.stored_docs_count || seg.stored_docs_offset == 0 {
+        return .None
+    }
+    if !seg.stored_docs_compressed {
+        return seg.read_stored_json(data, internal_id)
+    }
+    if seg.stored_block_size == 0 {
+        return .None
+    }
+    let bidx = (internal_id - 1) / seg.stored_block_size
+    let in_blk = (internal_id - 1) % seg.stored_block_size
+    if cache.blocks.get_view(bidx) is .Some(entries) {
+        if in_blk < entries.len() && !entries[in_blk].is_empty() {
+            return .Some(entries[in_blk].clone())
+        }
+        return .None
+    }
+    let entries = mmap_decompress_stored_block(seg, data, bidx)?
+    let res = if in_blk < entries.len() && !entries[in_blk].is_empty() {
+        Option.Some(entries[in_blk].clone())
+    } else {
+        Option<str>.None
+    }
+    cache.blocks.insert(bidx, move entries)
+    res
+}
+
 pub fn MappedSegment.read_stored_json(seg: MappedSegment, data: [u8], internal_id: u64) -> Option<str> {
     if internal_id == 0 || internal_id > seg.stored_docs_count || seg.stored_docs_offset == 0 {
         return .None
@@ -524,12 +619,13 @@ pub fn MappedSegment.search_native_with_hidden(
             }
             let out_ids: Vec<str> = []
             let out_stored: Vec<str> = []
+            let stored_cache = StoredBlockCache.new()
             let end = if offset >= total_seen { offset } else if total_seen - offset < req.limit { total_seen } else { offset + req.limit }
             let idx = offset
             while idx < end {
                 out_ids.push(short_matched[idx].external_id.clone())
                 if include_stored {
-                    out_stored.push(seg.read_stored_json(data, short_matched[idx].internal_id) ?? "")
+                    out_stored.push(seg.read_stored_json_cached(data, short_matched[idx].internal_id, mut stored_cache) ?? "")
                 }
                 idx += 1
             }
@@ -643,6 +739,7 @@ pub fn MappedSegment.search_native_with_hidden(
                 let out_ids: Vec<str> = []
                 let out_stored: Vec<str> = []
                 let out_scores: Vec<u64> = []
+                let stored_cache = StoredBlockCache.new()
                 let end = if offset >= total { offset } else if total - offset < req.limit { total } else { offset + req.limit }
                 let idx = offset
                 while idx < end {
@@ -656,7 +753,7 @@ pub fn MappedSegment.search_native_with_hidden(
                             out_ids.push(move ext_id)
                             out_scores.push(sc)
                             if include_stored {
-                                out_stored.push(seg.read_stored_json(data, doc_id) ?? "")
+                                out_stored.push(seg.read_stored_json_cached(data, doc_id, mut stored_cache) ?? "")
                             }
                         }
                     }
@@ -750,12 +847,13 @@ pub fn MappedSegment.search_native_with_hidden(
             }
             let out_ids: Vec<str> = []
             let out_stored: Vec<str> = []
+            let stored_cache = StoredBlockCache.new()
             let end = if offset >= total_seen { offset } else if total_seen - offset < req.limit { total_seen } else { offset + req.limit }
             let idx = offset
             while idx < end {
                 out_ids.push(matched[idx].external_id.clone())
                 if include_stored {
-                    out_stored.push(seg.read_stored_json(data, matched[idx].internal_id) ?? "")
+                    out_stored.push(seg.read_stored_json_cached(data, matched[idx].internal_id, mut stored_cache) ?? "")
                 }
                 idx += 1
             }
@@ -817,6 +915,7 @@ pub fn MappedSegment.search_native_with_hidden(
     let out_ids: Vec<str> = []
     let out_stored: Vec<str> = []
     let out_scores: Vec<u64> = []
+    let stored_cache = StoredBlockCache.new()
     let end = if offset >= total {
         offset
     } else if total - offset < req.limit {
@@ -831,7 +930,7 @@ pub fn MappedSegment.search_native_with_hidden(
             out_scores.push(matched[idx].score)
         }
         if include_stored {
-            out_stored.push(seg.read_stored_json(data, matched[idx].internal_id) ?? "")
+            out_stored.push(seg.read_stored_json_cached(data, matched[idx].internal_id, mut stored_cache) ?? "")
         }
         idx += 1
     }
@@ -914,6 +1013,7 @@ priv fn mmap_paginate_sorted_ids(
     let out_ids: Vec<str> = []
     let out_stored: Vec<str> = []
     let out_scores: Vec<u64> = []
+    let stored_cache = StoredBlockCache.new()
     let end = if offset >= total {
         offset
     } else if total - offset < limit {
@@ -931,7 +1031,7 @@ priv fn mmap_paginate_sorted_ids(
                     out_scores.push(50)
                 }
                 if include_stored {
-                    out_stored.push(seg.read_stored_json(data, doc_id) ?? "")
+                    out_stored.push(seg.read_stored_json_cached(data, doc_id, mut stored_cache) ?? "")
                 }
             }
         }
@@ -2631,6 +2731,9 @@ priv fn build_mmap_index_v2(
     // 7. Optional Numeric Index (0x0008) — zero heap entries, binary searched in mmap_ro
     let filter_numeric: Map<str, MappedNumericField> = Map.new()
     if find_section_entry(sections.view_of(), SECTION_NUMERIC_INDEX) is .Some(sec_num) {
+        if sec_num.flags > 1 {
+            fail StorageError.UnsupportedVersion
+        }
         let num_stride: u64 = if sec_num.flags == 1 { 12 } else { 16 }
         let nr = std.bytes.Reader.new(data[sec_num.offset..sec_num.offset + sec_num.length])
         let ncount = (nr.u32_le() ?? fail StorageError.Malformed).to_u64()
@@ -2666,6 +2769,9 @@ priv fn build_mmap_index_v2(
     let stored_block_size: u64 = 0
     let stored_block_count: u64 = 0
     if find_section_entry(sections.view_of(), SECTION_STORED_DOCS) is .Some(sec_stored) {
+        if sec_stored.flags > 1 {
+            fail StorageError.UnsupportedVersion
+        }
         let sdr = std.bytes.Reader.new(data[sec_stored.offset..sec_stored.offset + sec_stored.length])
         let scnt = (sdr.u32_le() ?? fail StorageError.Malformed).to_u64()
         if scnt > MAX_SEGMENT_DOCS {

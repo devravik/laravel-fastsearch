@@ -228,12 +228,19 @@ final class ScoutDriverTest extends TestCase
     public function test_scout_model_mapper_respects_explicit_filterable_attributes_and_preserves_tenant_and_soft_delete(): void
     {
         $this->app['config']->set('scout.fastsearch.index-settings.scout_products', [
+            'searchableAttributes' => [
+                'name',
+            ],
             'filterableAttributes' => [
                 'category_id' => 'integer',
                 'status' => 'string',
             ],
             'sortableAttributes' => [
                 'price' => 'integer',
+            ],
+            'storedAttributes' => [
+                'name',
+                'price',
             ],
         ]);
 
@@ -249,7 +256,8 @@ final class ScoutDriverTest extends TestCase
 
         $doc = $mapper->map($model, 'scout_products');
 
-        $this->assertArrayHasKey('name', $doc['fields']);
+        $this->assertSame(['name' => 'Apple iPhone 16 Pro'], $doc['fields']);
+        $this->assertSame(['name' => 'Apple iPhone 16 Pro', 'price' => 999], $doc['stored'] ?? []);
         $this->assertArrayHasKey('category_id', $doc['filters'] ?? []);
         $this->assertArrayHasKey('status', $doc['filters'] ?? []);
         $this->assertArrayHasKey('tenant_id', $doc['filters'] ?? []);

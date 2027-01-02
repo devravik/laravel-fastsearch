@@ -34,7 +34,7 @@ final class ScoutIndexSettings
     }
 
     /**
-     * @return array{filter_schema: array<string, string>, sort_schema: array<string, string>, stored: array<int, string>}
+     * @return array{filter_schema: array<string, string>, sort_schema: array<string, string>, stored: array<int, string>, searchable: array<int, string>}
      */
     public function schemaFor(Model $model, string $indexName): array
     {
@@ -44,11 +44,15 @@ final class ScoutIndexSettings
         $stored = is_array($settings['storedAttributes'] ?? $settings['stored'] ?? null)
             ? array_values(array_filter(array_map('strval', $settings['storedAttributes'] ?? $settings['stored'] ?? [])))
             : [];
+        $searchable = is_array($settings['searchableAttributes'] ?? $settings['searchable'] ?? null)
+            ? array_values(array_filter(array_map('strval', $settings['searchableAttributes'] ?? $settings['searchable'] ?? [])))
+            : [];
 
         return [
             'filter_schema' => $filterable,
             'sort_schema' => $sortable,
             'stored' => $stored,
+            'searchable' => $searchable,
         ];
     }
 

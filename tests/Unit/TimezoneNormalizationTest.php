@@ -69,12 +69,9 @@ final class TimezoneNormalizationTest extends TestCase
                 ->get(10);
             $this->assertSame($expectedInstant, $this->fakeEngine->lastSearchFilters['min'] ?? null);
 
-            $doc = $scoutMapper->map(new class($carbonIst) extends Model
+            $model = new class extends Model
             {
-                public function __construct(private readonly CarbonImmutable $dt)
-                {
-                    parent::__construct();
-                }
+                public mixed $dt = null;
 
                 public function getKey(): mixed
                 {
@@ -86,7 +83,9 @@ final class TimezoneNormalizationTest extends TestCase
                 {
                     return ['id' => 1, 'created_at' => $this->dt];
                 }
-            }, 'products');
+            };
+            $model->dt = $carbonIst;
+            $doc = $scoutMapper->map($model, 'products');
 
             $this->assertSame($expectedInstant, $doc['filters']['created_at'] ?? null);
         }
@@ -116,12 +115,9 @@ final class TimezoneNormalizationTest extends TestCase
                 ->get(10);
             $this->assertSame($expected, $this->fakeEngine->lastSearchFilters['min'] ?? null);
 
-            $doc = $scoutMapper->map(new class($naiveMidnight) extends Model
+            $model = new class extends Model
             {
-                public function __construct(private readonly string $dt)
-                {
-                    parent::__construct();
-                }
+                public mixed $dt = null;
 
                 public function getKey(): mixed
                 {
@@ -133,7 +129,9 @@ final class TimezoneNormalizationTest extends TestCase
                 {
                     return ['id' => 1, 'created_at' => $this->dt];
                 }
-            }, 'products');
+            };
+            $model->dt = $naiveMidnight;
+            $doc = $scoutMapper->map($model, 'products');
 
             $this->assertSame($expected, $doc['filters']['created_at'] ?? null);
         }

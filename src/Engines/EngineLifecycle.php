@@ -95,6 +95,8 @@ final class EngineLifecycle
 
         try {
             $ping = $engine->ping();
+            $pid = $this->readPid();
+            $exeInfo = $this->runningExecutableInfo($pid);
 
             return [
                 'running' => true,
@@ -106,7 +108,9 @@ final class EngineLifecycle
                 'git_sha' => $ping['git_sha'] ?? null,
                 'blood_version' => $ping['blood_version'] ?? null,
                 'segment_format_version' => $ping['segment_format_version'] ?? null,
-                'pid' => $this->readPid(),
+                'pid' => $pid,
+                'running_exe' => $exeInfo['exe'],
+                'running_exe_deleted' => $exeInfo['deleted'],
             ];
         } catch (FastSearchException $e) {
             return [
@@ -187,7 +191,7 @@ final class EngineLifecycle
         }
     }
 
-    public function stop(): bool
+    public function stop(int $waitMs = 3000): bool
     {
         $pid = $this->readPid();
         $stopped = false;
@@ -195,6 +199,13 @@ final class EngineLifecycle
         if ($pid !== null && function_exists('posix_kill')) {
             $stopped = @posix_kill($pid, 15);
             if ($stopped) {
+                $deadline = microtime(true) + (max(0, $waitMs) / 1000.0);
+                while (microtime(true) < $deadline) {
+                    if (! @posix_kill($pid, 0)) {
+                        break;
+                    }
+                    usleep(25_000);
+                }
                 @unlink($this->pidFile);
             }
         }
@@ -204,6 +215,42 @@ final class EngineLifecycle
         }
 
         return $stopped;
+    }
+
+    public function restart(int $waitMs = 3000): void
+    {
+        $this->stop($waitMs);
+        $this->start();
+    }
+
+    /**
+     * Inspect the running daemon's executable path on Linux to detect replaced-on-disk binaries.
+     *
+     * @return array{exe: ?string, deleted: bool}
+     */
+    public function runningExecutableInfo(?int $pid = null): array
+    {
+        $resolvedPid = $pid ?? $this->readPid();
+        if ($resolvedPid === null || $resolvedPid <= 0) {
+            return ['exe' => null, 'deleted' => false];
+        }
+
+        $procExe = "/proc/{$resolvedPid}/exe";
+        if (! is_link($procExe)) {
+            return ['exe' => null, 'deleted' => false];
+        }
+
+        $target = @readlink($procExe);
+        if ($target === false) {
+            return ['exe' => null, 'deleted' => false];
+        }
+
+        $deleted = str_ends_with($target, ' (deleted)');
+
+        return [
+            'exe' => $deleted ? substr($target, 0, -strlen(' (deleted)')) : $target,
+            'deleted' => $deleted,
+        ];
     }
 
     public function readPid(): ?int

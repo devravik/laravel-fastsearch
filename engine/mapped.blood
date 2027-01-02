@@ -522,6 +522,7 @@ pub fn MappedSegment.search_native_with_hidden(
             let stopped_verify = false
             if verify_stop_at == 0 || guaranteed.len() < verify_stop_at {
                 let verify_ids = difference_sorted(filtered_candidates.view_of(), guaranteed.view_of())
+                let needle_bytes = std.bytes.of_str(norm_query)
                 let vi: u64 = 0
                 while vi < verify_ids.len() {
                     if deadline_ns > 0 && (vi & 255) == 0 && std.perf.now_ns() >= deadline_ns {
@@ -529,7 +530,7 @@ pub fn MappedSegment.search_native_with_hidden(
                     }
                     let doc_id = verify_ids[vi]
                     if mmap_find_doc_offset(seg, data, doc_id) is .Some(doc_off) {
-                        if mmap_doc_matches_scored(seg, data, doc_off, target_fields, norm_query, q_toks.view_of(), req.mode, false) is .Some(_) {
+                        if mmap_doc_contains_bytes(seg, data, doc_off, target_fields, needle_bytes.view_of()) {
                             verified_extra.push(doc_id)
                             if verify_stop_at > 0 && guaranteed.len() + verified_extra.len() >= verify_stop_at && vi + 1 < verify_ids.len() {
                                 stopped_verify = true
@@ -2540,6 +2541,37 @@ priv fn mmap_fields_contain(fields: [str], target: str) -> bool {
     false
 }
 
+priv fn mmap_doc_contains_bytes(
+    seg: MappedSegment,
+    data: [u8],
+    offset: u64,
+    fields: [str],
+    needle: [u8],
+) -> bool {
+    let r = std.bytes.Reader.new(data[offset..data.len()])
+    let _ = r.u64_le() ?? return false
+    let ext_len = (r.u16_le() ?? return false).to_u64()
+    let _ = r.skip(ext_len) ?? return false
+    let del_byte = r.u8() ?? return false
+    if del_byte != 0 {
+        return false
+    }
+    let fcount = (r.u16_le() ?? return false).to_u64()
+    let fi: u64 = 0
+    while fi < fcount {
+        let fidx = (r.u16_le() ?? return false).to_u64()
+        let vlen = (r.u32_le() ?? return false).to_u64()
+        let vraw = r.take(vlen) ?? return false
+        if fidx < seg.schema_fields.len() && mmap_fields_contain(fields, seg.schema_fields[fidx]) {
+            if std.bytes.find(vraw, 0, vraw.len(), needle) < vraw.len() {
+                return true
+            }
+        }
+        fi += 1
+    }
+    false
+}
+
 priv fn mmap_doc_matches(
     seg: MappedSegment,
     data: [u8],
@@ -2548,6 +2580,7 @@ priv fn mmap_doc_matches(
     norm_query: str,
     mode: SearchMode,
 ) -> Option<str> {
+    let needle_bytes = if mode is .Contains { std.bytes.of_str(norm_query) } else { [] }
     let r = std.bytes.Reader.new(data[offset..data.len()])
     let _ = r.u64_le() ?? return .None
     let ext_len = (r.u16_le() ?? return .None).to_u64()
@@ -2564,6 +2597,16 @@ priv fn mmap_doc_matches(
         let vlen = (r.u32_le() ?? return .None).to_u64()
         let vraw = r.take(vlen) ?? return .None
         if fidx < seg.schema_fields.len() && mmap_fields_contain(fields, seg.schema_fields[fidx]) {
+            if mode is .Contains {
+                if std.bytes.find(vraw, 0, vraw.len(), needle_bytes.view_of()) < vraw.len() {
+                    let ext_id = std.text.from_utf8_slice(ext_raw) catch {
+                        std.Malformed { .. } => { return .None }
+                    }
+                    return .Some(ext_id)
+                }
+                fi += 1
+                continue
+            }
             let val = std.text.from_utf8_slice(vraw) catch {
                 std.Malformed { .. } => { continue }
             }
@@ -2576,14 +2619,7 @@ priv fn mmap_doc_matches(
                         return .Some(ext_id)
                     }
                 }
-                .Contains => {
-                    if val.contains(norm_query) {
-                        let ext_id = std.text.from_utf8_slice(ext_raw) catch {
-                            std.Malformed { .. } => { return .None }
-                        }
-                        return .Some(ext_id)
-                    }
-                }
+                .Contains => {}
                 .Prefix => {
                     field_vals.push(move val)
                 }
@@ -3115,6 +3151,10 @@ priv fn build_ext_id_hash_index(
     entries
 }
 
+pub fn MappedSegment.lookup_internal_id_by_ext_id(seg: MappedSegment, ext_id: str) -> Option<u64> {
+    seg.find_internal_id_by_ext_id(ext_id)
+}
+
 priv fn MappedSegment.find_internal_id_by_ext_id(seg: MappedSegment, ext_id: str) -> Option<u64> {
     let blocks = seg.doc_blocks.view_of()
     if blocks.is_empty() || ext_id.is_empty() {
@@ -3614,6 +3654,7 @@ pub fn MappedSegment.search_segment_eval(
             }
             let guaranteed = intersect_sorted(filtered_candidates.view_of(), exact_ids.view_of())
             let verify_ids = difference_sorted(filtered_candidates.view_of(), guaranteed.view_of())
+            let needle_bytes = std.bytes.of_str(norm_query)
             let verified_extra: Vec<u64> = []
             let vi: u64 = 0
             while vi < verify_ids.len() {
@@ -3622,7 +3663,7 @@ pub fn MappedSegment.search_segment_eval(
                 }
                 let doc_id = verify_ids[vi]
                 if mmap_find_doc_offset(seg, data, doc_id) is .Some(doc_off) {
-                    if mmap_doc_matches_scored(seg, data, doc_off, target_fields, norm_query, q_toks.view_of(), req.mode, false) is .Some(_) {
+                    if mmap_doc_contains_bytes(seg, data, doc_off, target_fields, needle_bytes.view_of()) {
                         verified_extra.push(doc_id)
                     }
                 }

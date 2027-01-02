@@ -88,7 +88,8 @@ final class EngineInstaller
             (bool) ($options['force'] ?? false),
         );
 
-        $binarySteps = $this->installBinary($lifecycle, $platform, $options);
+        $binaryReplaced = false;
+        $binarySteps = $this->installBinary($lifecycle, $platform, $options, $binaryReplaced);
         $steps = array_merge($steps, $binarySteps);
         if ($this->hasBlockingFailure($binarySteps)) {
             return [
@@ -108,7 +109,7 @@ final class EngineInstaller
                 'startup skipped (--no-start)',
             );
         } else {
-            $startResult = $this->startAndVerify($lifecycle);
+            $startResult = $this->startAndVerify($lifecycle, $binaryReplaced);
             $steps[] = $startResult;
             $started = $startResult->isPass();
         }
@@ -126,7 +127,7 @@ final class EngineInstaller
      * @param  array<string, mixed>  $options
      * @return array<int, RequirementResult>
      */
-    private function installBinary(EngineLifecycle $lifecycle, array $platform, array $options): array
+    private function installBinary(EngineLifecycle $lifecycle, array $platform, array $options, bool &$binaryReplaced = false): array
     {
         $dest = $lifecycle->getBinaryPath();
         $localBinary = is_string($options['binary'] ?? null) ? $options['binary'] : null;
@@ -137,11 +138,17 @@ final class EngineInstaller
         $force = (bool) ($options['force'] ?? false);
 
         if ($localBinary !== null && $localBinary !== '') {
-            return $this->installFromLocalFile($localBinary, $dest, $expectedSha256, $skipPlatformCheck);
+            $steps = $this->installFromLocalFile($localBinary, $dest, $expectedSha256, $skipPlatformCheck);
+            $binaryReplaced = ! $this->hasBlockingFailure($steps);
+
+            return $steps;
         }
 
         if ($url !== null && $url !== '') {
-            return $this->installFromRemoteUrl($url, $checksumsUrl, $dest, $expectedSha256, $skipPlatformCheck);
+            $steps = $this->installFromRemoteUrl($url, $checksumsUrl, $dest, $expectedSha256, $skipPlatformCheck);
+            $binaryReplaced = ! $this->hasBlockingFailure($steps);
+
+            return $steps;
         }
 
         $platformKey = is_string($platform['platform_key'] ?? null) ? $platform['platform_key'] : null;
@@ -157,7 +164,8 @@ final class EngineInstaller
             ];
         }
 
-        if (! $force && $lifecycle->isBinaryInstalled()) {
+        $releaseTag = is_string($options['release_tag'] ?? null) && $options['release_tag'] !== '' ? $options['release_tag'] : null;
+        if (! $force && $releaseTag === null && $lifecycle->isBinaryInstalled()) {
             try {
                 $this->binaryVerifier->verifyPlatformCompatibility($dest);
 
@@ -166,7 +174,7 @@ final class EngineInstaller
                         'engine',
                         'binary_install',
                         'Native engine binary',
-                        sprintf('already installed and verified (%s)', $dest),
+                        sprintf('already installed and verified (%s; pass --force or --release-tag to upgrade)', $dest),
                     ),
                 ];
             } catch (Throwable) {
@@ -175,7 +183,6 @@ final class EngineInstaller
         }
 
         $repository = is_string($options['repository'] ?? null) ? $options['repository'] : null;
-        $releaseTag = is_string($options['release_tag'] ?? null) ? $options['release_tag'] : null;
         $baseUrl = $this->releaseResolver->baseDownloadUrl($repository, $releaseTag);
 
         try {
@@ -194,7 +201,10 @@ final class EngineInstaller
 
         $artifactUrl = $baseUrl.'/'.$resolved['filename'];
 
-        return $this->installFromRemoteUrl($artifactUrl, null, $dest, $resolved['sha256'], $skipPlatformCheck);
+        $steps = $this->installFromRemoteUrl($artifactUrl, null, $dest, $resolved['sha256'], $skipPlatformCheck);
+        $binaryReplaced = ! $this->hasBlockingFailure($steps);
+
+        return $steps;
     }
 
     /**
@@ -465,10 +475,14 @@ final class EngineInstaller
         );
     }
 
-    private function startAndVerify(EngineLifecycle $lifecycle): RequirementResult
+    private function startAndVerify(EngineLifecycle $lifecycle, bool $restart = false): RequirementResult
     {
         try {
-            $lifecycle->start();
+            if ($restart) {
+                $lifecycle->restart();
+            } else {
+                $lifecycle->start();
+            }
 
             $health = $lifecycle->health();
             $attempts = 0;

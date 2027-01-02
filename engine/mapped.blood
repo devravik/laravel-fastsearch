@@ -663,10 +663,27 @@ pub fn MappedSegment.search_native_with_hidden(
             let active_candidates: Vec<u64> = if (req.mode is .Contains) && norm_query.len() >= 3 && filter_opt.is_some() {
                 match filter_opt {
                     .Some(expr) => {
-                        let f_ids = mmap_evaluate_filter(seg, data, expr)
-                        let f_active = difference_sorted(f_ids, seg.tombstones)
-                        let f_vis = if extra_tombstones.is_empty() { f_active } else { difference_sorted(f_active, extra_tombstones) }
-                        mmap_trigram_substring_docs(seg, data, norm_query, .Some(f_vis.view_of()))
+                        let text_est = mmap_trigram_min_count(seg, data, norm_query)
+                        if text_est == 0 {
+                            []
+                        } else {
+                            let filter_est = mmap_estimate_filter_span(seg, data, expr)
+                            if text_est * 2 < filter_est {
+                                let t_docs = mmap_trigram_substring_docs(seg, data, norm_query, .None)
+                                let t_act = difference_sorted(t_docs, seg.tombstones)
+                                let t_vis = if extra_tombstones.is_empty() { t_act } else { difference_sorted(t_act, extra_tombstones) }
+                                if t_vis.is_empty() {
+                                    []
+                                } else {
+                                    mmap_evaluate_filter_with_base(seg, data, expr, .Some(t_vis.view_of()))
+                                }
+                            } else {
+                                let f_ids = mmap_evaluate_filter(seg, data, expr)
+                                let f_active = difference_sorted(f_ids, seg.tombstones)
+                                let f_vis = if extra_tombstones.is_empty() { f_active } else { difference_sorted(f_active, extra_tombstones) }
+                                mmap_trigram_substring_docs(seg, data, norm_query, .Some(f_vis.view_of()))
+                            }
+                        }
                     }
                     .None => []
                 }
@@ -1268,6 +1285,28 @@ priv fn utf8_byte_len_may_match(tlen: u64, q_chars: u64, cap: u64) -> bool {
     true
 }
 
+priv fn mmap_trigram_min_count(seg: MappedSegment, data: [u8], sub: str) -> u64 {
+    let tris = extract_trigrams(sub)
+    if tris.is_empty() {
+        return 0
+    }
+    let min_cnt = std.u64.MAX
+    let gi: u64 = 0
+    while gi < tris.len() {
+        match seg.trigram_offsets.get_view_str(tris[gi]) {
+            .None => { return 0 }
+            .Some(span) => {
+                let c = mmap_posting_count_at(data, SliceSpan { offset: span.offset, len: span.len })
+                if c < min_cnt {
+                    min_cnt = c
+                }
+            }
+        }
+        gi += 1
+    }
+    min_cnt
+}
+
 priv fn mmap_trigram_substring_docs(seg: MappedSegment, data: [u8], sub: str, base_opt: Option<[u64]>) -> Vec<u64> {
     let tris = extract_trigrams(sub)
     if tris.is_empty() {
@@ -1306,6 +1345,9 @@ priv fn mmap_trigram_substring_docs(seg: MappedSegment, data: [u8], sub: str, ba
         si = 1
     }
     while si < spans.len() && !acc.is_empty() {
+        if si >= 2 && acc.len() <= 32 {
+            break
+        }
         acc = mmap_intersect_posting_span(data, spans[si], acc.view_of())
         si += 1
     }
@@ -6189,10 +6231,27 @@ pub fn MappedSegment.search_segment_eval(
             let active_candidates: Vec<u64> = if (req.mode is .Contains) && norm_query.len() >= 3 && filter_opt.is_some() {
                 match filter_opt {
                     .Some(expr) => {
-                        let f_ids = mmap_evaluate_filter(seg, data, expr)
-                        let f_active = difference_sorted(f_ids, seg.tombstones)
-                        let f_vis = if extra_tombstones.is_empty() { f_active } else { difference_sorted(f_active, extra_tombstones) }
-                        mmap_trigram_substring_docs(seg, data, norm_query, .Some(f_vis.view_of()))
+                        let text_est = mmap_trigram_min_count(seg, data, norm_query)
+                        if text_est == 0 {
+                            []
+                        } else {
+                            let filter_est = mmap_estimate_filter_span(seg, data, expr)
+                            if text_est * 2 < filter_est {
+                                let t_docs = mmap_trigram_substring_docs(seg, data, norm_query, .None)
+                                let t_act = difference_sorted(t_docs, seg.tombstones)
+                                let t_vis = if extra_tombstones.is_empty() { t_act } else { difference_sorted(t_act, extra_tombstones) }
+                                if t_vis.is_empty() {
+                                    []
+                                } else {
+                                    mmap_evaluate_filter_with_base(seg, data, expr, .Some(t_vis.view_of()))
+                                }
+                            } else {
+                                let f_ids = mmap_evaluate_filter(seg, data, expr)
+                                let f_active = difference_sorted(f_ids, seg.tombstones)
+                                let f_vis = if extra_tombstones.is_empty() { f_active } else { difference_sorted(f_active, extra_tombstones) }
+                                mmap_trigram_substring_docs(seg, data, norm_query, .Some(f_vis.view_of()))
+                            }
+                        }
                     }
                     .None => []
                 }

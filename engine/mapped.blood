@@ -519,10 +519,7 @@ pub fn MappedSegment.search_native_with_hidden(
                     difference_sorted(active_base, extra_tombstones)
                 }
                 match filter_opt {
-                    .Some(expr) => {
-                        let filter_ids = mmap_evaluate_filter(seg, data, expr)
-                        intersect_sorted(act, filter_ids)
-                    }
+                    .Some(expr) => mmap_evaluate_filter_with_base(seg, data, expr, .Some(act.view_of())),
                     .None => act,
                 }
             }
@@ -736,12 +733,8 @@ pub fn MappedSegment.search_native_with_hidden(
                 cmp
             } else if rank && a.score != b.score {
                 if a.score > b.score { Ordering.Less } else { Ordering.Greater }
-            } else if a.internal_id < b.internal_id {
-                Ordering.Less
-            } else if a.internal_id > b.internal_id {
-                Ordering.Greater
             } else {
-                Ordering.Equal
+                compare_external_ids(a.external_id, b.external_id)
             }
         }
     } else if rank {
@@ -750,12 +743,8 @@ pub fn MappedSegment.search_native_with_hidden(
                 Ordering.Less
             } else if a.score < b.score {
                 Ordering.Greater
-            } else if a.internal_id < b.internal_id {
-                Ordering.Less
-            } else if a.internal_id > b.internal_id {
-                Ordering.Greater
             } else {
-                Ordering.Equal
+                compare_external_ids(a.external_id, b.external_id)
             }
         }
     }
@@ -835,12 +824,8 @@ priv fn mmap_paginate_sorted_ids(
                 let cmp = mmap_compare_sort_fields(seg, data, sort_specs, a, b)
                 if cmp != Ordering.Equal {
                     cmp
-                } else if a < b {
-                    Ordering.Less
-                } else if a > b {
-                    Ordering.Greater
                 } else {
-                    Ordering.Equal
+                    mmap_compare_ext_ids_by_doc_id(seg, data, a, b)
                 }
             }
         }
@@ -1128,7 +1113,15 @@ priv fn mmap_fuzzy_pigeonhole_candidates(seg: MappedSegment, data: [u8], qt: str
     .None
 }
 
-priv fn mmap_fuzzy_doc_min_dist(seg: MappedSegment, data: [u8], doc_id: u64, qt: str, cap: u64) -> Option<(u64, u64)> {
+priv fn mmap_fuzzy_doc_min_dist(
+    seg: MappedSegment,
+    data: [u8],
+    doc_id: u64,
+    qt: str,
+    cap: u64,
+    restrict_fields: bool,
+    field_allowed: [bool],
+) -> Option<(u64, u64)> {
     let offset = mmap_find_doc_offset(seg, data, doc_id)?
     let r = std.bytes.Reader.new(data[offset..data.len()])
     let _ = r.u64_le() ?? return .None
@@ -1144,9 +1137,13 @@ priv fn mmap_fuzzy_doc_min_dist(seg: MappedSegment, data: [u8], doc_id: u64, qt:
     let q_blen = qt.len()
     let fi: u64 = 0
     while fi < fcount {
-        let _fidx = r.u16_le() ?? break
+        let fidx = (r.u16_le() ?? break).to_u64()
         let vlen = (r.u32_le() ?? break).to_u64()
         let vraw = r.take(vlen) ?? break
+        if restrict_fields && !(fidx < field_allowed.len() && field_allowed[fidx]) {
+            fi += 1
+            continue
+        }
         let val = std.text.from_utf8_slice(vraw) catch {
             std.Malformed { .. } => { fi += 1; continue }
         }
@@ -1187,6 +1184,154 @@ priv fn mmap_fuzzy_doc_min_dist(seg: MappedSegment, data: [u8], doc_id: u64, qt:
     best
 }
 
+priv fn mmap_doc_matches_fuzzy_query_fields(
+    seg: MappedSegment,
+    data: [u8],
+    offset: u64,
+    q_toks: [str],
+    cap: u64,
+    field_allowed: [bool],
+) -> Option<(str, u64)> {
+    let r = std.bytes.Reader.new(data[offset..data.len()])
+    let _ = r.u64_le() ?? return .None
+    let ext_len = (r.u16_le() ?? return .None).to_u64()
+    let ext_raw = r.take(ext_len) ?? return .None
+    let del = r.u8() ?? return .None
+    if del != 0 {
+        return .None
+    }
+    let fcount = (r.u16_le() ?? return .None).to_u64()
+    let allowed_toks: Vec<str> = []
+    let fi: u64 = 0
+    while fi < fcount {
+        let fidx = (r.u16_le() ?? break).to_u64()
+        let vlen = (r.u32_le() ?? break).to_u64()
+        let vraw = r.take(vlen) ?? break
+        if fidx < field_allowed.len() && field_allowed[fidx] {
+            let val = std.text.from_utf8_slice(vraw) catch {
+                std.Malformed { .. } => { fi += 1; continue }
+            }
+            let toks = tokenize_words(normalize_text(val))
+            let ti: u64 = 0
+            while ti < toks.len() {
+                allowed_toks.push(toks[ti].clone())
+                ti += 1
+            }
+        }
+        fi += 1
+    }
+    if allowed_toks.is_empty() {
+        return .None
+    }
+    let total_dist: u64 = 0
+    let total_bonus: u64 = 0
+    let qi: u64 = 0
+    while qi < q_toks.len() {
+        let qt = q_toks[qi]
+        let q_chars = utf8_char_count(qt)
+        let q_blen = qt.len()
+        let best: Option<(u64, u64)> = .None
+        let ti: u64 = 0
+        while ti < allowed_toks.len() {
+            let tok = allowed_toks[ti]
+            let tlen = tok.len()
+            if utf8_byte_len_may_match(tlen, q_chars, cap) {
+                if std.text.damerau_levenshtein(tok, qt, cap) is .Some(d) {
+                    let b_pref: u64 = if tok.starts_with(qt) { 40 } else { 0 }
+                    let ldiff = if tlen >= q_blen { tlen - q_blen } else { q_blen - tlen }
+                    let b_len: u64 = if ldiff == 0 { 20 } else if ldiff == 1 { 10 } else { 0 }
+                    let tbonus = b_pref + b_len
+                    best = match best {
+                        .None => .Some((d, tbonus)),
+                        .Some((prev_d, prev_b)) => {
+                            if d < prev_d {
+                                .Some((d, tbonus))
+                            } else if d == prev_d {
+                                let cand_b = if tbonus > prev_b { tbonus } else { prev_b }
+                                let boosted = if cand_b + 5 <= 100 { cand_b + 5 } else { 100 }
+                                .Some((prev_d, boosted))
+                            } else {
+                                .Some((prev_d, prev_b))
+                            }
+                        }
+                    }
+                }
+            }
+            ti += 1
+        }
+        match best {
+            .None => { return .None }
+            .Some((d, b)) => {
+                total_dist += d
+                total_bonus += b
+            }
+        }
+        qi += 1
+    }
+    let ext_id = std.text.from_utf8_slice(ext_raw) catch {
+        std.Malformed { .. } => { return .None }
+    }
+    let avg_bonus = total_bonus / q_toks.len()
+    let capped_bonus = if avg_bonus > 100 { 100 } else { avg_bonus }
+    let score: u64 = (1000 / (1 + total_dist)) + capped_bonus
+    .Some((move ext_id, score))
+}
+
+priv fn bytes_contain_word_token(haystack: [u8], needle: [u8]) -> bool {
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    if nlen == 0 || hlen < nlen {
+        return false
+    }
+    let start: u64 = 0
+    while start + nlen <= hlen {
+        let pos = std.bytes.find(haystack, start, hlen, needle)
+        if pos >= hlen {
+            return false
+        }
+        let left_ok = pos == 0 || (haystack[pos - 1] < 128 && !is_ascii_word_byte(haystack[pos - 1]))
+        let end = pos + nlen
+        let right_ok = end == hlen || (haystack[end] < 128 && !is_ascii_word_byte(haystack[end]))
+        if left_ok && right_ok {
+            return true
+        }
+        start = pos + 1
+    }
+    false
+}
+
+priv fn mmap_doc_has_token_in_fields(
+    data: [u8],
+    offset: u64,
+    field_allowed: [bool],
+    token_str: str,
+    token_bytes: [u8],
+) -> bool {
+    let _ = token_str
+    let r = std.bytes.Reader.new(data[offset..data.len()])
+    let _ = r.u64_le() ?? return false
+    let ext_len = (r.u16_le() ?? return false).to_u64()
+    let _ = r.skip(ext_len) ?? return false
+    let del = r.u8() ?? return false
+    if del != 0 {
+        return false
+    }
+    let fcount = (r.u16_le() ?? return false).to_u64()
+    let fi: u64 = 0
+    while fi < fcount {
+        let fidx = (r.u16_le() ?? break).to_u64()
+        let vlen = (r.u32_le() ?? break).to_u64()
+        let vraw = r.take(vlen) ?? break
+        if fidx < field_allowed.len() && field_allowed[fidx] {
+            if bytes_contain_word_token(vraw, token_bytes) {
+                return true
+            }
+        }
+        fi += 1
+    }
+    false
+}
+
 pub fn MappedSegment.search_fuzzy(
     seg: MappedSegment,
     data: [u8],
@@ -1218,6 +1363,7 @@ pub fn MappedSegment.search_fuzzy_with_hidden(
     } else {
         fields.clone()
     }
+    let restrict_fields = !fields.is_empty() && !fields_cover_all_schema(fields.view_of(), seg.schema_fields.view_of())
     let field_allowed = build_field_allowed(seg.schema_fields.view_of(), target_fields.view_of())
 
     // Fast path for single-token fuzzy queries that match exactly one dictionary term
@@ -1234,6 +1380,7 @@ pub fn MappedSegment.search_fuzzy_with_hidden(
             let match_count: u64 = 0
             let single_d: u64 = 0
             let single_bonus: u64 = 0
+            let single_term = ""
             let single_span = SliceSpan { offset: 0, len: 0 }
             let multi_ids: Vec<u64> = []
             let multi_best: Map<u64, u64> = Map.new()
@@ -1269,6 +1416,7 @@ pub fn MappedSegment.search_fuzzy_with_hidden(
                             match_count = 1
                             single_d = d
                             single_bonus = tbonus
+                            single_term = term.clone()
                             single_span = SliceSpan { offset: p_abs, len: plen }
                         } else {
                             if match_count == 1 {
@@ -1331,18 +1479,30 @@ pub fn MappedSegment.search_fuzzy_with_hidden(
                 }
                 let capped_bonus = if single_bonus > 100 { 100 } else { single_bonus }
                 let score: u64 = (1000 / (1 + single_d)) + capped_bonus
-                if fields.is_empty() {
+                if !restrict_fields {
                     let out_ids: Vec<str> = []
                     let out_scores: Vec<u64> = []
+                    let use_topk = limit > 0 && limit <= 256
+                    let worst_idx: u64 = 0
                     let oi: u64 = 0
-                    while oi < active.len() && out_ids.len() < limit {
+                    while oi < active.len() && (use_topk || out_ids.len() < limit) {
                         if mmap_find_doc_offset(seg, data, active[oi]) is .Some(off) {
-                            if mmap_doc_ext_id_if_active(data, off) is .Some(eid) {
+                            if use_topk {
+                                let ext_raw = mmap_doc_ext_bytes(data, off)
+                                worst_idx = top_ext_offer_raw(mut out_ids, worst_idx, limit, ext_raw)
+                            } else if mmap_doc_ext_id_if_active(data, off) is .Some(eid) {
                                 out_ids.push(move eid)
-                                out_scores.push(score)
                             }
                         }
                         oi += 1
+                    }
+                    if use_topk {
+                        out_ids.sort_by { a, b => compare_external_ids(a, b) }
+                    }
+                    let si: u64 = 0
+                    while si < out_ids.len() {
+                        out_scores.push(score)
+                        si += 1
                     }
                     return RankedSearchResult {
                         ids: out_ids,
@@ -1351,11 +1511,12 @@ pub fn MappedSegment.search_fuzzy_with_hidden(
                         truncated: false,
                     }
                 }
-                let (out_ids, total_matches) = mmap_fuzzy_filter_single_score(
+                let (out_ids, total_matches) = mmap_fuzzy_filter_single_token(
                     seg,
                     data,
                     active.view_of(),
                     field_allowed.view_of(),
+                    single_term,
                     limit,
                 )
                 let out_scores: Vec<u64> = []
@@ -1393,18 +1554,14 @@ pub fn MappedSegment.search_fuzzy_with_hidden(
                     Ordering.Less
                 } else if a.score < b.score {
                     Ordering.Greater
-                } else if a.internal_id < b.internal_id {
-                    Ordering.Less
-                } else if a.internal_id > b.internal_id {
-                    Ordering.Greater
                 } else {
-                    Ordering.Equal
+                    mmap_compare_ext_ids_by_doc_id(seg, data, a.internal_id, b.internal_id)
                 }
             }
             let out_ids: Vec<str> = []
             let out_scores: Vec<u64> = []
             let total_matches: u64 = 0
-            if fields.is_empty() {
+            if !restrict_fields {
                 total_matches = scored_m.len()
                 let oi: u64 = 0
                 while oi < scored_m.len() && out_ids.len() < limit {
@@ -1417,21 +1574,32 @@ pub fn MappedSegment.search_fuzzy_with_hidden(
                     oi += 1
                 }
             } else {
+                let verified_m: Vec<(str, u64, u64)> = []
                 let oi: u64 = 0
                 while oi < scored_m.len() {
                     let sd = scored_m[oi]
                     if mmap_find_doc_offset(seg, data, sd.internal_id) is .Some(offset) {
-                        if out_ids.len() < limit {
-                            if mmap_doc_ext_id_if_has_field_fast(seg, data, offset, field_allowed.view_of()) is .Some(ext_id) {
-                                total_matches += 1
-                                out_ids.push(move ext_id)
-                                out_scores.push(sd.score)
-                            }
-                        } else if mmap_doc_has_field_fast(data, offset, field_allowed.view_of()) {
-                            total_matches += 1
+                        if mmap_doc_matches_fuzzy_query_fields(seg, data, offset, q_toks.view_of(), cap, field_allowed.view_of()) is .Some((ext_id, fscore)) {
+                            verified_m.push((move ext_id, fscore, sd.internal_id))
                         }
                     }
                     oi += 1
+                }
+                verified_m.sort_by { a, b =>
+                    if a.1 > b.1 {
+                        Ordering.Less
+                    } else if a.1 < b.1 {
+                        Ordering.Greater
+                    } else {
+                        compare_external_ids(a.0, b.0)
+                    }
+                }
+                total_matches = verified_m.len()
+                let vi: u64 = 0
+                while vi < verified_m.len() && out_ids.len() < limit {
+                    out_ids.push(verified_m[vi].0.clone())
+                    out_scores.push(verified_m[vi].1)
+                    vi += 1
                 }
             }
             return RankedSearchResult {
@@ -1469,7 +1637,7 @@ pub fn MappedSegment.search_fuzzy_with_hidden(
             let ci: u64 = 0
             while ci < cand_docs.len() {
                 let doc_id = cand_docs[ci]
-                if mmap_fuzzy_doc_min_dist(seg, data, doc_id, qt, cap) is .Some((d, b)) {
+                if mmap_fuzzy_doc_min_dist(seg, data, doc_id, qt, cap, restrict_fields, field_allowed.view_of()) is .Some((d, b)) {
                     tok_best.insert(doc_id, d)
                     tok_bonus.insert(doc_id, b)
                     tok_ids.push(doc_id)
@@ -1599,33 +1767,54 @@ pub fn MappedSegment.search_fuzzy_with_hidden(
             Ordering.Less
         } else if a.score < b.score {
             Ordering.Greater
-        } else if a.internal_id < b.internal_id {
-            Ordering.Less
-        } else if a.internal_id > b.internal_id {
-            Ordering.Greater
         } else {
-            Ordering.Equal
+            mmap_compare_ext_ids_by_doc_id(seg, data, a.internal_id, b.internal_id)
         }
     }
 
     let out_ids: Vec<str> = []
     let out_scores: Vec<u64> = []
     let total_matches: u64 = 0
-    let oi: u64 = 0
-    while oi < scored.len() {
-        let sd = scored[oi]
-        if mmap_find_doc_offset(seg, data, sd.internal_id) is .Some(offset) {
-            if out_ids.len() < limit {
-                if mmap_doc_ext_id_if_has_field_fast(seg, data, offset, field_allowed_all.view_of()) is .Some(ext_id) {
-                    total_matches += 1
+    if !restrict_fields {
+        total_matches = scored.len()
+        let oi: u64 = 0
+        while oi < scored.len() && out_ids.len() < limit {
+            if mmap_find_doc_offset(seg, data, scored[oi].internal_id) is .Some(offset) {
+                if mmap_doc_ext_id_if_active(data, offset) is .Some(ext_id) {
                     out_ids.push(move ext_id)
-                    out_scores.push(sd.score)
+                    out_scores.push(scored[oi].score)
                 }
-            } else if mmap_doc_has_field_fast(data, offset, field_allowed_all.view_of()) {
-                total_matches += 1
+            }
+            oi += 1
+        }
+    } else {
+        let verified: Vec<(str, u64)> = []
+        let oi: u64 = 0
+        while oi < scored.len() {
+            let sd = scored[oi]
+            if mmap_find_doc_offset(seg, data, sd.internal_id) is .Some(offset) {
+                if mmap_doc_matches_fuzzy_query_fields(seg, data, offset, q_toks.view_of(), cap, field_allowed_all.view_of()) is .Some((ext_id, fscore)) {
+                    verified.push((move ext_id, fscore))
+                }
+            }
+            oi += 1
+        }
+        verified.sort_by { a, b =>
+            if a.1 > b.1 {
+                Ordering.Less
+            } else if a.1 < b.1 {
+                Ordering.Greater
+            } else {
+                compare_external_ids(a.0, b.0)
             }
         }
-        oi += 1
+        total_matches = verified.len()
+        let vi: u64 = 0
+        while vi < verified.len() && out_ids.len() < limit {
+            out_ids.push(verified[vi].0.clone())
+            out_scores.push(verified[vi].1)
+            vi += 1
+        }
     }
 
     RankedSearchResult {
@@ -2261,19 +2450,29 @@ priv fn find_section_entry(entries: [SectionEntry], id: u16) -> Option<SectionEn
     .None
 }
 
-priv fn mmap_estimate_filter_span(seg: MappedSegment, expr: FilterExpr) -> u64 {
+@inline(always)
+priv fn mmap_posting_count_at(data: [u8], span: SliceSpan) -> u64 {
+    if span.len == 0 || span.offset + span.len > data.len() {
+        return 0
+    }
+    let slice = data[span.offset..span.offset + span.len]
+    let (count, _) = decode_varint_slice(slice, 0) ?? return 0
+    count
+}
+
+priv fn mmap_estimate_filter_span(seg: MappedSegment, data: [u8], expr: FilterExpr) -> u64 {
     match expr {
         .Eq { field, value } => {
             if seg.filter_bitmaps.get_view_str(field) is .Some(fbm) {
                 if fbm.values.get_view_str(value) is .Some(span) {
-                    return span.len
+                    return mmap_posting_count_at(data, span)
                 }
             }
             0
         }
         .IsNotNull { field } => {
             if seg.filter_bitmaps.get_view_str(field) is .Some(fbm) {
-                return fbm.present_span.len
+                return mmap_posting_count_at(data, fbm.present_span)
             }
             0
         }
@@ -2283,14 +2482,18 @@ priv fn mmap_estimate_filter_span(seg: MappedSegment, expr: FilterExpr) -> u64 {
                 let i: u64 = 0
                 while i < values.len() {
                     if fbm.values.get_view_str(values[i]) is .Some(span) {
-                        sum += span.len
+                        sum += mmap_posting_count_at(data, span)
                     }
                     i += 1
                 }
             }
             sum
         }
-        _ => seg.byte_len,
+        .Range { field, min_val, max_val } => {
+            let (s, e) = mmap_range_bounds(seg, data, field, min_val, max_val)
+            if e > s { e - s } else { 0 }
+        }
+        _ => seg.doc_count,
     }
 }
 
@@ -2530,6 +2733,44 @@ priv fn mmap_filter_by_bitset(bits: [u64], sorted_ids: [u64]) -> Vec<u64> {
     out
 }
 
+priv fn mmap_filter_range_by_sort_col(
+    seg: MappedSegment,
+    data: [u8],
+    field: str,
+    min_val: Option<i64>,
+    max_val: Option<i64>,
+    base: [u64],
+) -> Option<Vec<u64>> {
+    let col = seg.sort_columns.get_view_str(field)?;
+    if col.ftype == FilterFieldType.String {
+        return .None
+    }
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < base.len() {
+        let did = base[i]
+        if did >= 1 && did <= col.entry_count {
+            let ppos = col.data_offset + (did - 1) * 9
+            if ppos + 9 <= data.len() && data[ppos] != 0 {
+                let v = read_u64_le_at(data, ppos + 1).cast_signed()
+                let ge_min = match min_val {
+                    .Some(lo) => v >= lo,
+                    .None => true,
+                }
+                let le_max = match max_val {
+                    .Some(hi) => v <= hi,
+                    .None => true,
+                }
+                if ge_min && le_max {
+                    out.push(did)
+                }
+            }
+        }
+        i += 1
+    }
+    .Some(out)
+}
+
 priv fn mmap_evaluate_filter_with_base(seg: MappedSegment, data: [u8], expr: FilterExpr, base_opt: Option<[u64]>) -> Vec<u64> {
     match expr {
         .Eq { field, value } => {
@@ -2556,6 +2797,58 @@ priv fn mmap_evaluate_filter_with_base(seg: MappedSegment, data: [u8], expr: Fil
                 return mmap_decode_posting(data, fbm.present_span)
             }
             []
+        }
+        .Range { field, min_val, max_val } => {
+            if base_opt is .Some(base) {
+                let (s, e) = mmap_range_bounds(seg, data, field, min_val, max_val)
+                let range_est = if e > s { e - s } else { 0 }
+                if range_est == 0 {
+                    return []
+                }
+                if base.len() < range_est / 2 {
+                    if mmap_filter_range_by_sort_col(seg, data, field, min_val, max_val, base) is .Some(res) {
+                        return res
+                    }
+                }
+                let ids = mmap_filter_range(seg, data, field, min_val, max_val)
+                return intersect_sorted(base, ids.view_of())
+            }
+            mmap_filter_range(seg, data, field, min_val, max_val)
+        }
+        .And { clauses } => {
+            if clauses.is_empty() {
+                return match base_opt {
+                    .Some(base) => base.to_vec(),
+                    .None => mmap_all_doc_ids(seg, data),
+                }
+            }
+            let order: Vec<(u64, u64)> = Vec.with_capacity(clauses.len())
+            let oi: u64 = 0
+            while oi < clauses.len() {
+                order.push((mmap_estimate_filter_span(seg, data, clauses[oi]), oi))
+                oi += 1
+            }
+            order.sort_by { a, b =>
+                if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal }
+            }
+            let acc: Vec<u64> = match base_opt {
+                .Some(base) => {
+                    if base.len() <= order[0].0 {
+                        let tmp = mmap_evaluate_filter_with_base(seg, data, clauses[order[0].1], .Some(base))
+                        tmp
+                    } else {
+                        let tmp = mmap_evaluate_filter(seg, data, clauses[order[0].1])
+                        intersect_sorted(base, tmp.view_of())
+                    }
+                }
+                .None => mmap_evaluate_filter(seg, data, clauses[order[0].1]),
+            }
+            let i: u64 = 1
+            while i < order.len() && !acc.is_empty() {
+                acc = mmap_evaluate_filter_with_base(seg, data, clauses[order[i].1], .Some(acc.view_of()))
+                i += 1
+            }
+            acc
         }
         _ => {
             let ids = mmap_evaluate_filter(seg, data, expr)
@@ -2616,7 +2909,7 @@ priv fn mmap_evaluate_filter(seg: MappedSegment, data: [u8], expr: FilterExpr) -
             let order: Vec<(u64, u64)> = Vec.with_capacity(clauses.len())
             let oi: u64 = 0
             while oi < clauses.len() {
-                order.push((mmap_estimate_filter_span(seg, clauses[oi]), oi))
+                order.push((mmap_estimate_filter_span(seg, data, clauses[oi]), oi))
                 oi += 1
             }
             order.sort_by { a, b =>
@@ -2643,29 +2936,38 @@ priv fn mmap_evaluate_filter(seg: MappedSegment, data: [u8], expr: FilterExpr) -
     }
 }
 
-priv fn mmap_read_numeric_entry(data: [u8], base: u64, idx: u64) -> (i64, u64) {
-    let off = base + idx * 16
-    let r = std.bytes.Reader.new(data[off..off + 16])
-    let val_u = r.u64_le() ?? 0
-    let doc_id = r.u64_le() ?? 0
-    (val_u.cast_signed(), doc_id)
+@inline(always)
+priv fn read_u64_le_at(data: [u8], pos: u64) -> u64 {
+    data[pos].to_u64()
+        | (data[pos + 1].to_u64() << 8)
+        | (data[pos + 2].to_u64() << 16)
+        | (data[pos + 3].to_u64() << 24)
+        | (data[pos + 4].to_u64() << 32)
+        | (data[pos + 5].to_u64() << 40)
+        | (data[pos + 6].to_u64() << 48)
+        | (data[pos + 7].to_u64() << 56)
 }
 
-priv fn mmap_filter_range(
+@inline(always)
+priv fn mmap_read_numeric_entry(data: [u8], base: u64, idx: u64) -> (i64, u64) {
+    let off = base + idx * 16
+    (read_u64_le_at(data, off).cast_signed(), read_u64_le_at(data, off + 8))
+}
+
+priv fn mmap_range_bounds(
     seg: MappedSegment,
     data: [u8],
     field: str,
     min_val: Option<i64>,
     max_val: Option<i64>,
-) -> Vec<u64> {
-    let out: Vec<u64> = []
+) -> (u64, u64) {
     let nf = match seg.filter_numeric.get_view_str(field) {
         .Some(v) => v,
-        .None => { return out }
+        .None => { return (0, 0) }
     }
     let n = nf.entry_count
-    if n == 0 {
-        return out
+    if n == 0 || nf.data_offset + n * 16 > data.len() {
+        return (0, 0)
     }
     let start_idx: u64 = match min_val {
         .Some(lo) => {
@@ -2673,7 +2975,7 @@ priv fn mmap_filter_range(
             let h = n
             while l < h {
                 let mid = l + (h - l) / 2
-                let (v, _) = mmap_read_numeric_entry(data, nf.data_offset, mid)
+                let v = read_u64_le_at(data, nf.data_offset + mid * 16).cast_signed()
                 if v < lo {
                     l = mid + 1
                 } else {
@@ -2684,15 +2986,94 @@ priv fn mmap_filter_range(
         }
         .None => 0,
     }
-    let i = start_idx
-    while i < n {
-        let (v, did) = mmap_read_numeric_entry(data, nf.data_offset, i)
-        if max_val is .Some(hi) {
-            if v > hi {
+    let end_idx: u64 = match max_val {
+        .Some(hi) => {
+            let l = start_idx
+            let h = n
+            while l < h {
+                let mid = l + (h - l) / 2
+                let v = read_u64_le_at(data, nf.data_offset + mid * 16).cast_signed()
+                if v <= hi {
+                    l = mid + 1
+                } else {
+                    h = mid
+                }
+            }
+            l
+        }
+        .None => n,
+    }
+    if end_idx <= start_idx {
+        return (0, 0)
+    }
+    (start_idx, end_idx)
+}
+
+priv fn mmap_filter_range(
+    seg: MappedSegment,
+    data: [u8],
+    field: str,
+    min_val: Option<i64>,
+    max_val: Option<i64>,
+) -> Vec<u64> {
+    let nf = match seg.filter_numeric.get_view_str(field) {
+        .Some(v) => v,
+        .None => { return [] }
+    }
+    let (start_idx, end_idx) = mmap_range_bounds(seg, data, field, min_val, max_val)
+    if end_idx <= start_idx {
+        return []
+    }
+    let count = end_idx - start_idx
+    if count >= 1024 && count * 8 >= seg.doc_count && seg.doc_count <= 33_554_432 {
+        let words_len = (seg.doc_count + 64) / 64
+        let words: Vec<u64> = Vec.filled<u64>(words_len, 0)
+        let max_bit = words_len * 64
+        let ok = true
+        let i = start_idx
+        while i < end_idx {
+            let did = read_u64_le_at(data, nf.data_offset + i * 16 + 8)
+            if did == 0 || did >= max_bit {
+                ok = false
                 break
             }
+            let wi = did >> 6
+            let bit: u64 = 1 << (did & 63)
+            words[wi] = words[wi] | bit
+            i += 1
         }
-        out.push(did)
+        if ok {
+            let out: Vec<u64> = Vec.with_capacity(count)
+            let wi: u64 = 0
+            while wi < words_len {
+                let w = words[wi]
+                if w != 0 {
+                    let base_id = wi << 6
+                    let shift: u64 = 0
+                    while w != 0 {
+                        if (w & 255) != 0 {
+                            let b = w & 255
+                            let bi: u64 = 0
+                            while bi < 8 {
+                                if (b & (1 << bi)) != 0 {
+                                    out.push(base_id + shift + bi)
+                                }
+                                bi += 1
+                            }
+                        }
+                        w = w >> 8
+                        shift += 8
+                    }
+                }
+                wi += 1
+            }
+            return out
+        }
+    }
+    let out: Vec<u64> = Vec.with_capacity(count)
+    let i = start_idx
+    while i < end_idx {
+        out.push(read_u64_le_at(data, nf.data_offset + i * 16 + 8))
         i += 1
     }
     out.sort()
@@ -2773,10 +3154,8 @@ priv fn mmap_compare_sort_fields(
                 let cmp = if col.ftype == FilterFieldType.String {
                     let oa_pos = col.data_offset + (id_a - 1) * 8
                     let ob_pos = col.data_offset + (id_b - 1) * 8
-                    let ra = std.bytes.Reader.new(data[oa_pos..oa_pos + 8])
-                    let rb = std.bytes.Reader.new(data[ob_pos..ob_pos + 8])
-                    let off_a = ra.u64_le() ?? 0
-                    let off_b = rb.u64_le() ?? 0
+                    let off_a = read_u64_le_at(data, oa_pos)
+                    let off_b = read_u64_le_at(data, ob_pos)
                     if off_a == 0 && off_b == 0 {
                         Ordering.Equal
                     } else if off_a == 0 {
@@ -2784,10 +3163,8 @@ priv fn mmap_compare_sort_fields(
                     } else if off_b == 0 {
                         Ordering.Less
                     } else {
-                        let lra = std.bytes.Reader.new(data[off_a..off_a + 2])
-                        let lrb = std.bytes.Reader.new(data[off_b..off_b + 2])
-                        let la = (lra.u16_le() ?? 0).to_u64()
-                        let lb = (lrb.u16_le() ?? 0).to_u64()
+                        let la = (data[off_a].to_u64()) | (data[off_a + 1].to_u64() << 8)
+                        let lb = (data[off_b].to_u64()) | (data[off_b + 1].to_u64() << 8)
                         let raw_ord = cmp_byte_slices(data[off_a + 2..off_a + 2 + la], data[off_b + 2..off_b + 2 + lb])
                         if sp.descending {
                             if raw_ord == Ordering.Less { Ordering.Greater } else if raw_ord == Ordering.Greater { Ordering.Less } else { Ordering.Equal }
@@ -2798,10 +3175,8 @@ priv fn mmap_compare_sort_fields(
                 } else {
                     let pa = col.data_offset + (id_a - 1) * 9
                     let pb = col.data_offset + (id_b - 1) * 9
-                    let ra = std.bytes.Reader.new(data[pa..pa + 9])
-                    let rb = std.bytes.Reader.new(data[pb..pb + 9])
-                    let pres_a = ra.u8() ?? 0
-                    let pres_b = rb.u8() ?? 0
+                    let pres_a = data[pa]
+                    let pres_b = data[pb]
                     if pres_a == 0 && pres_b == 0 {
                         Ordering.Equal
                     } else if pres_a == 0 {
@@ -2809,8 +3184,8 @@ priv fn mmap_compare_sort_fields(
                     } else if pres_b == 0 {
                         Ordering.Less
                     } else {
-                        let va = (ra.u64_le() ?? 0).cast_signed()
-                        let vb = (rb.u64_le() ?? 0).cast_signed()
+                        let va = read_u64_le_at(data, pa + 1).cast_signed()
+                        let vb = read_u64_le_at(data, pb + 1).cast_signed()
                         let raw_ord = if va < vb { Ordering.Less } else if va > vb { Ordering.Greater } else { Ordering.Equal }
                         if sp.descending {
                             if raw_ord == Ordering.Less { Ordering.Greater } else if raw_ord == Ordering.Greater { Ordering.Less } else { Ordering.Equal }
@@ -2908,6 +3283,79 @@ priv fn mmap_all_doc_ids(seg: MappedSegment, data: [u8]) -> Vec<u64> {
         di += 1
     }
     ids
+}
+
+priv fn is_ascii_digits(bytes: [u8]) -> bool {
+    if bytes.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b < '0' || b > '9' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn compare_external_id_bytes(a: [u8], b: [u8]) -> Ordering {
+    if is_ascii_digits(a) && is_ascii_digits(b) {
+        let ia: u64 = 0
+        while ia + 1 < a.len() && a[ia] == '0' {
+            ia += 1
+        }
+        let ib: u64 = 0
+        while ib + 1 < b.len() && b[ib] == '0' {
+            ib += 1
+        }
+        let la = a.len() - ia
+        let lb = b.len() - ib
+        if la < lb {
+            return .Less
+        }
+        if la > lb {
+            return .Greater
+        }
+        let k: u64 = 0
+        while k < la {
+            if a[ia + k] < b[ib + k] {
+                return .Less
+            }
+            if a[ia + k] > b[ib + k] {
+                return .Greater
+            }
+            k += 1
+        }
+    }
+    cmp_byte_slices(a, b)
+}
+
+pub fn compare_external_ids(a: str, b: str) -> Ordering {
+    compare_external_id_bytes(std.bytes.of_str(a).view_of(), std.bytes.of_str(b).view_of())
+}
+
+priv fn mmap_compare_ext_ids_by_doc_id(seg: MappedSegment, data: [u8], id_a: u64, id_b: u64) -> Ordering {
+    if id_a == id_b {
+        return .Equal
+    }
+    let ea: [u8] = match mmap_find_doc_offset(seg, data, id_a) {
+        .Some(off) => mmap_doc_ext_bytes(data, off),
+        .None => [],
+    }
+    let eb: [u8] = match mmap_find_doc_offset(seg, data, id_b) {
+        .Some(off) => mmap_doc_ext_bytes(data, off),
+        .None => [],
+    }
+    let ord = compare_external_id_bytes(ea, eb)
+    if ord != Ordering.Equal {
+        ord
+    } else if id_a < id_b {
+        .Less
+    } else {
+        .Greater
+    }
 }
 
 priv fn cmp_byte_slices(a: [u8], b: [u8]) -> Ordering {
@@ -3196,80 +3644,87 @@ priv fn build_field_allowed(schema_fields: [str], target_fields: [str]) -> Vec<b
     out
 }
 
-priv fn mmap_doc_has_field_fast(data: [u8], offset: u64, field_allowed: [bool]) -> bool {
-    let r = std.bytes.Reader.new(data[offset..data.len()])
-    let _ = r.u64_le() ?? return false
-    let ext_len = (r.u16_le() ?? return false).to_u64()
-    let _ = r.skip(ext_len) ?? return false
-    let del_byte = r.u8() ?? return false
-    if del_byte != 0 {
-        return false
-    }
-    let fcount = (r.u16_le() ?? return false).to_u64()
-    let fi: u64 = 0
-    while fi < fcount {
-        let fidx = (r.u16_le() ?? return false).to_u64()
-        let vlen = (r.u32_le() ?? return false).to_u64()
-        let _ = r.skip(vlen) ?? return false
-        if fidx < field_allowed.len() && field_allowed[fidx] {
-            return true
+priv fn top_ext_find_worst(ids: [str]) -> u64 {
+    let worst: u64 = 0
+    let i: u64 = 1
+    while i < ids.len() {
+        if compare_external_ids(ids[i], ids[worst]) == Ordering.Greater {
+            worst = i
         }
-        fi += 1
+        i += 1
     }
-    false
+    worst
 }
 
-priv fn mmap_doc_ext_id_if_has_field_fast(seg: MappedSegment, data: [u8], offset: u64, field_allowed: [bool]) -> Option<str> {
-    let _ = seg
-    let r = std.bytes.Reader.new(data[offset..data.len()])
-    let _ = r.u64_le() ?? return .None
-    let ext_len = (r.u16_le() ?? return .None).to_u64()
-    let ext_raw = r.take(ext_len) ?? return .None
-    let del_byte = r.u8() ?? return .None
-    if del_byte != 0 {
-        return .None
-    }
-    let fcount = (r.u16_le() ?? return .None).to_u64()
-    let fi: u64 = 0
-    while fi < fcount {
-        let fidx = (r.u16_le() ?? return .None).to_u64()
-        let vlen = (r.u32_le() ?? return .None).to_u64()
-        let _ = r.skip(vlen) ?? return .None
-        if fidx < field_allowed.len() && field_allowed[fidx] {
-            let ext_id = std.text.from_utf8_slice(ext_raw) catch {
-                std.Malformed { .. } => { return .None }
+priv fn top_ext_offer_raw(mut top: Vec<str>, cur_worst_idx: u64, limit: u64, ext_raw: [u8]) -> u64 {
+    let worst_idx = cur_worst_idx
+    if top.len() < limit {
+        let eid_opt: Option<str> = try {
+            Option.Some(std.text.from_utf8_slice(ext_raw)?)
+        } catch {
+            std.Malformed { .. } => Option<str>.None
+        }
+        if eid_opt is .Some(eid) {
+            if !top.is_empty() && compare_external_ids(eid, top[worst_idx]) == Ordering.Greater {
+                worst_idx = top.len()
             }
-            return .Some(ext_id)
+            top.push(move eid)
         }
-        fi += 1
+        return worst_idx
     }
-    .None
+    if limit == 0 || top.is_empty() {
+        return worst_idx
+    }
+    let cur_worst_bytes = std.bytes.of_str(top[worst_idx])
+    if compare_external_id_bytes(ext_raw, cur_worst_bytes.view_of()) != Ordering.Less {
+        return worst_idx
+    }
+    let eid_opt: Option<str> = try {
+        Option.Some(std.text.from_utf8_slice(ext_raw)?)
+    } catch {
+        std.Malformed { .. } => Option<str>.None
+    }
+    if eid_opt is .Some(eid) {
+        top[worst_idx] = move eid
+        worst_idx = top_ext_find_worst(top.view_of())
+    }
+    worst_idx
 }
 
-priv fn mmap_fuzzy_filter_single_score(
+priv fn mmap_fuzzy_filter_single_token(
     seg: MappedSegment,
     data: [u8],
     sorted_ids: [u64],
     field_allowed: [bool],
+    single_term: str,
     limit: u64,
 ) -> (Vec<str>, u64) {
     let out_ids: Vec<str> = []
     let total: u64 = 0
+    let worst_idx: u64 = 0
+    let use_topk = limit > 0 && limit <= 256
+    let token_bytes = std.bytes.of_str(single_term)
     let blocks = seg.doc_blocks.view_of()
     if sorted_ids.len() <= 256 || blocks.is_empty() {
         let i: u64 = 0
         while i < sorted_ids.len() {
             if mmap_find_doc_offset(seg, data, sorted_ids[i]) is .Some(off) {
-                if out_ids.len() < limit {
-                    if mmap_doc_ext_id_if_has_field_fast(seg, data, off, field_allowed) is .Some(eid) {
-                        total += 1
-                        out_ids.push(move eid)
-                    }
-                } else if mmap_doc_has_field_fast(data, off, field_allowed) {
+                if mmap_doc_has_token_in_fields(data, off, field_allowed, single_term, token_bytes.view_of()) {
                     total += 1
+                    if use_topk {
+                        let ext_raw = mmap_doc_ext_bytes(data, off)
+                        worst_idx = top_ext_offer_raw(mut out_ids, worst_idx, limit, ext_raw)
+                    } else if out_ids.len() < limit {
+                        if mmap_doc_ext_id_if_active(data, off) is .Some(eid) {
+                            out_ids.push(move eid)
+                        }
+                    }
                 }
             }
             i += 1
+        }
+        if use_topk {
+            out_ids.sort_by { a, b => compare_external_ids(a, b) }
         }
         return (out_ids, total)
     }
@@ -3295,22 +3750,26 @@ priv fn mmap_fuzzy_filter_single_score(
                 vi += 1
             }
             let want = vi < sorted_ids.len() && sorted_ids[vi] == cur_id
-            let has_f = false
+            let has_tok = false
             let fi: u64 = 0
             while fi < fcount {
                 let fidx = (r.u16_le() ?? break).to_u64()
                 let vlen = (r.u32_le() ?? break).to_u64()
-                let _ = r.skip(vlen) ?? break
-                if want && del_byte == 0 && !has_f && fidx < field_allowed.len() && field_allowed[fidx] {
-                    has_f = true
+                let vraw = r.take(vlen) ?? break
+                if want && del_byte == 0 && !has_tok && fidx < field_allowed.len() && field_allowed[fidx] {
+                    if bytes_contain_word_token(vraw, token_bytes.view_of()) {
+                        has_tok = true
+                    }
                 }
                 fi += 1
             }
             if want {
                 vi += 1
-                if has_f {
+                if has_tok {
                     total += 1
-                    if out_ids.len() < limit {
+                    if use_topk {
+                        worst_idx = top_ext_offer_raw(mut out_ids, worst_idx, limit, ext_raw)
+                    } else if out_ids.len() < limit {
                         let eid_opt: Option<str> = try {
                             Option.Some(std.text.from_utf8_slice(ext_raw)?)
                         } catch {
@@ -3325,6 +3784,9 @@ priv fn mmap_fuzzy_filter_single_score(
             di += 1
         }
         bi += 1
+    }
+    if use_topk {
+        out_ids.sort_by { a, b => compare_external_ids(a, b) }
     }
     (out_ids, total)
 }
@@ -4585,7 +5047,7 @@ priv fn mmap_select_top_k_sorted_indices(
         if top.len() == k {
             let worst_id = ids[top[k - 1]]
             let wcmp = mmap_compare_sort_fields(seg, data, specs, cand_id, worst_id)
-            if wcmp == Ordering.Greater || (wcmp == Ordering.Equal && cand_id >= worst_id) {
+            if wcmp == Ordering.Greater || (wcmp == Ordering.Equal && mmap_compare_ext_ids_by_doc_id(seg, data, cand_id, worst_id) != Ordering.Less) {
                 i += 1
                 continue
             }
@@ -4597,7 +5059,7 @@ priv fn mmap_select_top_k_sorted_indices(
             let mid = lo + (hi - lo) / 2
             let mid_id = ids[top[mid]]
             let cmp = mmap_compare_sort_fields(seg, data, specs, cand_id, mid_id)
-            let is_less = cmp == Ordering.Less || (cmp == Ordering.Equal && cand_id < mid_id)
+            let is_less = cmp == Ordering.Less || (cmp == Ordering.Equal && mmap_compare_ext_ids_by_doc_id(seg, data, cand_id, mid_id) == Ordering.Less)
             if is_less {
                 hi = mid
             } else {
@@ -4706,10 +5168,7 @@ pub fn MappedSegment.search_segment_eval(
                     difference_sorted(active_base, extra_tombstones)
                 }
                 match filter_opt {
-                    .Some(expr) => {
-                        let filter_ids = mmap_evaluate_filter(seg, data, expr)
-                        intersect_sorted(act, filter_ids)
-                    }
+                    .Some(expr) => mmap_evaluate_filter_with_base(seg, data, expr, .Some(act.view_of())),
                     .None => act,
                 }
             }
@@ -4843,12 +5302,8 @@ pub fn MappedSegment.search_segment_eval(
                 let cmp = mmap_compare_sort_fields(seg, data, sort_specs, visible_ids[ia], visible_ids[ib])
                 if cmp != Ordering.Equal {
                     cmp
-                } else if visible_ids[ia] < visible_ids[ib] {
-                    Ordering.Less
-                } else if visible_ids[ia] > visible_ids[ib] {
-                    Ordering.Greater
                 } else {
-                    Ordering.Equal
+                    mmap_compare_ext_ids_by_doc_id(seg, data, visible_ids[ia], visible_ids[ib])
                 }
             }
         } else if need_score && !visible_scores.is_empty() {
@@ -4859,12 +5314,8 @@ pub fn MappedSegment.search_segment_eval(
                     Ordering.Less
                 } else if sa < sb {
                     Ordering.Greater
-                } else if visible_ids[ia] < visible_ids[ib] {
-                    Ordering.Less
-                } else if visible_ids[ia] > visible_ids[ib] {
-                    Ordering.Greater
                 } else {
-                    Ordering.Equal
+                    mmap_compare_ext_ids_by_doc_id(seg, data, visible_ids[ia], visible_ids[ib])
                 }
             }
         }

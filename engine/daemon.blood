@@ -1983,8 +1983,9 @@ priv fn dispatch_read_request(
                     }
                 })
                 release_snapshot_bundle(move segs, move meta)
-                let timings = std.sync.Shared.with_mutex(reg_lock, |mut reg| reg.timings)
+                let (timings, cur_map_epoch) = std.sync.Shared.with_mutex(reg_lock, |mut reg| (reg.timings, reg.map_epoch))
                 let cur_readers = active_readers.load(.Relaxed)
+                let cur_cached_maps = maps.len()
                 let adj_active = active_docs
                 let d = std.bytes.Bytes.new()
                 d.push_str("{\"index\":")
@@ -2003,6 +2004,10 @@ priv fn dispatch_read_request(
                 d.push_u64(seg_count)
                 d.push_str(",\"mapped_segment_bytes\":")
                 d.push_u64(mapped_bytes)
+                d.push_str(",\"worker_cached_maps\":")
+                d.push_u64(cur_cached_maps)
+                d.push_str(",\"map_epoch\":")
+                d.push_u64(cur_map_epoch)
                 d.push_str(",\"visibility_hidden_ids\":")
                 d.push_u64(hidden_total)
                 d.push_str(",\"active_readers\":")
@@ -5015,16 +5020,8 @@ priv fn handle_search_snapshot_once(
                         cmp
                     } else if rank && a.score != b.score {
                         if a.score > b.score { Ordering.Less } else { Ordering.Greater }
-                    } else if a.seg_idx > b.seg_idx {
-                        Ordering.Less
-                    } else if a.seg_idx < b.seg_idx {
-                        Ordering.Greater
-                    } else if a.internal_id < b.internal_id {
-                        Ordering.Less
-                    } else if a.internal_id > b.internal_id {
-                        Ordering.Greater
                     } else {
-                        Ordering.Equal
+                        compare_external_ids(a.external_id, b.external_id)
                     }
                 }
             } else if rank {
@@ -5033,16 +5030,8 @@ priv fn handle_search_snapshot_once(
                         Ordering.Less
                     } else if a.score < b.score {
                         Ordering.Greater
-                    } else if a.seg_idx > b.seg_idx {
-                        Ordering.Less
-                    } else if a.seg_idx < b.seg_idx {
-                        Ordering.Greater
-                    } else if a.internal_id < b.internal_id {
-                        Ordering.Less
-                    } else if a.internal_id > b.internal_id {
-                        Ordering.Greater
                     } else {
-                        Ordering.Equal
+                        compare_external_ids(a.external_id, b.external_id)
                     }
                 }
             }
@@ -5442,18 +5431,14 @@ priv fn handle_fuzzy_snapshot_once(
         }
         release_snapshot_bundle(move segs, move meta)
         merged_fuzzy.sort_by { a, b =>
-            let (_, sa, sidx_a) = a
-            let (_, sb, sidx_b) = b
+            let (_, sa, _) = a
+            let (_, sb, _) = b
             if sa > sb {
                 Ordering.Less
             } else if sa < sb {
                 Ordering.Greater
-            } else if sidx_a > sidx_b {
-                Ordering.Less
-            } else if sidx_a < sidx_b {
-                Ordering.Greater
             } else {
-                std.text.cmp(a.0, b.0)
+                compare_external_ids(a.0, b.0)
             }
         }
         let out_ids: Vec<str> = []

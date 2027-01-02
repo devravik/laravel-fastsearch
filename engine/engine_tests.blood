@@ -582,3 +582,132 @@ test "protocol frame codec and index name validation" {
     }
     assert too_big == true
 }
+
+test "compare_external_ids orders numeric IDs naturally and strings lexicographically" {
+    assert compare_external_ids("2", "10") == Ordering.Less
+    assert compare_external_ids("10", "2") == Ordering.Greater
+    assert compare_external_ids("002", "10") == Ordering.Less
+    assert compare_external_ids("20", "100") == Ordering.Less
+    assert compare_external_ids("42", "42") == Ordering.Equal
+    assert compare_external_ids("01", "1") == Ordering.Less
+    assert compare_external_ids("alpha", "beta") == Ordering.Less
+    assert compare_external_ids("beta", "alpha") == Ordering.Greater
+}
+
+@tag("native")
+test "fuzzy field restriction matches only requested fields across fast and cursor paths" {
+    provide { std.sys.Host, std.os.Libc } {
+        let idx = SearchIndex.new("fuzzy_fields", ["name", "description"])
+
+        // 1: iphone ONLY in description
+        let f1 = Map.new()
+        f1.insert("name", "Samsung Galaxy")
+        f1.insert("description", "Compatible with Apple iPhone accessories")
+        let _ = idx.upsert("1", f1)
+
+        // 2: iphone in name
+        let f2 = Map.new()
+        f2.insert("name", "Apple iPhone 16")
+        f2.insert("description", "Flagship smartphone")
+        let _ = idx.upsert("2", f2)
+
+        // 3: plural "iphones" in name (word-boundary check + d=2 for "iphoen")
+        let f3 = Map.new()
+        f3.insert("name", "iPhones Case")
+        f3.insert("description", "Protective shell")
+        let _ = idx.upsert("3", f3)
+
+        // 4 & 5: pigeonhole long-token check (name vs description)
+        let f4 = Map.new()
+        f4.insert("name", "Microarchtiecture Guide")
+        f4.insert("description", "Hardware")
+        let _ = idx.upsert("4", f4)
+
+        let f5 = Map.new()
+        f5.insert("name", "Hardware Guide")
+        f5.insert("description", "Microarchtiecture deep dive")
+        let _ = idx.upsert("5", f5)
+
+        // Add 300 docs to trigger the >256 sequential doc_blocks cursor path for single-term fuzzy.
+        let n: u64 = 100
+        while n < 400 {
+            let fd = Map.new()
+            if (n % 2) == 0 {
+                fd.insert("name", "Samsung Charger")
+                fd.insert("description", "Compatible with iPhone cables")
+            } else {
+                fd.insert("name", "Apple iPhone Edition")
+                fd.insert("description", "Standard accessories")
+            }
+            let _ = idx.upsert(std.text.show(n), fd)
+            n += 1
+        }
+
+        let dir = std.r#test.TempDir.with_prefix("fs-fuzzy-fields")?
+        let path_opt: Option<str> = try {
+            Option.Some(dir.join("fuzzy_fields.seg")?)
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        let path = match path_opt {
+            .Some(p) => p,
+            .None => {
+                std.r#test.TempDir.close(move dir)?
+                assert false
+                ""
+            }
+        }
+        let ok = try {
+            save_segment_atomic_fs(path, idx)?
+            let mf = MappedFile.open_path("fuzzy_fields", path, 1)?
+            let data = mf.map.view_of()
+
+            // Single-term d=1 on name: must match doc 2 + 150 odd docs = 151, NEVER doc 1 or even docs.
+            let r1 = mf.seg.search_fuzzy(data, "iphoen", ["name"], 1, 500)
+            // Exact d=0 on name: must match doc 2 + 150 odd docs = 151, NEVER doc 1 or doc 3.
+            let r0 = mf.seg.search_fuzzy(data, "iphone", ["name"], 0, 500)
+            // Single-term d=2 on name: doc 2 + doc 3 + 150 odd docs = 152, NEVER doc 1 or even docs.
+            let r2 = mf.seg.search_fuzzy(data, "iphoen", ["name"], 2, 500)
+            // Multi-term d=1 on name: "apple iphoen" -> doc 2 + 150 odd docs = 151, NEVER doc 1.
+            let rm = mf.seg.search_fuzzy(data, "apple iphoen", ["name"], 1, 500)
+            // Pigeonhole long token on name: ONLY doc 4, NEVER doc 5.
+            let rp = mf.seg.search_fuzzy(data, "microarchitecture", ["name"], 2, 10)
+            // Single-term d=1 on description: doc 1 + 150 even docs = 151, NEVER doc 2.
+            let rd = mf.seg.search_fuzzy(data, "iphoen", ["description"], 1, 500)
+
+            let _ = MappedFile.close(move mf)
+            assert r1.total_candidates == 151
+            assert r1.ids.len() == 151
+            assert r0.total_candidates == 151
+            assert r2.total_candidates == 152
+            assert rm.total_candidates == 151
+            assert rp.total_candidates == 1 && rp.ids[0] == "4"
+            assert rd.total_candidates == 151
+
+            // Verify doc "1" never appears in any name-restricted fuzzy result.
+            let i: u64 = 0
+            while i < r1.ids.len() {
+                assert r1.ids[i] != "1"
+                i += 1
+            }
+            let j: u64 = 0
+            while j < r2.ids.len() {
+                assert r2.ids[j] != "1"
+                j += 1
+            }
+            true
+        } catch {
+            StorageError.Truncated => false
+            StorageError.BadMagic => false
+            StorageError.UnsupportedVersion => false
+            StorageError.LengthMismatch => false
+            StorageError.ChecksumMismatch => false
+            StorageError.Malformed => false
+            StorageError.LimitExceeded => false
+            std.sys.IoError { .. } => false
+            std.os.Errno { .. } => false
+        }
+        std.r#test.TempDir.close(move dir)?
+        assert ok == true
+    }
+}

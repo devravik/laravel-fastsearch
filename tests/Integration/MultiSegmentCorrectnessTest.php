@@ -496,6 +496,221 @@ final class MultiSegmentCorrectnessTest extends TestCase
         $this->assertGreaterThan($res['scores'][1], $res['scores'][0]);
     }
 
+    public function test_fuzzy_field_restriction_matches_only_requested_field_before_and_after_compaction(): void
+    {
+        $engine = new SocketEngine(new SocketConnection($this->socketPath, 5000));
+
+        // Segment 0: mixes name-only, description-only, plural boundary, and pigeonhole cases
+        $seg0 = [
+            ['id' => 1, 'fields' => ['name' => 'Samsung Galaxy', 'description' => 'Compatible with Apple iPhone accessories']],
+            ['id' => 2, 'fields' => ['name' => 'Apple iPhone 16', 'description' => 'Flagship smartphone']],
+            ['id' => 3, 'fields' => ['name' => 'iPhones Case', 'description' => 'Protective shell']],
+            ['id' => 4, 'fields' => ['name' => 'Microarchtiecture Guide', 'description' => 'Hardware']],
+            ['id' => 5, 'fields' => ['name' => 'Hardware Guide', 'description' => 'Microarchtiecture details']],
+        ];
+        for ($i = 10; $i < 170; $i++) {
+            $seg0[] = ($i % 2 === 0)
+                ? ['id' => $i, 'fields' => ['name' => "Samsung Charger {$i}", 'description' => 'Compatible with Apple iPhone']]
+                : ['id' => $i, 'fields' => ['name' => "Apple iPhone Model {$i}", 'description' => 'Standard case']];
+        }
+        $engine->indexBatch('fuzzy_fields', $seg0);
+        $engine->commit('fuzzy_fields');
+
+        // Segment 1: triggers multi-segment fuzzy merge + >256 sequential doc_blocks cursor
+        $seg1 = [];
+        for ($i = 170; $i < 330; $i++) {
+            $seg1[] = ($i % 2 === 0)
+                ? ['id' => $i, 'fields' => ['name' => "Pixel Dock {$i}", 'description' => 'Works with Apple iPhone']]
+                : ['id' => $i, 'fields' => ['name' => "Apple iPhone Pro {$i}", 'description' => 'Retail box']];
+        }
+        $engine->indexBatch('fuzzy_fields', $seg1);
+        $engine->commit('fuzzy_fields');
+
+        $expectedNameD1 = ['2'];
+        $expectedDescD1 = ['1'];
+        for ($i = 10; $i < 330; $i++) {
+            if ($i % 2 === 1) {
+                $expectedNameD1[] = (string) $i;
+            } else {
+                $expectedDescD1[] = (string) $i;
+            }
+        }
+        $expectedNameD2 = $expectedNameD1;
+        $expectedNameD2[] = '3';
+        sort($expectedNameD1, SORT_NATURAL);
+        sort($expectedNameD2, SORT_NATURAL);
+        sort($expectedDescD1, SORT_NATURAL);
+
+        $assertParity = function () use ($engine, $expectedNameD1, $expectedNameD2, $expectedDescD1): void {
+            $r1 = $engine->fuzzy('fuzzy_fields', 'iphoen', ['name'], 1, 500);
+            $this->assertSame(count($expectedNameD1), $r1['total_candidates']);
+            $actual1 = $r1['ids'];
+            sort($actual1, SORT_NATURAL);
+            $this->assertSame($expectedNameD1, $actual1);
+            $this->assertNotContains('1', $r1['ids']);
+
+            $r0 = $engine->fuzzy('fuzzy_fields', 'iphone', ['name'], 0, 500);
+            $this->assertSame(count($expectedNameD1), $r0['total_candidates']);
+            $this->assertNotContains('1', $r0['ids']);
+
+            $r2 = $engine->fuzzy('fuzzy_fields', 'iphoen', ['name'], 2, 500);
+            $this->assertSame(count($expectedNameD2), $r2['total_candidates']);
+            $actual2 = $r2['ids'];
+            sort($actual2, SORT_NATURAL);
+            $this->assertSame($expectedNameD2, $actual2);
+            $this->assertNotContains('1', $r2['ids']);
+
+            $rm = $engine->fuzzy('fuzzy_fields', 'apple iphoen', ['name'], 1, 500);
+            $this->assertSame(count($expectedNameD1), $rm['total_candidates']);
+            $this->assertNotContains('1', $rm['ids']);
+
+            $rp = $engine->fuzzy('fuzzy_fields', 'microarchitecture', ['name'], 2, 10);
+            $this->assertSame(['4'], $rp['ids']);
+
+            $rd = $engine->fuzzy('fuzzy_fields', 'iphoen', ['description'], 1, 500);
+            $this->assertSame(count($expectedDescD1), $rd['total_candidates']);
+            $actualD = $rd['ids'];
+            sort($actualD, SORT_NATURAL);
+            $this->assertSame($expectedDescD1, $actualD);
+        };
+
+        $assertParity();
+        $engine->compact('fuzzy_fields');
+        $assertParity();
+
+        // Single-term fuzzy top-K must be deterministic (natural external ID order) before/after compaction
+        $top3 = $engine->fuzzy('fuzzy_fields', 'iphoen', ['name'], 1, 3);
+        $this->assertSame(['2', '11', '13'], $top3['ids']);
+        $this->assertSame(count($expectedNameD1), $top3['total_candidates']);
+
+        $stats = $engine->stats('fuzzy_fields');
+        $this->assertArrayHasKey('worker_cached_maps', $stats);
+        $this->assertArrayHasKey('map_epoch', $stats);
+    }
+
+    public function test_deterministic_tie_breaking_across_segments_and_compaction(): void
+    {
+        $engine = new SocketEngine(new SocketConnection($this->socketPath, 5000));
+        $filterSchema = ['created_at' => 'integer'];
+        $sortSchema = ['created_at' => 'integer'];
+
+        // Deliberately scatter numeric IDs across 3 segments with identical created_at
+        $engine->indexBatch('det_sort', [
+            ['id' => 20, 'fields' => ['title' => 'widget'], 'filters' => ['created_at' => 1700000000], 'sorts' => ['created_at' => 1700000000]],
+            ['id' => 3, 'fields' => ['title' => 'widget'], 'filters' => ['created_at' => 1700000000], 'sorts' => ['created_at' => 1700000000]],
+        ], $filterSchema, $sortSchema);
+        $engine->commit('det_sort');
+
+        $engine->indexBatch('det_sort', [
+            ['id' => 10, 'fields' => ['title' => 'widget'], 'filters' => ['created_at' => 1700000000], 'sorts' => ['created_at' => 1700000000]],
+            ['id' => 1, 'fields' => ['title' => 'widget'], 'filters' => ['created_at' => 1700000000], 'sorts' => ['created_at' => 1700000000]],
+        ], $filterSchema, $sortSchema);
+        $engine->commit('det_sort');
+
+        $engine->indexBatch('det_sort', [
+            ['id' => 12, 'fields' => ['title' => 'widget'], 'filters' => ['created_at' => 1700000000], 'sorts' => ['created_at' => 1700000000]],
+            ['id' => 2, 'fields' => ['title' => 'widget'], 'filters' => ['created_at' => 1700000000], 'sorts' => ['created_at' => 1700000000]],
+            ['id' => 99, 'fields' => ['title' => 'widget'], 'filters' => ['created_at' => 1700000500], 'sorts' => ['created_at' => 1700000500]],
+        ], $filterSchema, $sortSchema);
+        $engine->commit('det_sort');
+
+        $expected = ['99', '1', '2', '3', '10', '12', '20'];
+
+        $check = function () use ($engine, $expected): void {
+            $all = $engine->search('det_sort', 'widget', 'contains', [], 20, [], true, [['field' => 'created_at', 'direction' => 'desc']]);
+            $this->assertSame($expected, $all['ids']);
+
+            $p1 = $engine->search('det_sort', 'widget', 'contains', [], 2, [], true, [['field' => 'created_at', 'direction' => 'desc']], 0, true);
+            $p2 = $engine->search('det_sort', 'widget', 'contains', [], 2, [], true, [['field' => 'created_at', 'direction' => 'desc']], 2, true);
+            $p3 = $engine->search('det_sort', 'widget', 'contains', [], 2, [], true, [['field' => 'created_at', 'direction' => 'desc']], 4, true);
+            $p4 = $engine->search('det_sort', 'widget', 'contains', [], 2, [], true, [['field' => 'created_at', 'direction' => 'desc']], 6, true);
+            $this->assertSame($expected, [...$p1['ids'], ...$p2['ids'], ...$p3['ids'], ...$p4['ids']]);
+        };
+
+        $check();
+        $engine->compact('det_sort');
+        $check();
+    }
+
+    public function test_candidate_driven_numeric_range_and_boolean_filters_match_reference(): void
+    {
+        $engine = new SocketEngine(new SocketConnection($this->socketPath, 5000));
+        $filterSchema = [
+            'in_stock' => 'boolean',
+            'category_id' => 'integer',
+            'price' => 'float',
+        ];
+        $sortSchema = ['price' => 'float'];
+
+        $rows = [];
+        for ($i = 1; $i <= 1200; $i++) {
+            $row = [
+                'id' => $i,
+                'fields' => ['name' => ($i % 3 === 0 ? "Apple iPhone {$i}" : "Samsung Case {$i}")],
+                'filters' => [
+                    'in_stock' => ($i % 2 === 0),
+                    'category_id' => ($i % 15),
+                    'price' => round((($i * 37) % 1000) + 0.50, 2),
+                ],
+                'sorts' => ['price' => round((($i * 37) % 1000) + 0.50, 2)],
+            ];
+            $rows[] = $row;
+        }
+        $engine->indexBatch('range_opt', array_slice($rows, 0, 600), $filterSchema, $sortSchema);
+        $engine->commit('range_opt');
+        $engine->indexBatch('range_opt', array_slice($rows, 600), $filterSchema, $sortSchema);
+        $engine->commit('range_opt');
+
+        $combinedFilter = [
+            'op' => 'and',
+            'clauses' => [
+                ['field' => 'in_stock', 'op' => 'eq', 'value' => true],
+                ['field' => 'category_id', 'op' => 'eq', 'value' => 6],
+                ['field' => 'price', 'op' => 'range', 'max' => 500.0],
+            ],
+        ];
+        $expectedQuery = array_values(array_filter(
+            $rows,
+            static fn (array $r): bool => str_contains($r['fields']['name'], 'iPhone')
+                && $r['filters']['in_stock'] === true
+                && $r['filters']['category_id'] === 6
+                && $r['filters']['price'] <= 500.0
+        ));
+        usort($expectedQuery, static fn (array $a, array $b): int => ($a['filters']['price'] <=> $b['filters']['price']) ?: ($a['id'] <=> $b['id']));
+        $expectedQueryIds = array_map(static fn (array $r): string => (string) $r['id'], $expectedQuery);
+
+        $expectedEmpty = array_values(array_filter(
+            $rows,
+            static fn (array $r): bool => $r['filters']['in_stock'] === true
+                && $r['filters']['category_id'] === 6
+                && $r['filters']['price'] <= 500.0
+        ));
+        usort($expectedEmpty, static fn (array $a, array $b): int => ($a['filters']['price'] <=> $b['filters']['price']) ?: ($a['id'] <=> $b['id']));
+        $expectedEmptyIds = array_map(static fn (array $r): string => (string) $r['id'], $expectedEmpty);
+
+        $verify = function () use ($engine, $combinedFilter, $expectedQueryIds, $expectedEmptyIds, $rows): void {
+            $rq = $engine->search('range_opt', 'iphone', 'contains', ['name'], 200, $combinedFilter, true, [['field' => 'price', 'direction' => 'asc']]);
+            $this->assertSame($expectedQueryIds, $rq['ids']);
+            $this->assertSame(count($expectedQueryIds), $rq['total_candidates']);
+
+            $re = $engine->search('range_opt', '', 'contains', [], 200, $combinedFilter, true, [['field' => 'price', 'direction' => 'asc']]);
+            $this->assertSame($expectedEmptyIds, $re['ids']);
+            $this->assertSame(count($expectedEmptyIds), $re['total_candidates']);
+
+            // Wide standalone range (>= 1024 matches triggers O(N) bitset scatter path)
+            $rw = $engine->search('range_opt', '', 'contains', [], 2000, ['field' => 'price', 'op' => 'range', 'min' => 50.0, 'max' => 950.0], false, [], 0, true);
+            $expectedWide = array_values(array_filter(
+                $rows,
+                static fn (array $r): bool => $r['filters']['price'] >= 50.0 && $r['filters']['price'] <= 950.0
+            ));
+            $this->assertSame(count($expectedWide), $rw['total_candidates']);
+        };
+
+        $verify();
+        $engine->compact('range_opt');
+        $verify();
+    }
+
     private function startDaemon(string $binary): void
     {
         $cmd = escapeshellarg($binary).' --socket '.escapeshellarg($this->socketPath).' --index-path '.escapeshellarg($this->indexPath);

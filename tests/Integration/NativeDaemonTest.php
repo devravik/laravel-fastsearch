@@ -490,13 +490,18 @@ final class NativeDaemonTest extends TestCase
         $multiField = $engine->fuzzy('fuzzy_products', 'keybord', ['name', 'description'], 1, 10);
         $this->assertSame(['3'], $multiField['ids']);
 
-        // Ranking order: exact match ('1') before distance-1 matches ('2', '4')
-        $ranked = $engine->fuzzy('fuzzy_products', 'iphone', ['name'], 1, 10);
+        // Ranking order: exact match ('1') before distance-1 match ('2'); doc '4' only has 'phone' in description
+        $rankedNameOnly = $engine->fuzzy('fuzzy_products', 'iphone', ['name'], 1, 10);
+        $this->assertSame(['1', '2'], $rankedNameOnly['ids']);
+        $this->assertGreaterThan($rankedNameOnly['scores'][1], $rankedNameOnly['scores'][0]);
+
+        // Across both name and description, doc '4' ('phone') matches at distance 1
+        $ranked = $engine->fuzzy('fuzzy_products', 'iphone', ['name', 'description'], 1, 10);
         $this->assertSame(['1', '2', '4'], $ranked['ids']);
         $this->assertGreaterThan($ranked['scores'][1], $ranked['scores'][0]);
 
         // Top-K result limit returns top 1 without throwing; exceeding MAX_CANDIDATE_LIMIT throws
-        $topOne = $engine->fuzzy('fuzzy_products', 'iphone', ['name'], 1, 1);
+        $topOne = $engine->fuzzy('fuzzy_products', 'iphone', ['name', 'description'], 1, 1);
         $this->assertSame(['1'], $topOne['ids']);
         $this->assertGreaterThanOrEqual(3, $topOne['total_candidates']);
         $this->assertFalse($topOne['truncated']);

@@ -35,7 +35,7 @@ final readonly class SocketEngine implements EngineInterface
         $this->searchTimeoutMs = max(1, (int) ($timeouts['search_ms'] ?? 100));
         $this->writeTimeoutMs = max(1, (int) ($timeouts['write_ms'] ?? 30000));
         $this->maintenanceTimeoutMs = max(1, (int) ($timeouts['maintenance_ms'] ?? 1800000));
-        $this->jobPollMs = max(10, (int) ($timeouts['job_poll_ms'] ?? 100));
+        $this->jobPollMs = max(1, (int) ($timeouts['job_poll_ms'] ?? 10));
     }
 
     public function isAvailable(): bool
@@ -556,7 +556,8 @@ final readonly class SocketEngine implements EngineInterface
     public function waitForJob(string $index, string $jobId, int $timeoutSeconds = 600, int $pollIntervalMs = 10): array
     {
         $deadline = microtime(true) + max(1, $timeoutSeconds);
-        $sleepUs = max(10, $pollIntervalMs) * 1000;
+        $maxSleepUs = max(1, $pollIntervalMs) * 1000;
+        $sleepUs = min(1000, $maxSleepUs);
 
         while (true) {
             try {
@@ -579,6 +580,7 @@ final readonly class SocketEngine implements EngineInterface
             }
 
             usleep($sleepUs);
+            $sleepUs = min($maxSleepUs, $sleepUs * 2);
         }
     }
 

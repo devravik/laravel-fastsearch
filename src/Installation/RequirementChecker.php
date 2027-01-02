@@ -162,14 +162,35 @@ final class RequirementChecker
         $version = is_string($health['engine_version'] ?? null) ? $health['engine_version'] : 'unknown';
         $release = is_string($health['package_release'] ?? null) ? $health['package_release'] : null;
         $sha = is_string($health['git_sha'] ?? null) ? $health['git_sha'] : null;
-        $extra = [];
-        if ($release !== null && $release !== '') {
-            $extra[] = 'release '.$release;
+        $exeDeleted = (bool) ($health['running_exe_deleted'] ?? false);
+
+        if ($exeDeleted) {
+            return RequirementResult::warn(
+                'engine',
+                'engine_daemon',
+                'Engine daemon & protocol',
+                sprintf('running stale binary replaced on disk (engine %s, protocol v%d)', $version, $protocol),
+                'Restart the daemon with php artisan fastsearch:stop && php artisan fastsearch:start so the upgraded binary takes effect.',
+                $health,
+            );
         }
+
+        if ($release === null || $release === '') {
+            return RequirementResult::warn(
+                'engine',
+                'engine_daemon',
+                'Engine daemon & protocol',
+                sprintf('running outdated binary without build metadata (engine %s, protocol v%d)', $version, $protocol),
+                'Upgrade and restart the native binary with php artisan fastsearch:install --force.',
+                $health,
+            );
+        }
+
+        $extra = ['release '.$release];
         if ($sha !== null && $sha !== '') {
             $extra[] = 'sha '.$sha;
         }
-        $suffix = $extra !== [] ? ', '.implode(', ', $extra) : '';
+        $suffix = ', '.implode(', ', $extra);
 
         return RequirementResult::pass(
             'engine',

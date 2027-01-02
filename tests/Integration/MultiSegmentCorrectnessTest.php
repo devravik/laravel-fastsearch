@@ -268,6 +268,63 @@ final class MultiSegmentCorrectnessTest extends TestCase
         $this->assertArrayHasKey('visibility_hidden_ids', $stats);
         $this->assertSame(1, $stats['visibility_hidden_ids']);
         $this->assertGreaterThan(0, $stats['mapped_segment_bytes']);
+        $this->assertArrayHasKey('active_readers', $stats);
+        $this->assertArrayHasKey('timings', $stats);
+        $this->assertIsArray($stats['timings']);
+        foreach ([
+            'compact_queue_wait_ms',
+            'compact_build_ms',
+            'segment_verify_ms',
+            'visibility_build_ms',
+            'registry_lock_wait_ms',
+            'manifest_publish_ms',
+            'snapshot_cleanup_ms',
+            'heap_trim_ms',
+        ] as $key) {
+            $this->assertArrayHasKey($key, $stats['timings']);
+        }
+    }
+
+    public function test_incremental_delete_and_reupsert_visibility_across_multiple_segments(): void
+    {
+        $engine = new SocketEngine(new SocketConnection($this->socketPath, 5000));
+
+        // Segment 0: docs 1, 2, 3
+        $engine->indexBatch('inc_vis', [
+            ['id' => 1, 'fields' => ['title' => 'alpha widget'], 'filters' => ['tenant_id' => 1, 'category' => 'a'], 'stored' => ['title' => 'alpha v1']],
+            ['id' => 2, 'fields' => ['title' => 'alpha gadget'], 'filters' => ['tenant_id' => 1, 'category' => 'a'], 'stored' => ['title' => 'alpha g']],
+            ['id' => 3, 'fields' => ['title' => 'alpha tool'], 'filters' => ['tenant_id' => 2, 'category' => 'b'], 'stored' => ['title' => 'alpha t']],
+        ], ['tenant_id' => 'integer', 'category' => 'string']);
+        $engine->commit('inc_vis');
+
+        // Segment 1: supersede doc 1 with new category
+        $engine->indexBatch('inc_vis', [
+            ['id' => 1, 'fields' => ['title' => 'alpha widget updated'], 'filters' => ['tenant_id' => 1, 'category' => 'b'], 'stored' => ['title' => 'alpha v2']],
+        ], ['tenant_id' => 'integer', 'category' => 'string']);
+        $engine->commit('inc_vis');
+
+        // Delete doc 1 (exists in BOTH segment 0 and segment 1) -> incremental delete visibility must hide both
+        $engine->deleteBatch('inc_vis', [1]);
+
+        $res = $engine->search('inc_vis', 'alpha', 'contains', [], 10, [], true, [], 0, true, false, ['category']);
+        $this->assertEqualsCanonicalizing(['2', '3'], $res['ids']);
+        $this->assertSame(2, $res['total_candidates']);
+        $this->assertEquals(['a' => 1, 'b' => 1], $res['facets']['category'] ?? []);
+
+        // Tenant 1 must see only doc 2 (not deleted doc 1)
+        $t1 = $engine->search('inc_vis', 'alpha', 'contains', [], 10, ['field' => 'tenant_id', 'op' => 'eq', 'value' => 1], true, [], 0, true, false);
+        $this->assertSame(['2'], $t1['ids']);
+
+        // Re-upsert doc 1 in segment 2 -> must reappear with v3 data and updated facet
+        $engine->indexBatch('inc_vis', [
+            ['id' => 1, 'fields' => ['title' => 'alpha widget restored'], 'filters' => ['tenant_id' => 1, 'category' => 'c'], 'stored' => ['title' => 'alpha v3']],
+        ], ['tenant_id' => 'integer', 'category' => 'string']);
+        $engine->commit('inc_vis');
+
+        $afterRestore = $engine->search('inc_vis', 'alpha', 'contains', [], 10, [], true, [], 0, true, false, ['category']);
+        $this->assertEqualsCanonicalizing(['1', '2', '3'], $afterRestore['ids']);
+        $this->assertSame(3, $afterRestore['total_candidates']);
+        $this->assertEquals(['a' => 1, 'b' => 1, 'c' => 1], $afterRestore['facets']['category'] ?? []);
     }
 
     private function startDaemon(string $binary): void
